@@ -152,10 +152,8 @@ Where should its transcripts go?
 
 ## Out of scope
 
-- **`/unsubscribe`.** Removing a channel is rare, and it raises a question adding one
-  doesn't: what happens to that channel's already-pending videos. The reload work here
-  is what makes it a small follow-up (the poller now handles a channel disappearing
-  mid-flight), so it can be added when it's actually wanted.
+- **`/unsubscribe`.** Since added as a follow-up: a picker of the watched channels;
+  a channel's already-pending videos still upload, to the default project.
 - **Editing an existing subscription's project.** Same reasoning; today it's a one-line
   edit of `channels.json`, and the poller now picks that edit up without a restart.
 - **BotFather-side command setup.** Commands are registered programmatically at startup:

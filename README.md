@@ -50,6 +50,7 @@ Send the bot a YouTube URL. It will show your Claude projects as buttons — tap
 | `/inqueue` | Show queued/pending uploads |
 | `/subscribed` | List the channels watched for auto-upload |
 | `/subscribe <link>` | Watch a channel — send a link to any of its videos (or its `@handle`), then pick a project |
+| `/unsubscribe` | Stop watching a channel — pick it from a list; videos already detected still upload |
 | `/refresh` | Reload Claude project list |
 | `/version` | Show the running build (commit SHA and date) |
 
