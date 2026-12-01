@@ -8,7 +8,13 @@ import pytest
 from curl_cffi.requests.exceptions import RequestException
 from telegram import InlineKeyboardMarkup
 
-from knowledger.bot import cmd_subscribe, cmd_subscribed, handle_subscribe_selection
+from knowledger.bot import (
+    cmd_subscribe,
+    cmd_subscribed,
+    cmd_unsubscribe,
+    handle_subscribe_selection,
+    handle_unsubscribe_selection,
+)
 from knowledger.claude_client import AuthError
 from knowledger.config import (
     ClaudeSettings,
@@ -478,3 +484,78 @@ def test_more_reports_a_project_list_network_failure(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+# --- /unsubscribe --------------------------------------------------------------------
+
+_BEN = {"handle": "@BenFelixCSI", "name": "Ben Felix", "channel_id": "UCben", "project": "inv-uuid"}
+_DAN = {"handle": "@DanBacon_", "name": "Dan Bacon", "channel_id": "UCdan"}
+_HAND_ADDED = {"handle": "@NewOne", "name": "New One", "channel_id": None}
+
+
+def test_unsubscribe_reports_an_empty_watch_list(tmp_path: Path) -> None:
+    message = FakeMessage()
+    asyncio.run(cmd_unsubscribe(FakeUpdate(message), FakeContext(_config(tmp_path))))  # type: ignore[arg-type]
+
+    assert message.replies == ["Not watching any channels."]
+    assert message.markups == [None]
+
+
+def test_unsubscribe_offers_one_button_per_channel_sorted_by_name(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_channels(config, [_DAN, _HAND_ADDED, _BEN])
+    message = FakeMessage()
+
+    asyncio.run(cmd_unsubscribe(FakeUpdate(message), FakeContext(config)))  # type: ignore[arg-type]
+
+    markup = message.markups[0]
+    assert markup is not None
+    assert [row[0].text for row in markup.inline_keyboard] == ["Ben Felix", "Dan Bacon", "New One"]
+    # An entry without a backfilled id is still removable, by its handle.
+    assert _callbacks(markup) == ["unsub:UCben", "unsub:UCdan", "unsub:@NewOne"]
+
+
+def test_unsubscribe_tap_removes_only_that_channel(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_channels(config, [_BEN, _DAN, _HAND_ADDED])
+    query = FakeQuery("unsub:UCdan")
+
+    asyncio.run(handle_unsubscribe_selection(FakeUpdate(query=query), FakeContext(config)))  # type: ignore[arg-type]
+
+    # Untouched entries round-trip exactly, including the null id of the hand-added one.
+    assert json.loads(config.poller.channels_path.read_text()) == [_BEN, _HAND_ADDED]
+    assert "Stopped watching" in query.edits[0]
+    assert "Dan Bacon" in query.edits[0]
+
+
+def test_unsubscribe_tap_removes_a_channel_by_handle_when_it_has_no_id(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_channels(config, [_BEN, _HAND_ADDED])
+
+    update = FakeUpdate(query=FakeQuery("unsub:@NewOne"))
+
+    asyncio.run(handle_unsubscribe_selection(update, FakeContext(config)))  # type: ignore[arg-type]
+
+    assert json.loads(config.poller.channels_path.read_text()) == [_BEN]
+
+
+def test_unsubscribe_second_tap_on_the_same_picker_changes_nothing(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    _write_channels(config, [_BEN])
+    query = FakeQuery("unsub:UCdan")
+
+    asyncio.run(handle_unsubscribe_selection(FakeUpdate(query=query), FakeContext(config)))  # type: ignore[arg-type]
+
+    assert json.loads(config.poller.channels_path.read_text()) == [_BEN]
+    assert query.edits == ["That channel is no longer on the watch list."]
+
+
+def test_unsubscribe_reports_a_corrupt_watch_list_instead_of_crashing(tmp_path: Path) -> None:
+    config = _config(tmp_path)
+    config.poller.channels_path.write_text("{ not json")
+    query = FakeQuery("unsub:UCdan")
+
+    asyncio.run(handle_unsubscribe_selection(FakeUpdate(query=query), FakeContext(config)))  # type: ignore[arg-type]
+
+    assert "check the logs" in query.edits[0]
+    assert config.poller.channels_path.read_text() == "{ not json"

@@ -36,7 +36,9 @@ from .subscriptions import (
     SubscriptionError,
     add_subscription,
     find_subscription,
+    remove_subscription,
     resolve_subscription,
+    subscription_key,
 )
 from .telegram_format import (
     NO_PREVIEW,
@@ -225,6 +227,7 @@ def _require_auth(handler: _AuthedHandler) -> _Handler:
 _COMMANDS: list[tuple[str, str, str]] = [
     ("subscribe", "<link>", "watch a channel for new uploads"),
     ("subscribed", "", "list watched channels"),
+    ("unsubscribe", "", "stop watching a channel"),
     ("inqueue", "", "what's waiting to upload"),
     ("refresh", "", "reload projects and retry the queue"),
     ("version", "", "show the running build"),
@@ -785,6 +788,86 @@ async def handle_subscribe_selection(update: Update, context: CustomContext, use
             f"{_fmt_upload_delay()} after publication.",
         )
     await query.edit_message_text("\n".join(lines), parse_mode=PARSE_MODE)
+
+
+_UNSUBSCRIBE_PREFIX = "unsub:"  # routes a channel-picker callback to the unsubscribe handler
+
+
+@_require_auth
+async def cmd_unsubscribe(update: Update, context: CustomContext, user: User) -> None:
+    """Offers the watched channels as buttons. No lookup by link: the user is picking
+    from a list they already have, and a tap is unambiguous where a pasted link may not
+    be (a video from a channel that renamed its handle)."""
+    if update.message is None:
+        return
+
+    try:
+        channels = load_channels(context.bot_data["config"].poller.channels_path)
+    except PersistenceError:
+        logger.exception("Failed to read the channel list")
+        await update.message.reply_text(
+            "Couldn't read the list of watched channels — check the logs.",
+        )
+        return
+
+    if not channels:
+        await update.message.reply_text("Not watching any channels.")
+        return
+
+    keyboard = [
+        [
+            InlineKeyboardButton(
+                ch.name,
+                callback_data=f"{_UNSUBSCRIBE_PREFIX}{subscription_key(ch)}",
+            ),
+        ]
+        for ch in sorted(channels, key=lambda c: c.name.lower())
+    ]
+    await update.message.reply_text(
+        "Which channel should I stop watching?",
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+@_require_auth
+async def handle_unsubscribe_selection(
+    update: Update,
+    context: CustomContext,
+    user: User,
+) -> None:
+    query = update.callback_query
+    if query is None or query.data is None:
+        return
+
+    await query.answer()
+
+    key = query.data.removeprefix(_UNSUBSCRIBE_PREFIX)
+    try:
+        removed = await asyncio.to_thread(
+            remove_subscription,
+            context.bot_data["config"].poller.channels_path,
+            key,
+        )
+    except PersistenceError:
+        logger.exception("Failed to remove %s from the channel list", key)
+        await query.edit_message_text(
+            "Couldn't update the list of watched channels — check the logs, then try "
+            "/unsubscribe again.",
+        )
+        return
+
+    if removed is None:
+        # Removed by an earlier tap on the same picker, or by hand — the end state is
+        # what the user wanted either way.
+        await query.edit_message_text("That channel is no longer on the watch list.")
+        return
+
+    logger.info("Unsubscribed from %s (%s)", removed.name, removed.channel_id)
+    await query.edit_message_text(
+        f"🗑 Stopped watching {bold(removed.name)} ({esc(removed.handle)}).\n"
+        "Videos already detected still upload; nothing new is picked up.",
+        parse_mode=PARSE_MODE,
+    )
 
 
 @_require_auth
@@ -1359,6 +1442,7 @@ def build_application(config: Config) -> Application:
     app.add_handler(CommandHandler("version", cmd_version))
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(CommandHandler("subscribed", cmd_subscribed))
+    app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe))
     app.add_handler(
         MessageHandler(filters.TEXT & filters.Regex(YOUTUBE_URL_PATTERN), handle_youtube_url),
     )
@@ -1367,6 +1451,9 @@ def build_application(config: Config) -> Application:
     app.add_handler(CallbackQueryHandler(handle_duplicate_choice, pattern=r"^(skip|overwrite):"))
     app.add_handler(
         CallbackQueryHandler(handle_subscribe_selection, pattern=f"^{_SUBSCRIBE_PREFIX}"),
+    )
+    app.add_handler(
+        CallbackQueryHandler(handle_unsubscribe_selection, pattern=f"^{_UNSUBSCRIBE_PREFIX}"),
     )
     app.add_handler(CallbackQueryHandler(handle_project_selection))
 

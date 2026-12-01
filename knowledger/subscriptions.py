@@ -143,3 +143,25 @@ def add_subscription(
         channels.append(channel)
         save_channels(path, channels)
     return channel
+
+
+def subscription_key(channel: Channel) -> str:
+    """What identifies a watched channel in an /unsubscribe button: the id, or the handle
+    for a hand-added entry the poller hasn't backfilled an id for yet."""
+    return channel.channel_id or channel.handle
+
+
+def remove_subscription(path: Path, key: str) -> Channel | None:
+    """Drop the channel whose `subscription_key` is `key` from ``channels.json``, or
+    return None if it's no longer there.
+
+    Same lock as `add_subscription`, for the same reason. Videos of this channel the
+    poller already queued still upload (to the default project) — see
+    `test_tick_uploads_a_pending_video_whose_channel_was_unsubscribed`."""
+    with channels_file_lock(path):
+        channels = load_channels(path)
+        removed = next((c for c in channels if subscription_key(c) == key), None)
+        if removed is None:
+            return None
+        save_channels(path, [c for c in channels if c is not removed])
+    return removed
