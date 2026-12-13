@@ -5,10 +5,12 @@ from youtube_transcript_api import NoTranscriptFound, TranscriptsDisabled
 from youtube_transcript_api._errors import RequestBlocked
 
 from knowledger.transcript import (
+    Snippet,
     TranscriptTransportError,
     TranscriptUnavailable,
     _pick_transcript,
     fetch_transcript,
+    fetch_transcript_snippets,
 )
 
 
@@ -77,6 +79,32 @@ def test_success_returns_text() -> None:
     api = _fake_api(None)
     with patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api):
         assert fetch_transcript("vid") == "en: hello"
+
+
+def test_snippets_keep_start_times_and_join_to_the_text() -> None:
+    api = _fake_api(None)
+    api._fetcher._http_client.get.side_effect = lambda url: MagicMock(
+        status_code=200,
+        text='<transcript><text start="0.5" dur="2"> first line </text>'
+        '<text start="61.25" dur="2">second line</text></transcript>',
+    )
+    with patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api):
+        snippets = fetch_transcript_snippets("vid")
+        text = fetch_transcript("vid")
+    assert snippets == [
+        Snippet(start=0.5, text="first line"),
+        Snippet(start=61.25, text="second line"),
+    ]
+    assert text == "first line\nsecond line"
+
+
+def test_snippets_raise_like_the_text_variant() -> None:
+    api = _fake_api(RequestBlocked("vid"))
+    with (
+        patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api),
+        pytest.raises(TranscriptTransportError),
+    ):
+        fetch_transcript_snippets("vid")
 
 
 def test_auto_dubbed_video_uses_original_audio_language() -> None:

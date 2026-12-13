@@ -1,5 +1,6 @@
 import http.cookiejar
 from contextlib import ExitStack
+from dataclasses import dataclass
 from pathlib import Path
 
 import requests
@@ -20,6 +21,14 @@ logger = get_logger(__name__)
 
 # Tried after the video's original language, before falling back to any track at all.
 FALLBACK_LANGUAGES = ("en", "es")
+
+
+@dataclass(frozen=True)
+class Snippet:
+    """One caption line: its text and when it starts, in seconds from the video start."""
+
+    start: float
+    text: str
 
 
 class TranscriptError(Exception):
@@ -117,9 +126,21 @@ def fetch_transcript(
     proxy: ProxyConfig | None = None,
     cookies_path: Path | None = None,
 ) -> str:
-    """Fetch a transcript's plain text. Raises TranscriptUnavailable if the video
-    authoritatively has none, or TranscriptTransportError on a blocked/connection
-    failure that should be retried instead."""
+    """Fetch a transcript's plain text, one caption line per line. Raises
+    TranscriptUnavailable if the video authoritatively has none, or
+    TranscriptTransportError on a blocked/connection failure that should be retried
+    instead."""
+    snippets = fetch_transcript_snippets(video_id, proxy=proxy, cookies_path=cookies_path)
+    return "\n".join(snippet.text for snippet in snippets)
+
+
+def fetch_transcript_snippets(
+    video_id: str,
+    proxy: ProxyConfig | None = None,
+    cookies_path: Path | None = None,
+) -> list[Snippet]:
+    """Fetch a transcript as timed caption lines, for callers that link into the video
+    at a moment. Picks the track and raises exactly as `fetch_transcript` does."""
     proxy_config = GenericProxyConfig(http_url=proxy.url) if proxy is not None else None
     session = _build_session(cookies_path)
     try:
@@ -132,14 +153,14 @@ def fetch_transcript(
             transcript_list, original_language = _list_transcripts(api, video_id)
             chosen = _pick_transcript(transcript_list, original_language)
             transcript = chosen.fetch()
-            text = "\n".join(snippet.text.strip() for snippet in transcript.snippets)
+            snippets = [Snippet(start=s.start, text=s.text.strip()) for s in transcript.snippets]
             logger.info(
                 "Fetched %s%s transcript via YouTube API for %s",
                 chosen.language_code,
                 " (auto-generated)" if chosen.is_generated else "",
                 video_id,
             )
-            return text
+            return snippets
     except (
         RequestBlocked,
         requests.exceptions.RetryError,
