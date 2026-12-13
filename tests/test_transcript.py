@@ -1,6 +1,7 @@
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
+import requests
 from youtube_transcript_api import NoTranscriptFound, TranscriptsDisabled
 from youtube_transcript_api._errors import RequestBlocked
 
@@ -83,11 +84,13 @@ def test_success_returns_text() -> None:
 
 def test_snippets_keep_start_times_and_join_to_the_text() -> None:
     api = _fake_api(None)
-    api._fetcher._http_client.get.side_effect = lambda url: MagicMock(
-        status_code=200,
-        text='<transcript><text start="0.5" dur="2"> first line </text>'
-        '<text start="61.25" dur="2">second line</text></transcript>',
+    response = create_autospec(requests.Response, instance=True)
+    response.status_code = 200
+    response.text = (
+        '<transcript><text start="0.5" dur="2"> first line </text>'
+        '<text start="61.25" dur="2">second line</text></transcript>'
     )
+    api._fetcher._http_client.get.side_effect = lambda url: response
     with patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api):
         snippets = fetch_transcript_snippets("vid")
         text = fetch_transcript("vid")

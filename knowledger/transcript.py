@@ -23,7 +23,7 @@ logger = get_logger(__name__)
 FALLBACK_LANGUAGES = ("en", "es")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Snippet:
     """One caption line: its text and when it starts, in seconds from the video start."""
 
