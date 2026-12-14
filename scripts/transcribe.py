@@ -1,4 +1,4 @@
-"""Transcribe a YouTube video or Instagram Reel using yt-dlp + faster-whisper.
+"""Transcribe a YouTube video or Instagram Reel using yt-dlp + CrisperWhisper 2.0.
 
 Usage:
     scripts/transcribe.sh <url> [-o out.txt] [--model medium] [--device cuda|cpu]
@@ -7,25 +7,45 @@ Usage:
 Instagram Reels have no caption API and sit behind a login-wall even when publicly
 viewable in a browser — pass --cookies with a Netscape-format cookie file (e.g. exported
 via a "Get cookies.txt" browser extension while logged into an account that can view the
-Reel). --language defaults to Whisper auto-detection; pass a code (es, en, ...) to force it.
+Reel). --language defaults to auto-detection; pass a code (es, en, ...) to force it.
 
-Setup (one-time):
-    uv venv .venv-transcribe
-    uv pip install --python .venv-transcribe/bin/python \
-        faster-whisper nvidia-cublas-cu12 nvidia-cudnn-cu12 yt-dlp
+Transcribes in CrisperWhisper's "intended" mode: the clean text the speaker meant, without
+fillers, stutters or false starts. CrisperWhisper has no language auto-detection of its own,
+so without --language this script asks the underlying Whisper model to detect it from the
+first 30 seconds of audio, as faster-whisper did.
 
-The transcribe.sh wrapper sets LD_LIBRARY_PATH for the CUDA 12 libs bundled in .venv-transcribe.
+Licence: the crisperwhisper package is MIT, but the CrisperWhisper 2.0 model weights are under
+the Nyra Health Non-Commercial Research License (free for research and other non-commercial
+use, commercial use needs a licence from Nyra). Fine for personal use; don't use this script
+for commercial work.
+
+Setup (one-time). Linux x86_64 only, Python 3.14 or older: the ctranslate2-crisperwhisper fork
+it needs ships wheels only for Linux x86_64, and none yet for Python 3.15.
+    uv venv --python 3.13 .venv-transcribe
+    uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp
+
+The [convert] extra (torch + transformers) is only needed the first time a model size and
+compute type is used: the Hugging Face checkpoint is converted once into
+~/.cache/crisperwhisper/ (or $CRISPERWHISPER_CACHE). crisperwhisper preloads the CUDA 12
+cuBLAS from the venv itself, so no LD_LIBRARY_PATH setup is needed.
 """
 
 import argparse
 import logging
+import math
 import subprocess  # nosec B404 - local CLI tool, not exposed to untrusted input
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import ctranslate2
-from faster_whisper import WhisperModel
+if TYPE_CHECKING:
+    from crisperwhisper import CrisperWhisperModel
+
+# The CrisperWhisper 2.0 sizes whose weights are under the non-commercial research licence.
+# The *_pro variants are commercial-licence only, so they are left out on purpose.
+MODEL_SIZES = ("small", "medium", "turbo", "large")
 
 
 def _run_ytdlp(args: list[str], output_dir: Path) -> Path:
@@ -100,13 +120,73 @@ def download_audio(url: str, output_dir: Path, cookies_path: Path | None = None)
     )
 
 
-def _pick_device() -> tuple[str, str, dict]:
+def compute_type_for(device: str) -> str:
+    """CTranslate2 runs float16 on CUDA; on CPU it has no float16, so use int8."""
+    return "float16" if device == "cuda" else "int8"
+
+
+def _pick_device() -> str:
+    import ctranslate2
+
     gpu_count = ctranslate2.get_cuda_device_count()
     if gpu_count > 0:
-        logging.info("GPU detected (%d device(s)) — using float16", gpu_count)
-        return "cuda", "float16", {}
-    logging.info("No GPU detected — using CPU int8")
-    return "cpu", "int8", {"num_workers": 4, "cpu_threads": 4}
+        logging.info("GPU detected (%d device(s))", gpu_count)
+        return "cuda"
+    logging.info("No GPU detected — using CPU")
+    return "cpu"
+
+
+def _supported_languages(model: "CrisperWhisperModel") -> dict[str, int]:
+    """Language code -> its Whisper language token id, e.g. {"es": 50262, ...}."""
+    # _engine is private: CrisperWhisperModel exposes no language list or detection API.
+    # backend="ct2" in _load_model guarantees it is a CT2Engine.
+    return dict(model._engine._lang_ids)  # pyright: ignore[reportPrivateUsage]
+
+
+def most_likely_language(logits: Sequence[float], lang_ids: dict[str, int]) -> tuple[str, float]:
+    """Pick the language whose token Whisper ranks highest right after <|startoftranscript|>.
+
+    ``logits`` is the decoder's output over the whole vocabulary. Returns the code and its
+    probability among the language tokens only.
+    """
+    scores = {code: float(logits[token_id]) for code, token_id in lang_ids.items()}
+    top = max(scores.values())
+    weights = {code: math.exp(score - top) for code, score in scores.items()}
+    best = max(weights, key=lambda code: weights[code])
+    return best, weights[best] / sum(weights.values())
+
+
+def _detect_language(model: "CrisperWhisperModel", audio_path: Path) -> str:
+    """Detect the spoken language from the first 30 s, like faster-whisper does.
+
+    CrisperWhisperModel.transcribe() defaults to English and has no auto-detection.
+    ctranslate2's Whisper.detect_language() fails on the converted model (its config.json
+    has no lang_ids), so this does Whisper's own detection by hand: one decoder step
+    after <|startoftranscript|>, restricted to the language tokens.
+    """
+    import ctranslate2
+    import numpy as np
+    from crisperwhisper.audio import load_audio
+
+    engine = model._engine  # pyright: ignore[reportPrivateUsage]
+    # extract_features() keeps the first 30 s; prefill() is a ctranslate2-crisperwhisper API.
+    features = engine.extract_features(load_audio(str(audio_path)))
+    _state, logits = engine.model.prefill(features, [engine.sot_id])
+    row = np.array(logits.to(ctranslate2.DataType.float32).to_device(ctranslate2.Device.cpu))
+    language, probability = most_likely_language(
+        row.reshape(-1, row.shape[-1])[-1].tolist(),
+        _supported_languages(model),
+    )
+    logging.info("Detected language %s (p=%.2f)", language, probability)
+    return language
+
+
+def _load_model(model_size: str, device: str) -> "CrisperWhisperModel":
+    from crisperwhisper import CrisperWhisperModel
+
+    compute_type = compute_type_for(device)
+    logging.info("Loading CrisperWhisper %s (%s, %s) ...", model_size, device, compute_type)
+    return CrisperWhisperModel(model_size, backend="ct2", device=device, compute_type=compute_type)
 
 
 def transcribe(
@@ -115,37 +195,31 @@ def transcribe(
     device: str | None = None,
     language: str | None = None,
 ) -> str:
-    if device:
-        dev, ctype, extra = device, "float16", {}
-    else:
-        dev, ctype, extra = _pick_device()
+    model = _load_model(model_size, device or _pick_device())
 
-    logging.info("Loading WhisperModel %s (%s, %s) ...", model_size, dev, ctype)
-    model = WhisperModel(model_size, device=dev, compute_type=ctype, **extra)
+    if language is None:
+        language = _detect_language(model, audio_path)
+    elif language not in _supported_languages(model):
+        # transcribe() would silently drop an unknown code from the decoder prompt.
+        raise ValueError(f"Unsupported language code: {language!r}")
 
-    logging.info("Transcribing (language=%s, no timestamps) ...", language or "auto-detect")
-    segments, _info = model.transcribe(
-        str(audio_path),
-        language=language,
-        initial_prompt=None,
-        word_timestamps=False,
-        vad_filter=True,
-    )
-
-    lines = []
-    for segment in segments:
-        lines.append(segment.text.strip())
-
-    return "\n".join(lines)
+    logging.info("Transcribing (language=%s, mode=intended) ...", language)
+    result = model.transcribe(str(audio_path), language=language, mode="intended")
+    return result.text.strip()
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Transcribe a YouTube video or Instagram Reel with faster-whisper",
+        description="Transcribe a YouTube video or Instagram Reel with CrisperWhisper 2.0",
     )
     parser.add_argument("url", help="YouTube or Instagram Reel URL")
     parser.add_argument("-o", "--output", help="Output file (default: stdout)")
-    parser.add_argument("--model", default="medium", help="Whisper model size (default: medium)")
+    parser.add_argument(
+        "--model",
+        default="medium",
+        choices=MODEL_SIZES,
+        help="CrisperWhisper 2.0 model size (default: medium)",
+    )
     parser.add_argument("--device", choices=["cuda", "cpu"], help="Override device auto-detection")
     parser.add_argument(
         "--cookies",
@@ -158,7 +232,11 @@ def main() -> None:
         "--language",
         help="Force transcription language (e.g. es, en); default: auto-detect",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
