@@ -19,8 +19,8 @@ the Nyra Health Non-Commercial Research License (free for research and other non
 use, commercial use needs a licence from Nyra). Fine for personal use; don't use this script
 for commercial work.
 
-Setup (one-time). Use Python 3.12 or 3.13: the ctranslate2-crisperwhisper fork it needs has
-no wheel for newer Pythons yet.
+Setup (one-time). Linux x86_64 only, Python 3.14 or older: the ctranslate2-crisperwhisper fork
+it needs ships wheels only for Linux x86_64, and none yet for Python 3.15.
     uv venv --python 3.13 .venv-transcribe
     uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp
 

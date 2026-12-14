@@ -8,7 +8,7 @@ VENV="$SCRIPT_DIR/../.venv-transcribe"
 PYTHON="$VENV/bin/python"
 
 if [[ ! -x "$PYTHON" ]]; then
-  echo "Error: $VENV not found. Run: uv venv --python 3.13 .venv-transcribe && uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp" >&2
+  echo "Error: $VENV not found. See the one-time setup in the scripts/transcribe.py docstring." >&2
   exit 1
 fi
 

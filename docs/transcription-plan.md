@@ -58,16 +58,8 @@ Personal use is fine; commercial use needs a licence from Nyra.
 
 ## Dependencies
 
-A dedicated venv, on Python 3.12 or 3.13 (the `ctranslate2-crisperwhisper` fork has no wheel
-for newer Pythons yet):
-
-```bash
-uv venv --python 3.13 .venv-transcribe
-uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp
-```
-
-`[convert]` (torch + transformers) is only used the first time a model size and compute type
-runs, to convert the checkpoint into `~/.cache/crisperwhisper/`. Then run:
+A dedicated `.venv-transcribe`. The setup commands and platform constraints are in the
+`scripts/transcribe.py` docstring. Then run:
 
 ```bash
 scripts/transcribe.sh <url> [--language es] [--device cpu] [-o out.txt]
