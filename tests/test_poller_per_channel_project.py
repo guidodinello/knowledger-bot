@@ -21,6 +21,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.notify import ReportedFailures
 from knowledger.persistence import CorruptDataError
 from knowledger.poller import (
     UPLOAD_DELAY,
@@ -95,6 +96,7 @@ def _poller(
         channels=channels,
         state=state,
         default_project=default_project,
+        reported=ReportedFailures(),
     )
 
 
@@ -238,7 +240,11 @@ def test_run_poller_only_baseline_seeds_the_newly_added_channel(
     app = cast(
         Application,
         SimpleNamespace(
-            bot_data={"claude_client": object(), "queue": Queue(path=tmp_path / "q.json")},
+            bot_data={
+                "claude_client": object(),
+                "queue": Queue(path=tmp_path / "q.json"),
+                "reported_failures": ReportedFailures(),
+            },
         ),
     )
 
@@ -280,7 +286,11 @@ def test_run_poller_backward_compat_upgrade_reseeds_without_flooding_pending(
     app = cast(
         Application,
         SimpleNamespace(
-            bot_data={"claude_client": object(), "queue": Queue(path=tmp_path / "q.json")},
+            bot_data={
+                "claude_client": object(),
+                "queue": Queue(path=tmp_path / "q.json"),
+                "reported_failures": ReportedFailures(),
+            },
         ),
     )
 
@@ -351,7 +361,11 @@ def test_run_poller_still_fails_closed_on_a_corrupt_watch_list(tmp_path: Path) -
     app = cast(
         Application,
         SimpleNamespace(
-            bot_data={"claude_client": object(), "queue": Queue(path=tmp_path / "q.json")},
+            bot_data={
+                "claude_client": object(),
+                "queue": Queue(path=tmp_path / "q.json"),
+                "reported_failures": ReportedFailures(),
+            },
         ),
     )
 

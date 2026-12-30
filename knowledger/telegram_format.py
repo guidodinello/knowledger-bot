@@ -14,7 +14,7 @@ transform, and it is the only parse mode that supports links.
 
 import html
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from telegram import LinkPreviewOptions
 
@@ -247,6 +247,16 @@ def fmt_age(iso: str) -> str:
         return f"{hours}h ago"
     days = hours // 24
     return "yesterday" if days == 1 else f"{days} days ago"
+
+
+def fmt_days(delta: timedelta) -> str:
+    """Render a give-up/delay window for user-facing copy. Derived from the constant
+    rather than restated as a literal, so the copy can't drift when it changes."""
+    days = round(delta.total_seconds() / 86400)
+    if days < 1:
+        hours = round(delta.total_seconds() / 3600)
+        return f"{hours} hours"
+    return "a day" if days == 1 else f"{days} days"
 
 
 def cap_entries(entry_lines: list[list[str]], max_entries: int) -> list[str]:

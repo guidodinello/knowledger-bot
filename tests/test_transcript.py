@@ -1,14 +1,39 @@
+import socket
+import traceback
+from pathlib import Path
 from unittest.mock import MagicMock, create_autospec, patch
 
 import pytest
 import requests
+from requests import exceptions as request_errors
 from youtube_transcript_api import NoTranscriptFound, TranscriptsDisabled
-from youtube_transcript_api._errors import RequestBlocked
+from youtube_transcript_api._errors import (
+    AgeRestricted,
+    CookieInvalid,
+    CookiePathInvalid,
+    FailedToCreateConsentCookie,
+    InvalidVideoId,
+    IpBlocked,
+    NotTranslatable,
+    PoTokenRequired,
+    RequestBlocked,
+    TranslationLanguageNotAvailable,
+    VideoUnavailable,
+    VideoUnplayable,
+    YouTubeDataUnparsable,
+    YouTubeRequestFailed,
+)
 
+from knowledger.config import ProxyConfig
 from knowledger.transcript import (
+    FailureReason,
     Snippet,
+    TranscriptError,
+    TranscriptSetupError,
     TranscriptTransportError,
     TranscriptUnavailable,
+    TranscriptUnexpectedError,
+    TranscriptUnplayable,
     _pick_transcript,
     fetch_transcript,
     fetch_transcript_snippets,
@@ -193,67 +218,187 @@ def test_request_blocked_raises_transport_error() -> None:
         fetch_transcript("vid")
 
 
-def test_session_is_closed_on_success(tmp_path) -> None:
+COOKIES_HEADER = "# Netscape HTTP Cookie File\n"
+GOOD_COOKIES = COOKIES_HEADER + ".youtube.com\tTRUE\t/\tFALSE\t0\tname\tvalue\n"
+
+
+@pytest.fixture
+def closed_sessions(monkeypatch: pytest.MonkeyPatch) -> list[requests.Session]:
+    closed: list[requests.Session] = []
+    real_close = requests.Session.close
+
+    def close(session: requests.Session) -> None:
+        closed.append(session)
+        real_close(session)
+
+    monkeypatch.setattr(requests.Session, "close", close)
+    return closed
+
+
+def test_session_is_closed_on_success(tmp_path: Path, closed_sessions: list) -> None:
     cookies_path = tmp_path / "cookies.txt"
-    cookies_path.write_text(
-        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t0\tname\tvalue\n"
-    )
-    api = _fake_api(None)
-    close_calls: list[bool] = []
-
-    class TrackedSession:
-        def __init__(self) -> None:
-            self.cookies = None
-
-        def close(self) -> None:
-            close_calls.append(True)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self.close()
-            return False
-
-    with (
-        patch("knowledger.transcript.requests.Session", TrackedSession),
-        patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api),
-    ):
+    cookies_path.write_text(GOOD_COOKIES)
+    with patch("knowledger.transcript.YouTubeTranscriptApi", return_value=_fake_api(None)):
         fetch_transcript("vid", cookies_path=cookies_path)
+    assert len(closed_sessions) == 1
 
-    assert close_calls == [True]
 
-
-def test_session_is_closed_on_failure(tmp_path) -> None:
-    cookies_path = tmp_path / "cookies.txt"
-    cookies_path.write_text(
-        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tFALSE\t0\tname\tvalue\n"
-    )
+def test_session_is_closed_on_failure(closed_sessions: list) -> None:
     api = _fake_api(TranscriptsDisabled("vid"))
-    close_calls: list[bool] = []
-
-    class TrackedSession:
-        def __init__(self) -> None:
-            self.cookies = None
-
-        def close(self) -> None:
-            close_calls.append(True)
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *exc):
-            self.close()
-            return False
-
     with (
-        patch("knowledger.transcript.requests.Session", TrackedSession),
         patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api),
         pytest.raises(TranscriptUnavailable),
     ):
-        fetch_transcript("vid", cookies_path=cookies_path)
+        fetch_transcript("vid")
+    assert len(closed_sessions) == 1
 
-    assert close_calls == [True]
+
+class SomethingNew(Exception):
+    """An error no version of the library or of this module knows about."""
+
+
+@pytest.mark.parametrize(
+    ("error", "expected_type", "expected_reason"),
+    [
+        # Final
+        (TranscriptsDisabled("vid"), TranscriptUnavailable, FailureReason.NO_CAPTIONS),
+        (VideoUnavailable("vid"), TranscriptUnavailable, FailureReason.VIDEO_GONE),
+        (InvalidVideoId("vid"), TranscriptUnavailable, FailureReason.VIDEO_GONE),
+        (AgeRestricted("vid"), TranscriptUnavailable, FailureReason.AGE_RESTRICTED),
+        # Temporary, retried without limit
+        (RequestBlocked("vid"), TranscriptTransportError, FailureReason.BLOCKED),
+        (IpBlocked("vid"), TranscriptTransportError, FailureReason.BLOCKED),
+        (
+            YouTubeRequestFailed("vid", requests.HTTPError("503")),
+            TranscriptTransportError,
+            FailureReason.NO_ANSWER,
+        ),
+        (request_errors.RetryError(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ConnectionError(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ProxyError(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ConnectTimeout(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ReadTimeout(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ChunkedEncodingError(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        (request_errors.ContentDecodingError(), TranscriptTransportError, FailureReason.NO_ANSWER),
+        # Retried for a while
+        (VideoUnplayable("vid", "Private", []), TranscriptUnplayable, FailureReason.UNPLAYABLE),
+        # Anything else
+        (YouTubeDataUnparsable("vid"), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (PoTokenRequired("vid"), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (FailedToCreateConsentCookie("vid"), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (NotTranslatable("vid"), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (
+            TranslationLanguageNotAvailable("vid"),
+            TranscriptUnexpectedError,
+            FailureReason.UNEXPECTED,
+        ),
+        (CookiePathInvalid(Path("c")), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (CookieInvalid(Path("c")), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (request_errors.TooManyRedirects(), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (request_errors.InvalidURL(), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+        (SomethingNew(), TranscriptUnexpectedError, FailureReason.UNEXPECTED),
+    ],
+    ids=lambda value: type(value).__name__ if isinstance(value, Exception) else "",
+)
+def test_every_error_becomes_one_of_ours(
+    error: Exception,
+    expected_type: type[TranscriptError],
+    expected_reason: FailureReason,
+) -> None:
+    with (
+        patch("knowledger.transcript.YouTubeTranscriptApi", return_value=_fake_api(error)),
+        pytest.raises(TranscriptError) as raised,
+    ):
+        fetch_transcript("vid")
+    assert type(raised.value) is expected_type
+    assert raised.value.reason is expected_reason
+    assert raised.value.explanation
+
+
+def test_unplayable_carries_youtubes_own_words() -> None:
+    api = _fake_api(VideoUnplayable("vid", "This live event will begin in 6 days.", []))
+    with (
+        patch("knowledger.transcript.YouTubeTranscriptApi", return_value=api),
+        pytest.raises(TranscriptUnplayable) as raised,
+    ):
+        fetch_transcript("vid")
+    assert "This live event will begin in 6 days" in raised.value.explanation
+
+
+def test_unplayable_without_a_reason_still_explains_itself() -> None:
+    explanation = TranscriptUnplayable("vid", None).explanation
+    assert "None" not in explanation
+    assert "won't play this video" in explanation
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"",
+        b"not a cookies file",
+        COOKIES_HEADER.encode() + b"SECRET-COOKIE\n",
+        COOKIES_HEADER.encode() + b".youtube.com\tTRUE\t/\tFALSE\tSECRET-COOKIE\tname\tvalue\n",
+        b"\xff\xfe\x00SECRET-COOKIE",
+        None,
+    ],
+    ids=["empty", "no-header", "short-line", "bad-expiry", "not-text", "missing"],
+)
+def test_bad_cookies_file_is_a_setup_error_and_never_leaks_its_contents(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    recwarn: pytest.WarningsRecorder,
+    content: bytes | None,
+) -> None:
+    cookies_path = tmp_path / "cookies.txt"
+    if content is not None:
+        cookies_path.write_bytes(content)
+    with pytest.raises(TranscriptSetupError) as raised:
+        fetch_transcript("vid", cookies_path=cookies_path)
+    assert raised.value.reason is FailureReason.BAD_COOKIES
+    # What a caller logging this error would write, traceback included.
+    logged = caplog.text + "".join(traceback.format_exception(raised.value))
+    assert str(cookies_path) in caplog.text
+    assert "SECRET-COOKIE" not in logged
+    # Python's cookie parser also warns on stderr, quoting the field it choked on.
+    assert not [w for w in recwarn if "cookiejar" in str(w.message)]
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "",
+        "http://",
+        "http://user:SECRET-PASSWORD@127.0.0.1:99999",
+        "http://user:SECRET-PASSWORD@127.0.0.1:port",
+        "ftp://user:SECRET-PASSWORD@127.0.0.1:1",
+        "user:SECRET-PASSWORD@127.0.0.1:1",
+    ],
+)
+def test_unusable_proxy_address_is_a_setup_error_and_never_leaks_its_password(
+    caplog: pytest.LogCaptureFixture,
+    url: str,
+) -> None:
+    with (
+        patch("youtube_transcript_api._transcripts.WATCH_URL", "http://127.0.0.1:1/{video_id}"),
+        pytest.raises(TranscriptSetupError) as raised,
+    ):
+        fetch_transcript("vid", proxy=ProxyConfig(url=url))
+    assert raised.value.reason is FailureReason.BAD_PROXY
+    logged = caplog.text + "".join(traceback.format_exception(raised.value))
+    assert "SECRET-PASSWORD" not in logged
+
+
+def test_server_that_never_answers_times_out(monkeypatch: pytest.MonkeyPatch) -> None:
+    """It accepts the connection and then says nothing, so only a read limit can end it."""
+    monkeypatch.setattr("knowledger.transcript.REQUEST_TIMEOUT_SECONDS", 0.05)
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        monkeypatch.setattr(
+            "youtube_transcript_api._transcripts.WATCH_URL",
+            f"http://127.0.0.1:{server.getsockname()[1]}/{{video_id}}",
+        )
+        with pytest.raises(TranscriptTransportError) as raised:
+            fetch_transcript("vid")
+    assert isinstance(raised.value.__cause__, request_errors.ReadTimeout)
 
 
 if __name__ == "__main__":

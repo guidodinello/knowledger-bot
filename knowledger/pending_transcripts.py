@@ -14,8 +14,10 @@ the interactive flow and the poller.
 """
 
 import asyncio
+from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
@@ -25,10 +27,21 @@ from telegram.ext import Application
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
 from .history import UploadRecord, record_upload
+from .notify import ListedVideo, NewFailure, ReportedFailures, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
-from .telegram_format import NO_PREVIEW, PARSE_MODE, subject
-from .transcript import TranscriptTransportError, TranscriptUnavailable, fetch_transcript
+from .telegram_format import NO_PREVIEW, PARSE_MODE, esc, fmt_days, subject
+from .transcript import (
+    EXPLANATIONS,
+    UNPLAYABLE_GIVE_UP_AFTER,
+    FailureReason,
+    TranscriptError,
+    TranscriptSetupError,
+    TranscriptTransportError,
+    TranscriptUnavailable,
+    TranscriptUnplayable,
+    fetch_transcript,
+)
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
@@ -48,9 +61,18 @@ class PendingTranscript:
     video_id: str
     file_name: str
     video_title: str
-    queued_at: str  # ISO-8601, for display only
+    queued_at: str  # ISO-8601; also when the wait for an unplayable video starts
     channel_name: str  # for the weekly recap; required — see scripts/backfill_channel_name.py
     overwrite_doc_uuid: str | None = None  # set for a blocked overwrite retry
+
+    @property
+    def listed(self) -> ListedVideo:
+        # The store holds one entry per project and video.
+        return ListedVideo(f"project {self.project_id}", self.video_id)
+
+    @property
+    def subject_line(self) -> str:
+        return subject(self.video_title, self.channel_name, self.video_id)
 
 
 @dataclass(slots=True)
@@ -184,11 +206,11 @@ async def _notify_chat(
     text: str,
     *,
     parse_mode: str | None = None,
-) -> None:
+) -> bool:
     """Best-effort: a failure here (e.g. this task's first tick racing the Telegram
     Application's own startup initialization) must not be treated as the drain
     itself failing — the transcript is already safely handled by this point, only
-    the user-facing confirmation would be missing."""
+    the user-facing confirmation would be missing. Returns whether it was delivered."""
     try:
         await app.bot.send_message(
             chat_id,
@@ -198,6 +220,33 @@ async def _notify_chat(
         )
     except Exception:
         logger.warning("Failed to notify chat %d", chat_id, exc_info=True)
+        return False
+    return True
+
+
+def _waited(entry: PendingTranscript, now: datetime) -> timedelta:
+    """How long the entry has been queued. Zero when its date can't be read, so that a bad
+    date keeps the video instead of dropping it."""
+    try:
+        queued_at = datetime.fromisoformat(entry.queued_at)
+    except ValueError:
+        return timedelta(0)
+    if queued_at.tzinfo is None:
+        queued_at = queued_at.replace(tzinfo=UTC)
+    return now - queued_at
+
+
+def _final_words(error: TranscriptError, entry: PendingTranscript) -> str | None:
+    """How to end the message that drops the entry, or None if it should be retried."""
+    match error:
+        case TranscriptUnavailable():
+            return ", so there's nothing to save. I've stopped retrying it."
+        case TranscriptUnplayable() if (
+            _waited(entry, datetime.now(UTC)) >= UNPLAYABLE_GIVE_UP_AFTER
+        ):
+            return f". I waited {fmt_days(UNPLAYABLE_GIVE_UP_AFTER)}, so I've stopped trying."
+        case _:
+            return None
 
 
 def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
@@ -219,7 +268,15 @@ async def _drain_one(
     store: PendingTranscriptStore,
     entry: PendingTranscript,
     docs_by_project: dict[str, list[Doc]],
-) -> None:
+    reported: ReportedFailures,
+) -> TranscriptError | None:
+    """Try one entry. Returns the error if the user should hear about it; the entry stays
+    in the list then, and also after the failures that are only logged."""
+
+    def leave_list() -> None:
+        store.remove(entry.project_id, entry.video_id)
+        reported.forget(entry.listed)
+
     try:
         transcript = await asyncio.to_thread(
             fetch_transcript,
@@ -227,21 +284,26 @@ async def _drain_one(
             proxy=config.transcript.proxy,
             cookies_path=config.transcript.youtube_cookies_path,
         )
-    except TranscriptTransportError:
-        logger.info("Transcript request still blocked for %s; will retry", entry.video_id)
-        return
-    except TranscriptUnavailable:
-        logger.info("No captions available for %s on retry; giving up", entry.video_id)
-        store.remove(entry.project_id, entry.video_id)
-        await _notify_chat(
-            app,
-            entry.chat_id,
-            subject(entry.video_title, entry.channel_name, entry.video_id)
-            + "\n\nThis video has no captions after all, so there's nothing to save. "
-            "I've stopped retrying it.",
-            parse_mode=PARSE_MODE,
-        )
-        return
+    except TranscriptSetupError as e:
+        return e
+    except TranscriptError as e:
+        reported.setup_works()
+        ending = _final_words(e, entry)
+        if ending is not None:
+            logger.info("Giving up on %s: %s", entry.video_id, e.reason.name)
+            leave_list()
+            await _notify_chat(
+                app,
+                entry.chat_id,
+                f"{entry.subject_line}\n\n{esc(e.explanation)}{ending}",
+                parse_mode=PARSE_MODE,
+            )
+            return None
+        if isinstance(e, TranscriptTransportError):
+            logger.info("Transcript request still failing for %s; will retry", entry.video_id)
+            return None
+        return e
+    reported.fetch_works(entry.listed)
 
     file_name = await asyncio.to_thread(_resolve_doc_name, entry, config)
 
@@ -256,25 +318,25 @@ async def _drain_one(
                 entry.project_id,
             )
         except AuthError:
-            store.remove(entry.project_id, entry.video_id)
+            leave_list()
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
             await _notify_chat(
                 app,
                 entry.chat_id,
                 token_expired_message(
-                    subject(entry.video_title, entry.channel_name, entry.video_id),
+                    entry.subject_line,
                     newly_queued=added is not None,
                 ),
                 parse_mode=PARSE_MODE,
             )
-            return
+            return None
         except RequestException:
             logger.warning(
                 "Failed to list docs for project %s; will retry",
                 entry.project_id,
                 exc_info=True,
             )
-            return
+            return None
 
     outcome = await asyncio.to_thread(
         service.upload,
@@ -287,7 +349,7 @@ async def _drain_one(
     )
     match outcome:
         case Uploaded():
-            store.remove(entry.project_id, entry.video_id)
+            leave_list()
             logger.info(
                 "Retried upload succeeded: %s -> project %s",
                 file_name,
@@ -307,21 +369,20 @@ async def _drain_one(
             await _notify_chat(
                 app,
                 entry.chat_id,
-                "✅ Saved — YouTube stopped blocking the transcript\n"
-                + subject(entry.video_title, entry.channel_name, entry.video_id),
+                f"✅ Saved — the transcript came through\n{entry.subject_line}",
                 parse_mode=PARSE_MODE,
             )
         case AlreadyExists():
             logger.info("Doc already exists, dropping pending transcript: %s", file_name)
-            store.remove(entry.project_id, entry.video_id)
+            leave_list()
         case DeferredForAuth():
-            store.remove(entry.project_id, entry.video_id)
+            leave_list()
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
             await _notify_chat(
                 app,
                 entry.chat_id,
                 token_expired_message(
-                    subject(entry.video_title, entry.channel_name, entry.video_id),
+                    entry.subject_line,
                     newly_queued=added is not None,
                 ),
                 parse_mode=PARSE_MODE,
@@ -333,6 +394,8 @@ async def _drain_one(
                 step,
                 error,
             )
+            reported.discard(entry.listed, FailureReason.PROCESSING_CRASHED)
+    return None
 
 
 async def drain_pending_transcripts(
@@ -341,11 +404,44 @@ async def drain_pending_transcripts(
     client: ClaudeClient,
     queue: Queue,
     store: PendingTranscriptStore,
+    reported: ReportedFailures,
 ) -> None:
     service = TranscriptUploadService(client, config.storage.data_dir)
     docs_by_project: dict[str, list[Doc]] = {}
+    new_failures: dict[int, list[NewFailure]] = defaultdict(list)  # by chat
     for entry in store.load():
-        await _drain_one(app, config, client, service, queue, store, entry, docs_by_project)
+        # One entry's failure must not reach the next one, whatever it is.
+        try:
+            error = await _drain_one(
+                app,
+                config,
+                client,
+                service,
+                queue,
+                store,
+                entry,
+                docs_by_project,
+                reported,
+            )
+        except PersistenceError:
+            raise  # fatal: see run_pending_transcript_retrier
+        except Exception:
+            logger.exception("Could not process pending transcript %s; will retry", entry.video_id)
+            reason = FailureReason.PROCESSING_CRASHED
+            explanation = EXPLANATIONS[reason]
+        else:
+            if error is None:
+                continue
+            reason, explanation = error.reason, error.explanation
+        # A setup reason is shared with the poller, which could report it too if the mark
+        # waited until the message is sent.
+        if reported.add(entry.listed, reason):
+            new_failures[entry.chat_id].append(
+                NewFailure(entry.listed, entry.subject_line, reason, explanation),
+            )
+    for chat_id, failures in new_failures.items():
+        send = partial(_notify_chat, app, chat_id, parse_mode=PARSE_MODE)
+        await report_failures(app, config, reported, failures, send)
 
 
 async def run_pending_transcript_retrier(app: Application, config: Config) -> None:
@@ -355,13 +451,14 @@ async def run_pending_transcript_retrier(app: Application, config: Config) -> No
     client: ClaudeClient = app.bot_data["claude_client"]
     queue: Queue = app.bot_data["queue"]
     store: PendingTranscriptStore = app.bot_data["pending_transcripts"]
+    reported: ReportedFailures = app.bot_data["reported_failures"]
     logger.info(
         "Pending-transcript retrier started: interval %ds",
         config.poller.poll_interval,
     )
     while True:
         try:
-            await drain_pending_transcripts(app, config, client, queue, store)
+            await drain_pending_transcripts(app, config, client, queue, store, reported)
         except asyncio.CancelledError:
             raise
         except PersistenceError:

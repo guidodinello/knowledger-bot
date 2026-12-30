@@ -90,7 +90,9 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 
 - The project list is cached at startup; use `/refresh` to pick up new projects without restarting.
 - The auto-upload watch list (`channels.json` under `DATA_DIR`) is re-read on every poll, so `/subscribe` — or an edit by hand — takes effect within one `POLL_INTERVAL_SECONDS` without a restart. A newly watched channel is baseline-seeded: its existing videos are marked as seen, so only what it posts from then on gets uploaded.
-- Videos without captions will report "no transcript available". A blocked/temporarily-failed transcript request is reported separately and retried — it is never treated as "no captions available".
+- A video with no captions, or one that no longer exists, is reported and dropped (in a watched channel, after 3 days). A blocked or failed transcript request is retried for as long as it takes, and is never treated as "no captions".
+- A video YouTube won't play (private, removed, or a stream that hasn't started) is retried for 14 days, then dropped with a message. In a watched channel, the first warning comes after 3 days.
+- One failing video never stops the others. Each problem is reported once, and again after a restart if it is still there.
 - Failed uploads (e.g. due to an expired token) are queued and retried automatically after a successful token update.
 
 ### Upgrading to the durable queue (breaking change)

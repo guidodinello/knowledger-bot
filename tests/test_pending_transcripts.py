@@ -17,6 +17,7 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.history import UploadRecord, load_history, record_upload
+from knowledger.notify import ReportedFailures
 from knowledger.pending_transcripts import (
     PendingTranscript,
     PendingTranscriptStore,
@@ -116,6 +117,7 @@ async def _drain(app, config, client, queue, store) -> None:
         cast(ClaudeClient, client),
         queue,
         store,
+        ReportedFailures(),
     )
 
 

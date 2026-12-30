@@ -8,7 +8,14 @@ from urllib.parse import quote
 
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
-from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, User
+from telegram import (
+    BotCommand,
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+    User,
+)
 from telegram.ext import (
     Application,
     CallbackContext,
@@ -22,6 +29,7 @@ from telegram.ext import (
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .history import UploadRecord, record_upload
+from .notify import ReportedFailures
 from .pending_transcripts import (
     PendingTranscript,
     PendingTranscriptStore,
@@ -50,13 +58,21 @@ from .telegram_format import (
     code,
     esc,
     fmt_age,
+    fmt_days,
     fmt_ts,
     italic,
     link,
     subject,
     video_link,
 )
-from .transcript import TranscriptTransportError, TranscriptUnavailable, fetch_transcript
+from .transcript import (
+    SETUP_REASONS,
+    UNPLAYABLE_GIVE_UP_AFTER,
+    TranscriptError,
+    TranscriptUnavailable,
+    TranscriptUnplayable,
+    fetch_transcript,
+)
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
@@ -81,6 +97,7 @@ class BotData(TypedDict):
     queue: Queue
     queue_processor: QueueProcessor
     pending_transcripts: PendingTranscriptStore
+    reported_failures: ReportedFailures
 
 
 class PendingUpload(TypedDict):
@@ -415,17 +432,17 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
         if state.seen:
             footers.append(f"{len(state.seen)} videos seen since the poller started.")
 
-    # 📥 Blocked transcripts — PendingTranscript: has channel_name, no upload_attempts, no
+    # 📥 Transcripts to retry — PendingTranscript: has channel_name, no upload_attempts, no
     # /refresh hint (drained automatically by the periodic retrier, not by /refresh).
     try:
         pending_transcripts = context.bot_data["pending_transcripts"].load()
     except PersistenceError:
         logger.exception("Failed to read pending transcripts")
-        problems.append("📥 Couldn't read the blocked-transcript list — check the logs.")
+        problems.append("📥 Couldn't read the list of transcripts to retry — check the logs.")
     else:
         if pending_transcripts:
             block = [
-                _section_header("📥", "Blocked transcripts", str(len(pending_transcripts))),
+                _section_header("📥", "Transcripts to retry", str(len(pending_transcripts))),
                 # Outside the quote below: this is the section's standing instruction,
                 # not one of the entries.
                 "Retrying automatically; nothing to do.",
@@ -924,6 +941,56 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
     )
 
 
+async def _queue_for_retry(
+    query: CallbackQuery,
+    context: CustomContext,
+    entry: PendingTranscript,
+    error: TranscriptError,
+    project_name: str,
+) -> None:
+    """Put a video whose transcript can't be fetched now in the blocked list, and say why."""
+    explanation = esc(error.explanation)
+    try:
+        is_new = context.bot_data["pending_transcripts"].add(entry)
+    except PersistenceError:
+        logger.exception("Failed to persist pending transcript for %s", entry.file_name)
+        await query.edit_message_text(
+            f"{explanation}. I couldn't queue a retry either. "
+            "Send the link again in a few minutes.",
+            parse_mode=PARSE_MODE,
+        )
+        return
+    queued = "queued" if is_new else "already queued"
+    headline = queued.capitalize() if entry.overwrite_doc_uuid is None else f"Overwrite {queued}"
+    if not is_new:
+        # The waiting entry keeps its date, so its time limit isn't a full one from now.
+        next_steps = "I'm still trying."
+    elif isinstance(error, TranscriptUnplayable):
+        limit = fmt_days(UNPLAYABLE_GIVE_UP_AFTER)
+        next_steps = f"I'll keep trying for up to {limit} and tell you how it ends."
+    else:
+        next_steps = "I'll keep retrying and confirm when it lands."
+
+    # This message is the report, so the retrier doesn't need to send its own. That isn't so
+    # when others have to hear it too: everyone for a setup problem, and maybe another chat
+    # for an entry that was already waiting.
+    reported = context.bot_data["reported_failures"]
+    is_the_report = is_new and error.reason not in SETUP_REASONS
+    if is_the_report:
+        reported.add(entry.listed, error.reason)
+    try:
+        await query.edit_message_text(
+            f"⏳ {headline} for {bold(project_name)}\n{entry.subject_line}\n\n"
+            f"{explanation}. {next_steps}",
+            parse_mode=PARSE_MODE,
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception:
+        if is_the_report:
+            reported.discard(entry.listed, error.reason)
+        raise
+
+
 @_require_auth
 async def handle_project_selection(update: Update, context: CustomContext, user: User) -> None:
     query = update.callback_query
@@ -1056,17 +1123,17 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             proxy=context.bot_data["config"].transcript.proxy,
             cookies_path=context.bot_data["config"].transcript.youtube_cookies_path,
         )
-    except TranscriptUnavailable:
+    except TranscriptUnavailable as e:
         await query.edit_message_text(
-            f"{subject_line}\n\nThis video has no captions, so there's nothing to save.",
+            f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to save.",
             parse_mode=PARSE_MODE,
             link_preview_options=NO_PREVIEW,
         )
         return
-    except TranscriptTransportError:
+    except TranscriptError as e:
         if update.effective_chat is None:
             return
-        pending_entry = PendingTranscript(
+        entry = PendingTranscript(
             chat_id=update.effective_chat.id,
             project_id=project_id,
             video_id=metadata.video_id,
@@ -1075,22 +1142,7 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             queued_at=datetime.now(UTC).isoformat(),
             channel_name=metadata.channel_name,
         )
-        try:
-            context.bot_data["pending_transcripts"].add(pending_entry)
-        except PersistenceError:
-            logger.exception("Failed to persist pending transcript for %s", file_name)
-            await query.edit_message_text(
-                "YouTube blocked the transcript request, and I couldn't queue a retry. "
-                "Send the link again in a few minutes.",
-            )
-            return
-        await query.edit_message_text(
-            f"⏳ Queued for {bold(project_name)}\n{subject_line}\n\n"
-            "YouTube blocked the transcript request — usually temporary. "
-            "I'll keep retrying and confirm when it lands.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
+        await _queue_for_retry(query, context, entry, e, project_name)
         return
 
     logger.info("Uploading %s to project %s", file_name, project_id)
@@ -1215,18 +1267,18 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             proxy=context.bot_data["config"].transcript.proxy,
             cookies_path=context.bot_data["config"].transcript.youtube_cookies_path,
         )
-    except TranscriptUnavailable:
+    except TranscriptUnavailable as e:
         await query.edit_message_text(
-            f"{subject_line}\n\nThis video has no captions, so there's nothing to "
+            f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to "
             "overwrite the existing copy with.",
             parse_mode=PARSE_MODE,
             link_preview_options=NO_PREVIEW,
         )
         return
-    except TranscriptTransportError:
+    except TranscriptError as e:
         if update.effective_chat is None:
             return
-        pending_entry = PendingTranscript(
+        entry = PendingTranscript(
             chat_id=update.effective_chat.id,
             project_id=pending["project_id"],
             video_id=pending["video_id"],
@@ -1236,21 +1288,12 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             channel_name=pending["channel_name"],
             overwrite_doc_uuid=doc_uuid,
         )
-        try:
-            context.bot_data["pending_transcripts"].add(pending_entry)
-        except PersistenceError:
-            logger.exception("Failed to persist pending transcript for %s", pending["file_name"])
-            await query.edit_message_text(
-                "YouTube blocked the transcript request, and I couldn't queue a retry. "
-                "Send the link again in a few minutes.",
-            )
-            return
-        await query.edit_message_text(
-            f"⏳ Overwrite queued for {bold(project_name)}\n{subject_line}\n\n"
-            "YouTube blocked the transcript request — usually temporary. "
-            "I'll keep retrying and confirm when it lands.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
+        await _queue_for_retry(
+            query,
+            context,
+            entry,
+            e,
+            project_name,
         )
         return
 
@@ -1394,6 +1437,26 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
         context.user_data.pop(f"pending_{msg_id_str}", None)
 
 
+async def handle_error(update: object, context: CustomContext) -> None:
+    """The last resort for an exception no handler caught: log it, and don't leave the
+    user looking at a command that never answered."""
+    # python-telegram-bot stops logging these itself once an error handler exists.
+    logger.error("Unhandled error in a Telegram handler", exc_info=context.error)
+    # Errors outside an update, such as a dropped connection to Telegram, answer nobody.
+    if not isinstance(update, Update) or update.effective_chat is None:
+        return
+    if _authenticated_user(update, context.bot_data["config"]) is None:
+        return
+    try:
+        # A new message: the step that failed may have been an edit of the old one.
+        await context.bot.send_message(
+            update.effective_chat.id,
+            "Something went wrong and I couldn't finish that. Try again in a moment.",
+        )
+    except Exception:
+        logger.warning("Could not report the error to the user", exc_info=True)
+
+
 async def _register_commands(app: Application) -> None:
     """Populate Telegram's native command menu, so the commands are discoverable and
     autocompleted in the client instead of only existing in the /help text.
@@ -1434,6 +1497,7 @@ def build_application(config: Config) -> Application:
     app.bot_data["pending_transcripts"] = PendingTranscriptStore(
         path=config.storage.pending_transcripts_file,
     )
+    app.bot_data["reported_failures"] = ReportedFailures()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
@@ -1456,5 +1520,6 @@ def build_application(config: Config) -> Application:
         CallbackQueryHandler(handle_unsubscribe_selection, pattern=f"^{_UNSUBSCRIBE_PREFIX}"),
     )
     app.add_handler(CallbackQueryHandler(handle_project_selection))
+    app.add_error_handler(handle_error)
 
     return app
