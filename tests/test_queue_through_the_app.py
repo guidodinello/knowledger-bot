@@ -314,6 +314,20 @@ def test_upload_left_half_done_by_a_restart_is_saved_by_refresh(
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
+def test_refresh_that_meets_an_odd_answer_leaves_the_upload_for_the_next_one(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _queue_behind_a_dead_token(chat, claude_http)
+    claude_http.reply("GET", DOCS, http_response(body={}), http_response(body=[]))
+
+    assert "1 still failing" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == []
+
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
 # --- A queue file with odd values ----------------------------------------------------
 
 
