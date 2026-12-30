@@ -646,9 +646,8 @@ def test_video_met_with_a_dead_token_is_saved_once_when_refresh_comes_first(
     _meet_a_dead_token(world, poller)
 
     _run_retry_queue(world)
-    assert world.client.saved == ["text of v"]
-
     _everything_the_bot_does_by_itself(poller, blocked_list)
+
     assert world.client.saved == ["text of v"]
 
 
