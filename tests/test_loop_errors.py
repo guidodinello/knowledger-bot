@@ -59,6 +59,7 @@ def _run(
         bot_data={
             "claude_client": world.client,
             "queue": world.queue,
+            "queue_processor": world.processor,
             "reported_failures": world.reported,
             "pending_transcripts": PendingTranscriptStore(
                 path=world.config.storage.pending_transcripts_file,

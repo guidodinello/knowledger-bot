@@ -69,6 +69,25 @@ async def broadcast(
     return received
 
 
+async def notify_chat(app: BotApp, chat_id: int, text: str) -> bool:
+    """Tell one chat how its video ended. `text` is HTML, from telegram_format.
+
+    Best effort, because the video is already dealt with by now: a message that can't be
+    sent must not look like a failed upload, or stop the videos after it. Returns whether
+    it was delivered."""
+    try:
+        await app.bot.send_message(
+            chat_id,
+            text,
+            parse_mode=PARSE_MODE,
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception:
+        logger.warning("Failed to notify chat %d", chat_id, exc_info=True)
+        return False
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class ListedVideo:
     """A video in one retry list. The same video can wait in the poller's list and in the

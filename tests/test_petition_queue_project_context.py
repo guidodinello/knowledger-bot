@@ -18,10 +18,11 @@ from knowledger.config import (
     TelegramSettings,
     load_persisted_projects,
 )
-from knowledger.pending_transcripts import token_expired_message
+from knowledger.pending_transcripts import refused_message
 from knowledger.persistence import CorruptDataError
 from knowledger.queue import Queue
 from knowledger.telegram_format import subject
+from knowledger.upload_service import Refusal
 from knowledger.youtube import VideoMetadata
 from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
@@ -340,8 +341,9 @@ def test_dedup_check_auth_error_falls_through_to_queue(
 
     asyncio.run(handle_project_selection(cast(Update, update), cast(CustomContext, context)))
 
-    assert query.edits[-1] == token_expired_message(
+    assert query.edits[-1] == refused_message(
         subject("Title", "Channel", "v1"),
+        Refusal.TOKEN,
         newly_queued=True,
     )
     entries = queue.peek()

@@ -30,6 +30,7 @@ from knowledger.notify import ReportedFailures
 from knowledger.pending_transcripts import PendingTranscriptStore, drain_pending_transcripts
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue
+from knowledger.queue_processor import QueueProcessor
 from knowledger.transcript import (
     FailureReason,
     TranscriptError,
@@ -135,6 +136,7 @@ class Chatting:
                 self.config,
                 cast(ClaudeClient, FakeClaudeClient()),
                 self.queue,
+                QueueProcessor(self.queue),
                 self.store,
                 self.reported,
             ),

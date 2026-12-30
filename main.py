@@ -12,6 +12,7 @@ from knowledger.bot import BotApp, build_application, register_commands
 from knowledger.config import Config, load_config
 from knowledger.crash_notice import mark_stopped, report_crash
 from knowledger.pending_transcripts import run_pending_transcript_retrier
+from knowledger.queue_processor import run_queue_processor
 
 # By shape, not by value: /update-token replaces the token while the bot runs.
 _CLAUDE_SESSION_TOKEN = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
@@ -96,6 +97,7 @@ async def main_async(config: Config) -> None:
             tasks = [
                 tg.create_task(_run_polling(app)),
                 tg.create_task(run_pending_transcript_retrier(app, config)),
+                tg.create_task(run_queue_processor(app, config)),
             ]
 
             if config.poller.auto_transcript_project is not None:

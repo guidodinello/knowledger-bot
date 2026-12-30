@@ -186,7 +186,7 @@ def network(monkeypatch: pytest.MonkeyPatch, claude_http: FakeClaudeHttp) -> Net
     return Network(claude_http, youtube, telegram, unexpected)
 
 
-async def _run_until(settings: config.Config, done: Callable[[], bool]) -> None:
+async def run_until(settings: config.Config, done: Callable[[], bool]) -> None:
     apps: list[Application] = []
     build_application = main.build_application
 
@@ -217,7 +217,7 @@ def _run_bot(data_dir: Path, network: Network, done: Callable[[], bool], **env: 
     }
     try:
         with mock.patch.dict(os.environ, env, clear=True):
-            asyncio.run(_run_until(config.load_config(), done))
+            asyncio.run(run_until(config.load_config(), done))
     finally:
         assert network.unexpected == []
 

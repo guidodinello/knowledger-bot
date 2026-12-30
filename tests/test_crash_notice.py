@@ -24,6 +24,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from curl_cffi.requests import Session
 
 import main
 from knowledger import crash_notice
@@ -121,8 +122,18 @@ def _bot(data_dir: Path) -> Iterator[Bot]:
     async def handle(transport: object, request: httpx.Request) -> httpx.Response:
         return await telegram.handle(transport, request)
 
-    with mock.patch.object(httpx.AsyncHTTPTransport, "handle_async_request", handle):
+    # Here and not in a fixture: the separate process has no fixtures.
+    with (
+        mock.patch.object(httpx.AsyncHTTPTransport, "handle_async_request", handle),
+        mock.patch.object(Session, "request", _refuse_request),
+        mock.patch.object(main, "run_queue_processor", _wait_forever),
+    ):
         yield Bot(config, telegram)
+
+
+def _refuse_request(_session: Session, method: str, url: str, **_options: object) -> None:
+    """claude.ai and YouTube. The bot has a video waiting here, and may try to save it."""
+    raise AssertionError(f"this test must not reach the network: {method} {url}")
 
 
 @pytest.fixture

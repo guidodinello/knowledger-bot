@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -23,8 +24,9 @@ from knowledger.pending_transcripts import (
     PendingTranscriptStore,
     drain_pending_transcripts,
 )
-from knowledger.persistence import CorruptDataError
+from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
+from knowledger.queue_processor import QueueProcessor
 from knowledger.telegram_format import NO_PREVIEW
 from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
 from knowledger.youtube import VideoMetadata, build_doc_name
@@ -50,6 +52,9 @@ class FakeClaudeClient:
         self.docs: dict[str, list[dict]] = {}
         self.upload_calls = 0
         self.fail_auth_times = 0
+
+    def list_projects(self):
+        return []
 
     def list_docs(self, project_id):
         return list(self.docs.get(project_id, []))
@@ -116,6 +121,7 @@ async def _drain(app, config, client, queue, store) -> None:
         config,
         cast(ClaudeClient, client),
         queue,
+        QueueProcessor(queue),
         store,
         ReportedFailures(),
     )
@@ -211,6 +217,19 @@ def test_add_supersedes_when_overwrite_intent_changes(tmp_path: Path) -> None:
     assert store.add(overwrite) is False
     assert store.load() == [overwrite]
 
+    other_overwrite = _entry("v1", file_name="f1", overwrite_doc_uuid="other-uuid")
+    assert store.add(other_overwrite) is True
+    assert store.load() == [other_overwrite]
+
+
+def test_plain_request_does_not_cancel_a_blocked_overwrite(tmp_path: Path) -> None:
+    store = PendingTranscriptStore(path=tmp_path / "p.json")
+    overwrite = _entry("v1", overwrite_doc_uuid="old-uuid")
+    store.add(overwrite)
+
+    assert store.add(_entry("v1")) is False
+    assert store.load() == [overwrite]
+
 
 # --- drain_pending_transcripts -----------------------------------------------------
 
@@ -275,7 +294,7 @@ def test_successful_retry_uploads_and_notifies_and_drops_entry(tmp_path: Path) -
     assert history[0].channel_name == "Ch1"
 
 
-def test_already_exists_drops_entry_silently(tmp_path: Path) -> None:
+def test_already_exists_drops_entry_without_uploading(tmp_path: Path) -> None:
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
     app = FakeTelegramApp()
@@ -287,7 +306,6 @@ def test_already_exists_drops_entry_silently(tmp_path: Path) -> None:
         asyncio.run(_drain(app, _config(tmp_path), client, queue, store))
 
     assert store.load() == []
-    assert app.bot.sent == []
     assert client.upload_calls == 0
 
 
@@ -358,6 +376,46 @@ def test_auth_error_listing_docs_moves_entry_into_petition_queue(tmp_path: Path)
     assert "Waiting on a valid token" in app.bot.sent[0][1]
 
 
+@pytest.mark.parametrize("dies_while", ["listing", "uploading"])
+def test_request_survives_when_the_second_file_cannot_be_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dies_while: str,
+) -> None:
+    """Moving a request to the retry queue writes two files. On a full disk either write can
+    be the one that fails, and the request has to be in one of them afterwards."""
+    store = PendingTranscriptStore(path=tmp_path / "p.json")
+    store.add(_entry("v1"))
+    queue = Queue(path=tmp_path / "q.json")
+
+    class DeadTokenClient(FakeClaudeClient):
+        def list_docs(self, project_id):
+            if dies_while == "listing":
+                raise AuthError("expired")
+            return super().list_docs(project_id)
+
+    client = DeadTokenClient()
+    client.fail_auth_times = 1
+    real_replace = os.replace
+    writes = []
+
+    def second_write_fails(source: Path, target: Path) -> None:
+        writes.append(target)
+        if len(writes) == 2:
+            raise OSError("No space left on device")
+        real_replace(source, target)
+
+    monkeypatch.setattr("knowledger.persistence.os.replace", second_write_fails)
+    with (
+        patch("knowledger.pending_transcripts.fetch_transcript", return_value="transcript text"),
+        pytest.raises(PersistenceIOError),
+    ):
+        asyncio.run(_drain(FakeTelegramApp(), _config(tmp_path), client, queue, store))
+
+    waiting = [e.video_id for e in store.load()] + [e.video_id for e in queue.peek()]
+    assert "v1" in waiting
+
+
 def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Path) -> None:
     """If the video is already sitting in petition_queue.json (e.g. from an earlier
     auth failure), a second auth-blocked retry for the same project+video must not
@@ -395,37 +453,6 @@ def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Pat
     assert len(queued) == 1
     assert queued[0].transcript == "already queued transcript"  # untouched, not overwritten
     assert "already queued" in app.bot.sent[0][1]
-
-
-def test_docs_are_listed_once_per_project_across_a_batch(tmp_path: Path) -> None:
-    """Several pending entries sharing a project_id must share one list_docs() call
-    for the whole drain batch, not one call each."""
-    store = PendingTranscriptStore(path=tmp_path / "p.json")
-    store.add(_entry("v1", file_name="f1", project_id="shared"))
-    store.add(_entry("v2", file_name="f2", project_id="shared"))
-    app = FakeTelegramApp()
-    queue = Queue(path=tmp_path / "q.json")
-
-    class CountingClient(FakeClaudeClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.list_docs_calls = 0
-
-        def list_docs(self, project_id):
-            self.list_docs_calls += 1
-            return super().list_docs(project_id)
-
-    client = CountingClient()
-
-    with patch("knowledger.pending_transcripts.fetch_transcript", return_value="transcript text"):
-        asyncio.run(_drain(app, _config(tmp_path), client, queue, store))
-
-    assert client.list_docs_calls == 1
-    assert store.load() == []
-    assert client.docs["shared"] == [
-        {"uuid": "u1", "file_name": "f1"},
-        {"uuid": "u1", "file_name": "f2"},
-    ]
 
 
 def test_notify_failure_does_not_abort_remaining_entries_in_batch(tmp_path: Path) -> None:

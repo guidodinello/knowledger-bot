@@ -44,42 +44,52 @@ class Queue:
     """Durable JSON-persisted upload queue with claim/ack/release semantics.
 
     A claimed (in_flight) entry is never removed from disk before terminal success
-    (ack). A process restart finds any in_flight entry left over from before the crash
-    and treats it as abandoned — claim()/recover_abandoned() flip it back to pending so
-    it gets retried rather than silently lost."""
+    (ack). One left over from a crash is abandoned: recover_abandoned() flips it back to
+    pending so it gets retried rather than silently lost.
+
+    Only QueueProcessor claims, finishes or releases entries. Everybody else adds them, or
+    reads them with peek()."""
 
     path: Path = field(default_factory=lambda: Path("petition_queue.json"))
 
     def enqueue(self, entry: QueueEntry) -> QueueEntry | None:
-        """Append entry to the queue, assigning it a stable id. Returns the persisted
-        entry, or None (without writing) if project_id+video_id is already queued."""
+        """Add entry to the queue, assigning it a stable id. Returns the persisted entry, or
+        None (without writing) if what is already queued for project_id+video_id covers it.
+
+        An overwrite takes the place of a queued upload, or of an overwrite of another
+        document. A plain upload never does: the poller asks for one at every check with a
+        dead token, which must not cancel the overwrite the user asked for.
+
+        The new entry has its own id, so if the old one is being uploaded right now,
+        finishing it leaves the new one queued."""
         entries = self._load()
-        if any(e.project_id == entry.project_id and e.video_id == entry.video_id for e in entries):
+        queued = next(
+            (
+                e
+                for e in entries
+                if e.project_id == entry.project_id and e.video_id == entry.video_id
+            ),
+            None,
+        )
+        if queued is not None and entry.overwrite_doc_uuid in (None, queued.overwrite_doc_uuid):
             return None
         persisted = replace(entry, id=str(uuid4()), state=QueueState.PENDING, claimed_at=None)
-        self._save(entries + [persisted])
+        if queued is None:
+            self._save([*entries, persisted])
+        else:
+            self._save([persisted if e is queued else e for e in entries])
         return persisted
 
     def peek(self) -> list[QueueEntry]:
         """Read all queued entries (pending and in_flight) without claiming them."""
         return self._load()
 
-    def remove(self, project_id: str, video_id: str) -> None:
-        """Drop any entry for this project/video pair, regardless of state. Used by the
-        poller to clear a stale auth-fallback entry once its own direct upload lands."""
-        entries = self._load()
-        remaining = [
-            e for e in entries if not (e.project_id == project_id and e.video_id == video_id)
-        ]
-        if len(remaining) != len(entries):
-            self._save(remaining)
-
     def recover_abandoned(self) -> int:
-        """Make every entry claimable, and return how many needed it. Call it once at
-        startup, before anything is claimed: it would undo a claim still in use.
+        """Make every entry claimable, and return how many needed it. Call it only at
+        startup or with QueueProcessor's lock held: it would undo a claim still in use.
 
         - A state other than pending goes back to pending. in_flight is a claim abandoned
-          by a prior process (crash or unclean shutdown). Any other state comes from a hand
+          by a crash, or by a write that failed on a full disk. Any other state comes from a hand
           edit or from a newer version, and would never be processed.
         - An id that is missing, not text or repeated is replaced. Entries are finished by
           id, so finishing one would remove every entry that shares it.
@@ -104,11 +114,8 @@ class Queue:
     def claim(self, exclude: frozenset[str] = frozenset()) -> QueueEntry | None:
         """Atomically pick one pending entry (not in `exclude`) and mark it in_flight,
         persisting the claim before returning it. Does NOT touch existing in_flight
-        entries — those may be legitimately claimed elsewhere in this same process
-        (e.g. claim_by_id()), so resetting them here on every call would race with
-        whoever holds that claim. Recovering in_flight entries abandoned by a prior
-        process's crash is recover_abandoned()'s job, called once at startup. Returns
-        None if there is nothing eligible to claim."""
+        entries: that's recover_abandoned()'s job. Returns None if there is nothing
+        eligible to claim."""
         entries = self._load()
         target = next(
             (e for e in entries if e.state == QueueState.PENDING and e.id not in exclude),
@@ -125,9 +132,8 @@ class Queue:
         return claimed
 
     def claim_by_id(self, entry_id: str) -> QueueEntry | None:
-        """Claim a specific pending entry (e.g. one just enqueued) for immediate,
-        synchronous processing. Returns None if it is missing or already claimed
-        (e.g. a concurrent drain got to it first) — the caller should not retry."""
+        """Claim a specific pending entry (e.g. one just enqueued). Returns None if it is
+        missing or already claimed."""
         entries = self._load()
         target = next(
             (e for e in entries if e.id == entry_id and e.state == QueueState.PENDING),
@@ -205,8 +211,8 @@ def build_auth_fallback_entry(
     overwrite_doc_uuid: str | None = None,
 ) -> QueueEntry:
     """Build a QueueEntry for the auth-fallback path: upload hit AuthError but a
-    transcript is already in hand, so it gets parked in petition_queue.json for
-    /refresh to retry instead of being lost. Shared by the poller and the
+    transcript is already in hand, so it gets parked in petition_queue.json to be
+    retried instead of being lost. Shared by the poller and the
     interactive-flow transcript retrier, which both hit this same fallback."""
     return QueueEntry(
         project_id=project_id,

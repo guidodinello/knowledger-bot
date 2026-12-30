@@ -27,7 +27,6 @@ from logger import get_logger
 
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
-from .history import UploadRecord, record_upload
 from .notify import (
     CheckProblem,
     ListedVideo,
@@ -36,6 +35,7 @@ from .notify import (
     notify,
     report_failures,
 )
+from .pending_transcripts import refused_message
 from .persistence import (
     CorruptDataError,
     PersistenceError,
@@ -43,7 +43,7 @@ from .persistence import (
     atomic_write_json_if_exists,
     load_json,
 )
-from .queue import Queue, build_auth_fallback_entry
+from .queue import Queue, QueueEntry, build_auth_fallback_entry
 from .queue_processor import MAX_UPLOAD_ATTEMPTS
 from .telegram_format import bold, cap_entries, code, esc, fmt_days, subject
 from .transcript import (
@@ -63,6 +63,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 from .youtube import build_doc_name
 
@@ -550,8 +551,9 @@ def _enqueue_auth_fallback(
     transcript: str,
     file_name: str,
     config: Config,
-) -> None:
-    """On token expiry, park the transcript in petition_queue.json so /refresh uploads it."""
+) -> QueueEntry | None:
+    """Park a refused transcript in petition_queue.json so the retry queue uploads it. None if
+    it was already there."""
     entry = build_auth_fallback_entry(
         project_id=project_id,
         video_id=video.video_id,
@@ -563,7 +565,7 @@ def _enqueue_auth_fallback(
     )
     # Persistence failures propagate rather than being logged and swallowed — silently
     # discarding a fetched transcript here would lose it with no record it ever existed.
-    queue.enqueue(entry)
+    return queue.enqueue(entry)
 
 
 def _refused_list_message(refused: RefusedList, *, rows_left_out: bool) -> str:
@@ -734,23 +736,11 @@ class TranscriptPoller:
             project_id,
             transcript,
             file_name,
-            video_id=video.video_id,
+            video=Video(video.video_id, video.title, video.channel_name),
         )
         match outcome:
             case Uploaded():
                 logger.info("Auto-uploaded %s to project %s", file_name, project_id)
-                self._queue.remove(project_id, video.video_id)
-                record_upload(
-                    self._config.storage.data_dir,
-                    UploadRecord(
-                        project_id=project_id,
-                        file_name=file_name,
-                        video_title=video.title,
-                        channel_name=video.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=video.video_id,
-                    ),
-                )
                 await notify(
                     self._app,
                     self._config,
@@ -759,10 +749,9 @@ class TranscriptPoller:
                 return None
             case AlreadyExists():
                 logger.info("Doc already exists, skipping: %s", file_name)
-                self._queue.remove(project_id, video.video_id)
                 return None
-            case DeferredForAuth():
-                _enqueue_auth_fallback(
+            case DeferredForAuth(refusal=refusal):
+                added = _enqueue_auth_fallback(
                     self._queue,
                     project_id,
                     video,
@@ -773,9 +762,11 @@ class TranscriptPoller:
                 await notify(
                     self._app,
                     self._config,
-                    f"⏳ Waiting on a valid token\n{_video_subject(video)}\n\n"
-                    "The transcript is queued. Update your Claude session token, "
-                    "then run /refresh.",
+                    refused_message(
+                        _video_subject(video),
+                        refusal,
+                        newly_queued=added is not None,
+                    ),
                 )
                 return video  # keep pending until we confirm the upload landed
             case RetryPending(step=step, error=error):

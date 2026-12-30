@@ -31,15 +31,16 @@ from telegram.ext import (
 
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
-from .history import UploadRecord, record_upload
 from .notify import ReportedFailures
 from .pending_transcripts import (
+    HOW_TO_RESUME,
     PendingTranscript,
     PendingTranscriptStore,
-    token_expired_message,
+    refused_message,
 )
 from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
+from .project_names import project_names
 from .queue import Queue, QueueEntry
 from .queue_processor import DrainResult, QueueProcessor
 from .subscriptions import (
@@ -79,9 +80,11 @@ from .transcript import (
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Refusal,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 from .youtube import (
     YOUTUBE_URL_PATTERN,
@@ -412,7 +415,8 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
     footers: list[str] = []  # standing facts that are true even when nothing is queued
     problems: list[str] = []  # subsystems whose state we couldn't read at all
 
-    # 🔁 Retry queue — QueueEntry: has upload_attempts and is the only section /refresh drains.
+    # 🔁 Retry queue — QueueEntry: has upload_attempts and is the only section /refresh also
+    # drains, apart from its own timer.
     queue: Queue = context.bot_data["queue"]
     retry_entries = queue.peek()
     if retry_entries:
@@ -424,7 +428,7 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
             attempts = f" — {e.upload_attempts} failed attempts" if e.upload_attempts else ""
             detail = f"queued {fmt_ts(e.queued_at)}"
             if e.upload_attempts:
-                detail += " — run /refresh to retry"
+                detail += " — retrying by itself, /refresh tries now"
             entry_lines.append([f"• {marker}{title}{attempts}", f"  {italic(detail)}"])
         block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
         sections.append(block)
@@ -525,20 +529,7 @@ def _project_label(value: str, names: dict[str, str]) -> str:
 
 
 async def _project_names(context: CustomContext) -> dict[str, str]:
-    """uuid -> project name, best effort. Display-only, so every failure degrades to an
-    empty mapping (callers fall back to printing the raw value) rather than an error:
-    not being able to name a project is no reason to refuse to list the channels."""
-    projects: list[Project] | None
-    try:
-        projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-    except AuthError, RequestException:
-        logger.warning("Could not load the live project list for display", exc_info=True)
-        try:
-            projects = load_persisted_projects(context.bot_data["config"].storage.data_dir)
-        except PersistenceError:
-            logger.exception("Could not load the cached project list for display")
-            projects = None
-    return {p["uuid"]: p["name"] for p in projects or []}
+    return await project_names(context.bot_data["claude_client"], context.bot_data["config"])
 
 
 def _channel_link(ch: Channel) -> str:
@@ -1067,10 +1058,10 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             project_id,
         )
     except AuthError:
-        # Can't dedupe right now — fall through to fetch + service.upload, which will
-        # hit the same AuthError again via its own internal list_docs(docs=None) call
-        # and correctly return DeferredForAuth for the queuing logic below, instead of
-        # dead-ending here before a transcript was ever fetched.
+        # Can't dedupe right now — fall through to fetch + service.upload, which lists
+        # the documents again, hits the same AuthError and correctly returns
+        # DeferredForAuth for the queuing logic below, instead of dead-ending here before
+        # a transcript was ever fetched.
         docs = None
     except Exception:
         logger.exception("Failed to list docs for project %s", project_id)
@@ -1167,47 +1158,33 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         return
 
     logger.info("Uploading %s to project %s", file_name, project_id)
-    # `docs` was just fetched above (for the duplicate check) and no upload happens
-    # here unless that check found nothing — reuse it instead of listing again.
     outcome = await asyncio.to_thread(
         service.upload,
         project_id,
         transcript,
         file_name,
-        docs=docs,
-        video_id=metadata.video_id,
+        video=Video(metadata.video_id, metadata.title, metadata.channel_name),
     )
 
     match outcome:
         case Uploaded():
             context.user_data.pop(f"video_{msg_id_str}", None)
             logger.info("Upload complete: %s -> project %s", file_name, project_id)
-            record_upload(
-                context.bot_data["config"].storage.data_dir,
-                UploadRecord(
-                    project_id=project_id,
-                    file_name=file_name,
-                    video_title=metadata.title,
-                    channel_name=metadata.channel_name,
-                    uploaded_at=datetime.now(UTC).isoformat(),
-                    video_id=metadata.video_id,
-                ),
-            )
             await query.edit_message_text(
                 f"✅ Saved to {bold(project_name)}\n{subject_line}",
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
         case AlreadyExists():
-            # Rare race: a doc with this name appeared between the check above and
-            # this upload attempt. Same "nothing to do" outcome as the check finding
+            # A copy of this video appeared between the check above and this upload
+            # attempt, most likely the poller's. Same "nothing to do" outcome as the check finding
             # it up front.
             await query.edit_message_text(
                 f"Already in {bold(project_name)}\n{subject_line}\n\nNothing uploaded.",
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
-        case DeferredForAuth():
+        case DeferredForAuth(refusal=refusal):
             if update.effective_chat is None:
                 return
             entry = QueueEntry(
@@ -1226,11 +1203,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
                 logger.exception("Failed to enqueue %s", file_name)
                 await query.edit_message_text(
                     "Your session token has expired and I couldn't hold the transcript "
-                    "for later. Update the token and send the link again.",
+                    "for later. Update the token and send the link again."
+                    if refusal is Refusal.TOKEN
+                    else "The upload was refused and I couldn't hold the transcript for "
+                    "later. Wait a few minutes and send the link again.",
                 )
                 return
             await query.edit_message_text(
-                token_expired_message(subject_line, newly_queued=added is not None),
+                refused_message(subject_line, refusal, newly_queued=added is not None),
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
@@ -1321,12 +1301,13 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
     if update.effective_chat is None:
         return
 
-    # Durability fix (audit finding 1): record the replacement BEFORE deleting the old
-    # doc. If the upload fails after the delete lands, the replacement stays durably
-    # queued (claimed, then released rather than acked) instead of being lost — the
-    # queue processor's own idempotency check (old doc already gone) picks it up later
-    # without re-attempting the delete.
-    draft = QueueEntry(
+    # Shown before the overwrite is recorded: if Telegram fails here, the user is told that it
+    # couldn't be done, and that has to be true.
+    await query.edit_message_text("Replacing the existing copy…")
+
+    # Recorded before the old copy is deleted, so an upload that fails after the delete stays
+    # queued, and the retry queue finishes it even if the bot stops halfway.
+    entry = QueueEntry(
         project_id=pending["project_id"],
         video_id=pending["video_id"],
         file_name=pending["file_name"],
@@ -1337,9 +1318,8 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
         channel_name=pending["channel_name"],
         overwrite_doc_uuid=doc_uuid,
     )
-    queue: Queue = context.bot_data["queue"]
     try:
-        persisted = queue.enqueue(draft)
+        context.bot_data["queue"].enqueue(entry)
     except PersistenceError:
         logger.exception("Failed to durably queue overwrite for %s", pending["file_name"])
         await query.edit_message_text(
@@ -1347,115 +1327,41 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             "existing copy. It's untouched — send the link again to retry.",
         )
         return
-    if persisted is None:
-        await query.edit_message_text(
-            f"{subject_line}\n\nThis overwrite is already queued — run /refresh once "
-            "your token is valid again.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
-
-    claimed = queue.claim_by_id(persisted.id)
-    if claimed is None:
-        # A concurrent /refresh or token-update drain already claimed it — it will
-        # complete there; nothing left for this handler to do.
-        await query.edit_message_text(
-            f"{subject_line}\n\nThis overwrite is already running — I'll confirm shortly.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
+    # The queue entry owns the overwrite from here on, however this attempt ends.
+    context.user_data.pop(f"video_{msg_id_str}", None)
+    context.user_data.pop(f"pending_{msg_id_str}", None)
 
     logger.info("Overwriting %s in project %s", pending["file_name"], pending["project_id"])
-    await query.edit_message_text("Replacing the existing copy…")
-
-    service = TranscriptUploadService(
-        context.bot_data["claude_client"],
-        context.bot_data["config"].storage.data_dir,
-    )
     try:
-        outcome = await asyncio.to_thread(
-            service.upload,
-            claimed.project_id,
-            claimed.transcript,
-            claimed.file_name,
-            overwrite_doc_uuid=doc_uuid,
-            video_id=claimed.video_id,
+        outcome = await context.bot_data["queue_processor"].process_now(
+            context.application,
+            context.bot_data["config"],
+            context.bot_data["claude_client"],
+            project_id=pending["project_id"],
+            video_id=pending["video_id"],
         )
+    except PersistenceError:
+        logger.exception("Could not update the queue while overwriting %s", pending["file_name"])
+        headline = "⏳ I couldn't record how the replacement went"
+        next_steps = "It's queued, so I'll check it and finish it if needed."
+    else:
         match outcome:
             case Uploaded():
-                queue.ack(claimed.id)
-                logger.info(
-                    "Overwrite complete: %s -> project %s",
-                    pending["file_name"],
-                    pending["project_id"],
-                )
-                record_upload(
-                    context.bot_data["config"].storage.data_dir,
-                    UploadRecord(
-                        project_id=claimed.project_id,
-                        file_name=claimed.file_name,
-                        video_title=claimed.video_title,
-                        channel_name=claimed.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=claimed.video_id,
-                    ),
-                )
-                await query.edit_message_text(
-                    f"✅ Replaced in {bold(project_name)}\n{subject_line}",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
+                headline, next_steps = f"✅ Replaced in {bold(project_name)}", None
             case AlreadyExists():
-                # Old doc already gone and a replacement already exists: a prior
-                # attempt landed and we just never saw the confirmation.
-                queue.ack(claimed.id)
-                await query.edit_message_text(
-                    f"✅ Already replaced in {bold(project_name)}\n{subject_line}",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
-            case DeferredForAuth():
-                queue.release(claimed.id)
-                await query.edit_message_text(
-                    f"⏳ Waiting on a valid token\n{subject_line}\n\n"
-                    "The replacement is queued. Update your Claude session token, "
-                    "then run /refresh.",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
-            case RetryPending(step=step, error=error):
-                logger.warning(
-                    "Overwrite failed for %s while %s: %s",
-                    claimed.file_name,
-                    step,
-                    error,
-                )
-                queue.release(claimed.id, increment_attempts=True)
-                await query.edit_message_text(
-                    f"⏳ Couldn't replace it just now\n{subject_line}\n\n"
-                    "It's queued and will retry automatically.",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
+                headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
+            case DeferredForAuth(refusal=Refusal.TOKEN):
+                headline = "⏳ Waiting on a valid token"
+                next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
+            case DeferredForAuth() | RetryPending():
+                headline = "⏳ Couldn't replace it just now"
+                next_steps = "It's queued and will retry automatically."
+    text = f"{headline}\n{subject_line}" + (f"\n\n{next_steps}" if next_steps else "")
+    try:
+        await query.edit_message_text(text, parse_mode=PARSE_MODE, link_preview_options=NO_PREVIEW)
     except Exception:
-        # Anything unexpected (a programming error, a malformed API response) must
-        # still release the claim — otherwise the entry is stuck in_flight until the
-        # next process restart's recover_abandoned(), instead of being retried by the
-        # very next drain.
-        logger.exception("Unexpected error during overwrite for %s", claimed.file_name)
-        queue.release(claimed.id, increment_attempts=True)
-        await query.edit_message_text(
-            "Something went wrong while replacing it. The replacement is queued and "
-            "will retry automatically.",
-        )
-    finally:
-        # The durable QueueEntry (not this dict) now owns retry state regardless of
-        # outcome, so this Telegram-interaction bookkeeping is stale the moment we
-        # reach here on any exit path — success, failure, or unexpected exception.
-        context.user_data.pop(f"video_{msg_id_str}", None)
-        context.user_data.pop(f"pending_{msg_id_str}", None)
+        # Raising would tell the user that it couldn't be done, which isn't so.
+        logger.warning("Could not show how the overwrite ended", exc_info=True)
 
 
 async def handle_error(update: object, context: CustomContext) -> None:

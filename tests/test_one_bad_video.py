@@ -6,6 +6,7 @@ Both retry loops run for real here, against a fake claude.ai and a fake Telegram
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
+from claude_client import CloudflareChallengeError, ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 from telegram.ext import Application
 
@@ -33,7 +35,7 @@ from knowledger.pending_transcripts import (
 )
 from knowledger.persistence import PersistenceError
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
-from knowledger.queue import Queue
+from knowledger.queue import Queue, build_auth_fallback_entry
 from knowledger.queue_processor import QueueProcessor
 from knowledger.transcript import (
     FailureReason,
@@ -78,6 +80,7 @@ class FakeClaudeClient:
         self.crashes_on = ""
         self.uploads_fail = False
         self.token_is_dead = False
+        self.refuses_with: AuthError | None = None
 
     def list_projects(self) -> list[dict]:
         # Answers with a dead token too: a running bot has the list cached.
@@ -96,9 +99,15 @@ class FakeClaudeClient:
         self.saved.append(content)
         self.doc_names.setdefault(project_id, []).append(file_name)
 
+    def delete_doc(self, project_id: str, doc_uuid: str) -> None:
+        self._check_token()
+        self.doc_names[project_id].remove(doc_uuid)
+
     def _check_token(self) -> None:
         if self.token_is_dead:
             raise AuthError("expired")
+        if self.refuses_with is not None:
+            raise self.refuses_with
 
 
 @dataclass(slots=True)
@@ -109,6 +118,10 @@ class World:
     reported: ReportedFailures = field(default_factory=ReportedFailures)
     # What fetching each video raises; a video that isn't here has a transcript.
     errors: dict[str, Exception] = field(default_factory=dict)
+    processor: QueueProcessor = field(init=False)  # one for every loop, as in the bot
+
+    def __post_init__(self) -> None:
+        self.processor = QueueProcessor(self.queue)
 
     @property
     def config(self) -> Config:
@@ -162,8 +175,11 @@ class PollerLoop:
     def set_waiting_since(self, when: str) -> None:
         self.state.pending = [replace(v, first_seen=when) for v in self.state.pending]
 
+    async def run_once(self) -> None:
+        await self.poller._tick()
+
     def check(self) -> None:
-        asyncio.run(self.poller._tick())
+        asyncio.run(self.run_once())
 
     @property
     def waiting(self) -> list[str]:
@@ -182,6 +198,8 @@ class BlockedListLoop:
         waiting_since: str | None = None,
         chat_id: int = 1,
         project_id: str = "p",
+        file_name: str | None = None,
+        overwrite_doc_uuid: str | None = None,
     ) -> None:
         for v in video_ids:
             self.store.add(
@@ -189,10 +207,11 @@ class BlockedListLoop:
                     chat_id=chat_id,
                     project_id=project_id,
                     video_id=v,
-                    file_name=f"Doc Title {v}",
+                    file_name=file_name or f"Doc Title {v}",
                     video_title=f"Title {v}",
                     queued_at=waiting_since or _ago(hours=30),
                     channel_name="Ch",
+                    overwrite_doc_uuid=overwrite_doc_uuid,
                 ),
             )
 
@@ -200,21 +219,62 @@ class BlockedListLoop:
         entries = self.store.load()
         self.store._save([replace(e, queued_at=when) for e in entries])
 
-    def check(self) -> None:
-        asyncio.run(
-            drain_pending_transcripts(
-                cast(Application, self.world.app),
-                self.world.config,
-                cast(ClaudeClient, self.world.client),
-                self.world.queue,
-                self.store,
-                self.world.reported,
-            ),
+    async def run_once(self) -> None:
+        await drain_pending_transcripts(
+            cast(Application, self.world.app),
+            self.world.config,
+            cast(ClaudeClient, self.world.client),
+            self.world.queue,
+            self.world.processor,
+            self.store,
+            self.world.reported,
         )
+
+    def check(self) -> None:
+        asyncio.run(self.run_once())
 
     @property
     def waiting(self) -> list[str]:
         return [e.video_id for e in self.store.load()]
+
+
+class QueueLoop:
+    def __init__(self, world: World) -> None:
+        self.world = world
+
+    def put(
+        self,
+        *video_ids: str,
+        file_name: str | None = None,
+        overwrite_doc_uuid: str | None = None,
+    ) -> None:
+        for v in video_ids:
+            self.world.queue.enqueue(
+                build_auth_fallback_entry(
+                    project_id="p",
+                    video_id=v,
+                    file_name=file_name or f"Queued Title {v}",
+                    transcript=f"text of {v}",
+                    chat_id=1,
+                    video_title=f"Title {v}",
+                    channel_name="Ch",
+                    overwrite_doc_uuid=overwrite_doc_uuid,
+                ),
+            )
+
+    async def run_once(self) -> None:
+        await self.world.processor.drain(
+            cast(Application, self.world.app),
+            self.world.config,
+            cast(ClaudeClient, self.world.client),
+        )
+
+    def check(self) -> None:
+        asyncio.run(self.run_once())
+
+    @property
+    def waiting(self) -> list[str]:
+        return [e.video_id for e in self.world.queue.peek()]
 
 
 Loop = PollerLoop | BlockedListLoop
@@ -351,6 +411,36 @@ def test_bad_cookies_file_is_one_message_and_loses_nothing(world: World, loop: L
     loop.check()
     assert loop.waiting == []
     assert len(world.client.saved) == 3
+
+
+REFUSALS = [
+    pytest.param(ForbiddenError("no"), "claude.ai refused this project", id="project"),
+    pytest.param(
+        CloudflareChallengeError("no", status_code=403),
+        "Something blocked the way to claude.ai",
+        id="block",
+    ),
+]
+
+
+@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+def test_refusal_that_is_not_about_the_token_does_not_ask_for_one(
+    world: World,
+    loop: Loop,
+    refusal: AuthError,
+    reason: str,
+) -> None:
+    loop.put("v")
+    world.client.refuses_with = refusal
+
+    loop.check()
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert "Title v" in text
+    assert "The transcript is queued" in text
+    assert "token" not in text
+    assert QueueLoop(world).waiting == ["v"]
 
 
 def test_persistence_error_is_still_fatal(world: World, loop: Loop) -> None:
@@ -561,6 +651,89 @@ def test_each_chat_hears_about_its_own_videos(
     assert sorted(chat_id for chat_id, _ in world.app.bot.sent) == [1, 2]
 
 
+class Killed(BaseException):
+    """The process is gone. Not an Exception, so nothing in the bot gets to react to it."""
+
+
+@pytest.mark.parametrize("failure", [RequestException("claude.ai is down"), Killed()], ids=repr)
+def test_overwrite_that_deleted_the_old_copy_does_not_need_youtube_again(
+    world: World,
+    blocked_list: BlockedListLoop,
+    failure: BaseException,
+) -> None:
+    """The video can be gone by then, and the old copy already is."""
+    world.client.doc_names["p"] = ["old copy"]
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+    with (
+        patch.object(world.client, "upload_content", side_effect=failure),
+        suppress(Killed),
+    ):
+        blocked_list.check()
+    assert world.client.doc_names["p"] == []
+    world.errors["v"] = TranscriptUnavailable("v", FailureReason.VIDEO_GONE)
+
+    blocked_list.check()
+    QueueLoop(world).check()
+
+    assert world.client.saved == ["text of v"]
+    assert not any("nothing to save" in text for text in world.app.bot.texts)
+
+
+def test_blocked_overwrite_is_confirmed_once(world: World, blocked_list: BlockedListLoop) -> None:
+    world.client.doc_names["p"] = ["old copy"]
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+
+    blocked_list.check()
+    QueueLoop(world).check()
+
+    assert world.client.doc_names["p"] == ["Doc Title v"]
+    assert blocked_list.waiting == []
+    [text] = world.app.bot.texts
+    assert "Saved — the transcript came through" in text
+
+
+@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+def test_blocked_overwrite_that_is_refused_says_why(
+    world: World,
+    blocked_list: BlockedListLoop,
+    refusal: AuthError,
+    reason: str,
+) -> None:
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+    world.client.refuses_with = refusal
+
+    blocked_list.check()
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert "token" not in text
+    [entry] = world.queue.peek()
+    assert (entry.overwrite_doc_uuid, entry.upload_attempts) == ("old copy", 1)
+
+
+@pytest.mark.parametrize(
+    ("overwrite_doc_uuid", "confirmation"),
+    [(None, "Already in <b>Proj</b>"), ("gone", "Already replaced in <b>Proj</b>")],
+    ids=["new", "overwrite"],
+)
+def test_blocked_video_that_is_already_there_is_confirmed(
+    world: World,
+    blocked_list: BlockedListLoop,
+    overwrite_doc_uuid: str | None,
+    confirmation: str,
+) -> None:
+    world.client.doc_names["p"] = ["Doc Title v"]
+    blocked_list.put("v", overwrite_doc_uuid=overwrite_doc_uuid)
+
+    blocked_list.check()
+    blocked_list.check()
+
+    [text] = world.app.bot.texts
+    assert confirmation in text
+    assert "Title v" in text
+    assert blocked_list.waiting == []
+
+
 # --- The two loops together ----------------------------------------------------------
 
 
@@ -601,19 +774,15 @@ def test_cookies_file_breaking_a_second_time_is_reported_again(
 
 
 def _everything_the_bot_does_by_itself(poller: PollerLoop, blocked_list: BlockedListLoop) -> None:
-    """With no command from the owner. A timer for the retry queue (#139) belongs here."""
+    """With no command from the owner."""
+    QueueLoop(poller.world).check()
     poller.check()
     blocked_list.check()
 
 
 def _run_retry_queue(world: World) -> None:
     """What /refresh and a new token do."""
-    drain = QueueProcessor(world.queue).drain(
-        cast(Application, world.app),
-        world.config,
-        cast(ClaudeClient, world.client),
-    )
-    asyncio.run(drain)
+    QueueLoop(world).check()
 
 
 def _meet_a_dead_token(world: World, poller: PollerLoop) -> None:
@@ -649,6 +818,23 @@ def test_video_met_with_a_dead_token_is_saved_once_when_refresh_comes_first(
     _everything_the_bot_does_by_itself(poller, blocked_list)
 
     assert world.client.saved == ["text of v"]
+
+
+def test_poller_does_not_cancel_an_overwrite_that_is_waiting(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    """The poller finds the copy to be replaced, which isn't the new one."""
+    name = f"Youtube - Ch - Title v - {_ago(days=30)[:10]}"
+    world.client.doc_names["p"] = [name]
+    queue = QueueLoop(world)
+    queue.put("v", file_name=name, overwrite_doc_uuid=name)
+    poller.put("v")
+
+    poller.check()
+
+    assert poller.waiting == []
+    assert queue.waiting == ["v"]
 
 
 def test_upload_that_keeps_failing_ends_in_a_message(world: World, poller: PollerLoop) -> None:

@@ -30,23 +30,72 @@ def test_queue_rejects_corrupt_entry_schema(tmp_path: Path) -> None:
         queue.peek()
 
 
-def test_queue_enqueue_dedups_on_project_and_video(tmp_path: Path) -> None:
-    queue = Queue(path=tmp_path / "q.json")
-    entry = QueueEntry(
+def _entry(
+    video_id: str,
+    *,
+    overwrite_doc_uuid: str | None = None,
+    transcript: str = "t",
+) -> QueueEntry:
+    return QueueEntry(
         project_id="p",
-        video_id="v",
+        video_id=video_id,
         file_name="f",
-        transcript="t",
+        transcript=transcript,
         chat_id=1,
         video_title="T",
         queued_at="now",
         channel_name="C",
+        overwrite_doc_uuid=overwrite_doc_uuid,
     )
+
+
+def test_queue_enqueue_dedups_on_project_and_video(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    entry = _entry("v")
     first = queue.enqueue(entry)
     second = queue.enqueue(entry)
     assert first is not None
     assert second is None
     assert len(queue.peek()) == 1
+
+
+@pytest.mark.parametrize(
+    ("waiting", "requested", "kept"),
+    [
+        pytest.param(None, "old-doc", "old-doc", id="overwrite-replaces-plain"),
+        pytest.param("old-doc", "newer-doc", "newer-doc", id="newer-overwrite-replaces-overwrite"),
+        # The poller asks for a plain upload at every check with a dead token.
+        pytest.param("old-doc", None, "old-doc", id="plain-does-not-cancel-overwrite"),
+    ],
+)
+def test_second_request_for_a_queued_video(
+    tmp_path: Path,
+    waiting: str | None,
+    requested: str | None,
+    kept: str,
+) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    first = queue.enqueue(_entry("v", overwrite_doc_uuid=waiting, transcript="first"))
+    assert first is not None
+
+    second = queue.enqueue(_entry("v", overwrite_doc_uuid=requested, transcript="second"))
+
+    [entry] = queue.peek()
+    assert entry.overwrite_doc_uuid == kept
+    assert entry.transcript == ("second" if kept == requested else "first")
+    assert second == (entry if kept == requested else None)
+
+
+def test_request_that_replaces_one_being_uploaded_is_not_finished_with_it(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v"))
+    uploading = queue.claim()
+    assert uploading is not None
+    queue.enqueue(_entry("v", overwrite_doc_uuid="old-doc"))
+
+    queue.ack(uploading.id)
+
+    assert [e.overwrite_doc_uuid for e in queue.peek()] == ["old-doc"]
 
 
 def test_queue_entry_missing_channel_name_fails_closed(tmp_path: Path) -> None:
