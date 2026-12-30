@@ -132,7 +132,7 @@ def _resolve_doc_name(entry: PendingTranscript, config: Config) -> str:
         return entry.file_name
     try:
         metadata = fetch_video_metadata(watch_url(entry.video_id), proxy=config.transcript.proxy)
-    except (RequestException, ValueError):
+    except RequestException, ValueError:
         logger.warning(
             "Could not re-resolve metadata for %s; keeping the queued doc name %r",
             entry.video_id,

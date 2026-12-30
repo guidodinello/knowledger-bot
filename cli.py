@@ -47,7 +47,7 @@ def _pick_project(client: ClaudeClient, name: str | None) -> tuple[str, str]:
     while True:
         try:
             raw = input("\nSelect project number: ").strip()
-        except (EOFError, KeyboardInterrupt):
+        except EOFError, KeyboardInterrupt:
             print("\nAborted.", file=sys.stderr)
             sys.exit(1)
         try:

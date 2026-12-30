@@ -87,7 +87,7 @@ class ClaudeClient:
         try:
             with self._api() as api:
                 api.orgs.list()
-        except (CloudflareChallengeError, RequestException, ValueError):
+        except CloudflareChallengeError, RequestException, ValueError:
             # None of these is claude.ai's verdict on the token: a block in front of it, a
             # failed request, or a 200 whose body isn't JSON (ValueError). The first is an
             # AuthError too, so this has to come before the clause below.

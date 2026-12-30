@@ -14,17 +14,17 @@ repos:
       - id: check-merge-conflict
         args: [--assume-in-merge]
       - id: debug-statements
-        language_version: python3.13
+        language_version: python3.14
       - id: check-added-large-files
       - id: name-tests-test
         args: [--pytest-test-first]
 
   - repo: https://github.com/asottile/pyupgrade
-    rev: v3.19.1
+    rev: v3.22.0
     hooks:
       - id: pyupgrade
-        args: [--py313-plus]
-        files: ^(knowledger|scripts|cli\.py|main\.py)
+        args: [--py314-plus]
+        files: ^(knowledger|tests|scripts|cli\.py|main\.py)
 
   - repo: https://github.com/asottile/add-trailing-comma
     rev: v3.1.0

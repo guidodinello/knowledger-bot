@@ -38,7 +38,7 @@ class FakeMessage:
         parse_mode: str | None = None,
         reply_markup=None,
         **kwargs,
-    ) -> "FakeMessage":
+    ) -> FakeMessage:
         self.replies.append(text)
         # Handlers send one status message and edit it in place, so this must return
         # something editable; edits land in the same list, in the order the user saw them.

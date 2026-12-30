@@ -142,7 +142,7 @@ def fetch_video_metadata(url: str, proxy: ProxyConfig | None = None) -> VideoMet
     try:
         page_title, upload_date = _fetch_page_data(video_id, proxy=proxy)
         title = page_title or oembed_title
-    except (RequestException, ValueError):
+    except RequestException, ValueError:
         logger.exception("Could not fetch full page title for %s, using oEmbed title", video_id)
         title = oembed_title
         upload_date = None
