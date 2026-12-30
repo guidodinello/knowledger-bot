@@ -63,6 +63,8 @@ include = ["knowledger", "cli.py", "main.py", "scripts", "tests"]
 # scripts/transcribe.py depends on crisperwhisper/ctranslate2, installed only in the
 # separate .venv-transcribe (see its docstring) — not in the main venv pyright checks against.
 exclude = ["scripts/transcribe.py"]
+# A `match` that misses a case returns None, which the poller reads as "drop the video".
+reportMatchNotExhaustive = "error"
 
 [tool.vulture]
 paths = ["knowledger", "cli.py", "main.py", "scripts"]
