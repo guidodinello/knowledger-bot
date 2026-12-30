@@ -5,6 +5,7 @@ description = "Telegram bot that saves YouTube transcripts to Claude project kno
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
+    "claude-client",
     "python-telegram-bot>=22.8",
     "youtube-transcript-api>=1.0.0,<2",  # transcript.py uses its private fetcher
     "curl-cffi>=0.16.0",
@@ -12,6 +13,11 @@ dependencies = [
     "aiohttp>=3.9",
     "defusedxml>=0.7.1",
 ]
+
+[tool.uv.sources]
+# Git source: claude-client isn't on PyPI. uv.lock pins the exact commit, so a sync never
+# picks up new ones. To take an update, run `uv lock --upgrade-package claude-client`.
+claude-client = { git = "https://github.com/guidodinello/claude-client", branch = "main" }
 
 [dependency-groups]
 dev = [

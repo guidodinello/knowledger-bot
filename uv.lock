@@ -362,6 +362,16 @@ wheels = [
 ]
 
 [[package]]
+name = "claude-client"
+version = "0.1.0"
+source = { git = "https://github.com/guidodinello/claude-client?branch=main#46f7bf6810de8becdd6cd35a0a9db58fbcc568b1" }
+dependencies = [
+    { name = "curl-cffi" },
+    { name = "logger" },
+    { name = "rich" },
+]
+
+[[package]]
 name = "colorama"
 version = "0.4.6"
 source = { registry = "https://pypi.org/simple" }
@@ -660,6 +670,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiohttp" },
+    { name = "claude-client" },
     { name = "curl-cffi" },
     { name = "defusedxml" },
     { name = "python-dotenv" },
@@ -682,6 +693,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", specifier = ">=3.9" },
+    { name = "claude-client", git = "https://github.com/guidodinello/claude-client?branch=main" },
     { name = "curl-cffi", specifier = ">=0.16.0" },
     { name = "defusedxml", specifier = ">=0.7.1" },
     { name = "python-dotenv", specifier = ">=1.0.0" },
@@ -712,6 +724,11 @@ sdist = { url = "https://files.pythonhosted.org/packages/40/71/d89bb0e71b1415453
 wheels = [
     { url = "https://files.pythonhosted.org/packages/af/40/791891d4c0c4dab4c5e187c17261cedc26285fd41541577f900470a45a4d/license_expression-30.4.4-py3-none-any.whl", hash = "sha256:421788fdcadb41f049d2dc934ce666626265aeccefddd25e162a26f23bcbf8a4", size = 120615, upload-time = "2025-07-22T11:13:31.217Z" },
 ]
+
+[[package]]
+name = "logger"
+version = "0.1.0"
+source = { git = "https://github.com/guidodinello/logger?branch=main#73b6bd80e21e5e01eea61400951c4ee6ca8d4f7d" }
 
 [[package]]
 name = "markdown-it-py"
