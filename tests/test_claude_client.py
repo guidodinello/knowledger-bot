@@ -68,7 +68,8 @@ IS_RETRIED = [
     pytest.param(CurlConnectionError("reset"), RequestException, id="network"),
 ]
 
-OPERATIONS = [
+# The operations that read what claude.ai answers.
+LISTINGS = [
     pytest.param("GET", "/organizations", ClaudeClient.get_org_id, id="get_org_id"),
     pytest.param(
         "GET",
@@ -77,6 +78,9 @@ OPERATIONS = [
         id="list_projects",
     ),
     pytest.param("GET", f"{PROJECT}/docs", lambda c: c.list_docs("p1"), id="list_docs"),
+]
+OPERATIONS = [
+    *LISTINGS,
     pytest.param("DELETE", f"{PROJECT}/docs/d1", lambda c: c.delete_doc("p1", "d1"), id="delete"),
     pytest.param(
         "POST", f"{PROJECT}/docs", lambda c: c.upload_content("p1", "x", "n"), id="upload"
@@ -120,6 +124,49 @@ def test_any_other_failure_raises_the_request_exception_that_callers_retry(
         operation(ClaudeClient(TOKEN))
 
 
+ODD_ANSWERS = [
+    pytest.param(http_response(body={}), id="object-instead-of-list"),
+    pytest.param(http_response(body="<html>"), id="not-json"),
+]
+ODD_ORGANIZATIONS = [
+    *ODD_ANSWERS,
+    pytest.param(http_response(body=[{"capabilities": ["chat"]}]), id="no-id"),
+    pytest.param(http_response(body=[{"uuid": ORG_ID}]), id="no-capabilities"),
+    pytest.param(http_response(body=[{"uuid": ORG_ID, "capabilities": None}]), id="null"),
+]
+
+
+# The organization is looked up first, so an odd list of them reaches every operation.
+@pytest.mark.parametrize(("method", "path", "operation"), OPERATIONS)
+@pytest.mark.parametrize("answer", ODD_ORGANIZATIONS)
+def test_an_odd_list_of_organizations_is_retried(
+    claude_http: FakeClaudeHttp,
+    method: str,
+    path: str,
+    operation: Operation,
+    answer: Response,
+) -> None:
+    claude_http.reply("GET", "/organizations", answer)
+
+    with pytest.raises(RequestException):
+        operation(ClaudeClient(TOKEN))
+
+
+@pytest.mark.parametrize(("method", "path", "operation"), LISTINGS[1:])
+@pytest.mark.parametrize("answer", ODD_ANSWERS)
+def test_an_odd_listing_is_retried(
+    claude_http: FakeClaudeHttp,
+    method: str,
+    path: str,
+    operation: Operation,
+    answer: Response,
+) -> None:
+    claude_http.reply(method, path, answer)
+
+    with pytest.raises(RequestException):
+        operation(ClaudeClient(TOKEN))
+
+
 # --- check_token -------------------------------------------------------------------
 
 
@@ -147,6 +194,7 @@ def test_any_other_failure_raises_the_request_exception_that_callers_retry(
             id="500",
         ),
         pytest.param(http_response(body="<html>"), TokenStatus.UNKNOWN, id="200-not-json"),
+        pytest.param(http_response(body={}), TokenStatus.UNKNOWN, id="200-not-a-list"),
         pytest.param(Timeout("timed out"), TokenStatus.UNKNOWN, id="timeout"),
         pytest.param(CurlConnectionError("reset"), TokenStatus.UNKNOWN, id="network"),
     ],
@@ -162,9 +210,9 @@ def test_check_token_reports_a_dead_token_only_when_claude_refuses_it(
 
 
 def test_check_token_lets_programming_errors_surface(claude_http: FakeClaudeHttp) -> None:
-    """UNKNOWN is for a Cloudflare block, a failed request or a body that isn't JSON (any
-    ValueError). Any other exception is a defect, and must propagate rather than become a
-    503 that reads as "Claude was unreachable"."""
+    """UNKNOWN is for a Cloudflare block, a failed request or an answer that can't be read.
+    Any other exception is a defect, and must propagate rather than become a 503 that reads
+    as "Claude was unreachable"."""
     claude_http.reply("GET", "/organizations", AttributeError("typo in the request path"))
 
     with pytest.raises(AttributeError, match="typo in the request path"):
@@ -221,7 +269,7 @@ def test_an_account_without_chats_is_reported(claude_http: FakeClaudeHttp) -> No
         http_response(body=[{"uuid": "api-only", "capabilities": ["api"]}]),
     )
 
-    with pytest.raises(ValueError, match="No organization found"):
+    with pytest.raises(RequestException, match="No organization found"):
         ClaudeClient(TOKEN).get_org_id()
 
 

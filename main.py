@@ -8,7 +8,7 @@ from urllib.parse import unquote
 
 from logger import TELEGRAM_BOT_TOKEN, get_logger, init_logging
 
-from knowledger.bot import BotApp, build_application
+from knowledger.bot import BotApp, build_application, register_commands
 from knowledger.config import Config, load_config
 from knowledger.crash_notice import mark_stopped, report_crash
 from knowledger.pending_transcripts import run_pending_transcript_retrier
@@ -70,6 +70,8 @@ async def _run_polling(app: BotApp) -> None:
     if updater is None:
         raise RuntimeError("The Telegram application has no updater, so it can't read messages")
     async with app:
+        # Here because PTB runs a post_init hook only from run_polling and run_webhook.
+        await register_commands(app)
         await updater.start_polling()
         await app.start()
         try:
