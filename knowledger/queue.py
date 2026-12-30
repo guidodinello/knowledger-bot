@@ -51,13 +51,31 @@ class Queue:
     path: Path = field(default_factory=lambda: Path("petition_queue.json"))
 
     def enqueue(self, entry: QueueEntry) -> QueueEntry | None:
-        """Append entry to the queue, assigning it a stable id. Returns the persisted
-        entry, or None (without writing) if project_id+video_id is already queued."""
+        """Add entry to the queue, assigning it a stable id. Returns the persisted entry, or
+        None (without writing) if what is already queued for project_id+video_id covers it.
+
+        An overwrite takes the place of a queued upload, or of an overwrite of another
+        document. A plain upload never does: the poller asks for one at every check with a
+        dead token, which must not cancel the overwrite the user asked for.
+
+        The new entry has its own id, so if the old one is being uploaded right now,
+        finishing it leaves the new one queued."""
         entries = self._load()
-        if any(e.project_id == entry.project_id and e.video_id == entry.video_id for e in entries):
+        queued = next(
+            (
+                e
+                for e in entries
+                if e.project_id == entry.project_id and e.video_id == entry.video_id
+            ),
+            None,
+        )
+        if queued is not None and entry.overwrite_doc_uuid in (None, queued.overwrite_doc_uuid):
             return None
         persisted = replace(entry, id=str(uuid4()), state=QueueState.PENDING, claimed_at=None)
-        self._save(entries + [persisted])
+        if queued is None:
+            self._save([*entries, persisted])
+        else:
+            self._save([persisted if e is queued else e for e in entries])
         return persisted
 
     def peek(self) -> list[QueueEntry]:

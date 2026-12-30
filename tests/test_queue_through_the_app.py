@@ -278,6 +278,21 @@ def test_overwrite_whose_delete_fails_uploads_nothing(
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
+def test_overwrite_wins_over_an_upload_of_the_same_video_that_was_waiting(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("abc123", file_name=DOC_NAME))
+    _ask_to_overwrite(chat, claude_http)
+
+    status = chat.tap("Overwrite")
+
+    assert "✅ Replaced in <b>Reviews</b>" in status
+    assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
+    assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
 # --- What gets the retry queue moving ------------------------------------------------
 # The third, a new token, is in test_http_server_contract.py.
 
