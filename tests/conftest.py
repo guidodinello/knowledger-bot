@@ -1,17 +1,125 @@
-"""A fake claude.ai at the HTTP boundary.
+"""No internet for any test, and a fake claude.ai at the HTTP boundary for those that ask.
 
-It replaces `curl_cffi.requests.Session.request`, which every curl_cffi call goes through, so
-the claude-client package runs for real and nothing here depends on its internals."""
+The fake, `claude_http`, replaces `curl_cffi.requests.Session.request`, which every curl_cffi
+call goes through, so the claude-client package runs for real and nothing here depends on its
+internals."""
 
+import ipaddress
 import json
-from collections.abc import Mapping
+import socket
+import sys
+from collections.abc import Generator, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
 import pytest
+from curl_cffi import Curl, CurlOpt
 from curl_cffi.requests import Headers, Response, Session
 
 from knowledger.claude_client import ClaudeClient
+
+# --- No test reaches the internet (#158) -------------------------------------------------
+#
+# Python's sockets and curl_cffi are watched separately: libcurl opens its own connections,
+# which Python never sees. A blocked attempt raises and is also recorded, so the test fails
+# even if the code under test swallows the error. Bots that tests start as separate processes
+# don't load this file, so they aren't covered.
+
+_SOCKET_SENDS = frozenset({"socket.connect", "socket.sendto", "socket.sendmsg"})
+_NAME_LOOKUPS = frozenset({"socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyaddr"})
+_GUARDED_EVENTS = _SOCKET_SENDS | _NAME_LOOKUPS
+
+# What has been blocked and not reported yet.
+_blocked: list[str] = []
+
+
+class InternetBlockedError(Exception):
+    """Not an OSError, so that nothing retries it as a network blip."""
+
+
+def _is_local(host: object) -> bool:
+    if isinstance(host, bytes):
+        host = host.decode(errors="replace")
+    if host is None or host == "":  # this machine, to getaddrinfo() and bind()
+        return True
+    if not isinstance(host, str):
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(host.partition("%")[0])
+    except ValueError:
+        return False
+    return address.is_loopback or address.is_unspecified
+
+
+def _block(destination: str) -> NoReturn:
+    _blocked.append(destination)
+    raise InternetBlockedError(f"Tests can't reach the internet: {destination}")
+
+
+def _guard_socket(event: str, args: tuple[Any, ...]) -> None:
+    # Runs on every audit event of the process, so leave early.
+    if event not in _GUARDED_EVENTS:
+        return
+    if event in _NAME_LOOKUPS:
+        if not _is_local(args[0]):
+            _block(f"name lookup of {args[0]!r}")
+        return
+    sock, address = args
+    # No address: sendmsg() on a socket that connect() already checked.
+    if address is None or sock.family == socket.AF_UNIX:
+        return
+    if not _is_local(address[0]):
+        _block(f"{event} to {address!r}")
+
+
+_real_setopt = Curl.setopt
+
+
+def _guarded_setopt(self: Curl, option: CurlOpt, value: Any) -> int:
+    if option == CurlOpt.URL:
+        url = value.decode() if isinstance(value, bytes) else value
+        host = urlsplit(url if "://" in url else f"//{url}").hostname
+        if host is None or not _is_local(host):
+            _block(f"curl_cffi to {url}")
+    return _real_setopt(self, option, value)
+
+
+# Once per process, and for as long as it lasts: an audit hook can't be removed.
+sys.addaudithook(_guard_socket)
+Curl.setopt = _guarded_setopt
+
+
+def _fail_if_blocked() -> Generator[None, object, object]:
+    try:
+        return (yield)
+    finally:
+        if _blocked:
+            destinations = "; ".join(dict.fromkeys(_blocked))
+            _blocked.clear()
+            pytest.fail(f"The test tried to reach the internet: {destinations}", pytrace=False)
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_setup() -> Generator[None, object, object]:
+    return (yield from _fail_if_blocked())
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_call() -> Generator[None, object, object]:
+    return (yield from _fail_if_blocked())
+
+
+@pytest.hookimpl(wrapper=True, tryfirst=True)
+def pytest_runtest_teardown() -> Generator[None, object, object]:
+    """Outermost, so it looks after every fixture has cleaned up."""
+    return (yield from _fail_if_blocked())
+
+
+# --- A fake claude.ai ------------------------------------------------------------------------
 
 API = "https://claude.ai/api"
 ORG_ID = "org-1"

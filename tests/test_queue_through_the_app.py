@@ -1,13 +1,15 @@
-"""The overwrite button, /refresh and a restart, as the owner uses them.
+"""The overwrite button, /refresh and a restart, as the owner uses them, and what a stranger
+gets from the same messages and buttons.
 
 Messages and button taps go through the bot's real application, with Telegram and claude.ai
-faked at the HTTP level. Only the two calls to YouTube are replaced. A video counts as
+faked at the HTTP level. Only the calls to YouTube are replaced. A video counts as
 "still waiting" when a later /refresh saves it.
 """
 
 import asyncio
 import json
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -20,15 +22,17 @@ import pytest
 from telegram import Update
 from telegram.ext import Application
 
-from knowledger.bot import build_application
+from knowledger.bot import _COMMANDS, build_application
 from knowledger.config import (
     ClaudeSettings,
     Config,
     LoggerConfig,
+    PollerSettings,
     StorageSettings,
     TelegramSettings,
 )
 from knowledger.queue import Queue
+from knowledger.subscriptions import ResolvedChannel
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
 
@@ -72,6 +76,7 @@ class FakeTelegram:
     """The chat as the owner sees it: each of the bot's messages as it reads now."""
 
     messages: dict[int, Message] = field(default_factory=dict)
+    popups: list[str] = field(default_factory=list)  # the bot's answers to button taps
 
     async def handle(self, _transport: object, request: httpx.Request) -> httpx.Response:
         params = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
@@ -89,7 +94,7 @@ class FakeTelegram:
             case "editMessageReplyMarkup":
                 self.messages[int(params["message_id"])].buttons = _buttons(params)
             case "answerCallbackQuery":
-                pass
+                self.popups.append(params.get("text", ""))
             case method:
                 raise AssertionError(f"Unexpected Telegram call: {method}")
         return httpx.Response(HTTPStatus.OK, json={"ok": True, "result": result})
@@ -97,12 +102,14 @@ class FakeTelegram:
 
 @dataclass(slots=True)
 class Chat:
-    """The owner talking to one run of the bot. Each call returns once the bot is done."""
+    """Someone talking to one run of the bot, the owner unless `user_id` says otherwise. Each
+    call returns once the bot is done."""
 
     app: Application
     telegram: FakeTelegram
     runner: asyncio.Runner
     _ids: Iterator[int] = field(default_factory=lambda: count(1000))
+    user_id: int = 1
 
     def send(self, text: str) -> str:
         """Type `text`, and return the bot's reply to it as it reads in the end."""
@@ -112,9 +119,10 @@ class Chat:
 
     def type(self, text: str) -> None:
         """Type `text`, which the bot may leave unanswered."""
-        entities = [{"type": "bot_command", "offset": 0, "length": len(text)}]
+        command = text.split()[0]
+        entities = [{"type": "bot_command", "offset": 0, "length": len(command)}]
         message = _telegram_message(next(self._ids)) | {
-            "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+            "from": self._sender(),
             "text": text,
             "entities": entities if text.startswith("/") else [],
         }
@@ -129,7 +137,7 @@ class Chat:
         )
         query = {
             "id": str(next(self._ids)),
-            "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+            "from": self._sender(),
             "chat_instance": "1",
             "data": data,
             "message": _telegram_message(message_id),
@@ -140,6 +148,9 @@ class Chat:
     def buttons(self) -> list[str]:
         """The buttons under the bot's newest message."""
         return list(self.telegram.messages[max(self.telegram.messages)].buttons)
+
+    def _sender(self) -> dict[str, object]:
+        return {"id": self.user_id, "is_bot": False, "first_name": f"User {self.user_id}"}
 
     def _deliver(self, content: dict[str, object]) -> None:
         update = Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
@@ -439,3 +450,95 @@ def test_more_button_shows_every_project(
     chat.tap("More...")
 
     assert chat.buttons() == ["Reviews", "Archive"]
+
+
+# --- A stranger ----------------------------------------------------------------------
+
+STRANGER = 2  # not in allowed_user_ids
+WATCHED = {"handle": "@watched", "name": "Watched", "channel_id": "UC-watched"}
+
+
+@pytest.fixture
+def channels_file(config: Config) -> Path:
+    path = config.storage.data_dir / "channels.json"
+    path.write_text(json.dumps([WATCHED]))
+    return path
+
+
+@pytest.fixture
+def watching_chat(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    channels_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Chat:
+    """A bot with one watched channel, so that every command has something to act on."""
+    channel = ResolvedChannel("@made-up", "Made Up", "UC-made-up")
+    monkeypatch.setattr("knowledger.bot.resolve_subscription", lambda *_args: channel)
+    return start_bot(replace(config, poller=PollerSettings(channels_path=channels_file)))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/start",
+        *(f"/{name} @made-up" if usage else f"/{name}" for name, usage, _ in _COMMANDS),
+        LINK,
+    ],
+)
+def test_a_strangers_message_gets_nothing(
+    watching_chat: Chat,
+    claude_http: FakeClaudeHttp,
+    text: str,
+) -> None:
+    replace(watching_chat, user_id=STRANGER).type(text)
+
+    assert watching_chat.telegram.messages == {}
+    assert claude_http.sent == []
+    assert watching_chat.send(text)  # the owner gets a reply to the same words
+
+
+def _bring_up_projects(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send(LINK)
+
+
+def _bring_up_subscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send("/subscribe @made-up")
+
+
+def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send("/unsubscribe")
+
+
+@pytest.mark.parametrize(
+    ("bring_up", "label", "owners_result"),
+    [
+        pytest.param(_bring_up_projects, "Reviews", "Saved to", id="project"),
+        pytest.param(_ask_to_overwrite, "Overwrite", "Replaced in", id="overwrite"),
+        pytest.param(_ask_to_overwrite, "Skip", "Skipped", id="skip"),
+        pytest.param(_bring_up_subscribe, "Archive", "Watching", id="subscribe"),
+        pytest.param(_bring_up_unsubscribe, "Watched", "Stopped watching", id="unsubscribe"),
+    ],
+)
+def test_a_strangers_tap_does_nothing(
+    watching_chat: Chat,
+    claude_http: FakeClaudeHttp,
+    channels_file: Path,
+    bring_up: Callable[[Chat, FakeClaudeHttp], None],
+    label: str,
+    owners_result: str,
+) -> None:
+    bring_up(watching_chat, claude_http)
+    telegram = watching_chat.telegram
+    messages = deepcopy(telegram.messages)
+    popups = len(telegram.popups)
+    requests = len(claude_http.sent)
+    channels = channels_file.read_text()
+
+    replace(watching_chat, user_id=STRANGER).tap(label)
+
+    assert telegram.popups[popups:] == ["Access denied."]
+    assert telegram.messages == messages
+    assert len(claude_http.sent) == requests
+    assert channels_file.read_text() == channels
+    assert owners_result in watching_chat.tap(label)  # the button was live

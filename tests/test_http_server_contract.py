@@ -12,9 +12,11 @@ real probe answer it through the claude_http fixture."""
 
 import asyncio
 import json
+import os
 from http import HTTPStatus
 from pathlib import Path
 from typing import cast
+from unittest import mock
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -27,11 +29,12 @@ from knowledger.config import (
     LoggerConfig,
     TelegramSettings,
     TokenServerSettings,
+    load_config,
 )
 from knowledger.http_server import build_aiohttp_app
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import QueueProcessor
-from tests.conftest import ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import ONE_ORG, ORG_ID, FakeClaudeHttp, SentRequest, http_response
 
 
 def _config(**token_server_overrides) -> Config:
@@ -125,7 +128,7 @@ def test_valid_secret_and_token_updates(claude_http: FakeClaudeHttp) -> None:
     assert claude_http.token_used_by(client) == "new-token"
 
 
-def test_an_adopted_token_uploads_what_was_waiting(claude_http: FakeClaudeHttp) -> None:
+def _leave_a_video_waiting(claude_http: FakeClaudeHttp) -> None:
     Queue().enqueue(
         QueueEntry(
             project_id="p1",
@@ -141,13 +144,21 @@ def test_an_adopted_token_uploads_what_was_waiting(claude_http: FakeClaudeHttp) 
     docs = f"/organizations/{ORG_ID}/projects/p1/docs"
     claude_http.reply("GET", docs, http_response(body=[]))
     claude_http.reply("POST", docs, http_response(HTTPStatus.CREATED, {}))
+
+
+def _uploads(claude_http: FakeClaudeHttp) -> list[SentRequest]:
+    return [request for request in claude_http.sent if request.method == "POST"]
+
+
+def test_an_adopted_token_uploads_what_was_waiting(claude_http: FakeClaudeHttp) -> None:
+    _leave_a_video_waiting(claude_http)
     telegram_app = FakeTelegramApp()
 
     asyncio.run(
         _post(_config(), {"secret": "s3cr3t", "token": "new-token"}, telegram_app=telegram_app),
     )
 
-    [upload] = [request for request in claude_http.sent if request.method == "POST"]
+    [upload] = _uploads(claude_http)
     assert upload.token == "new-token"
     assert json.loads(upload.body or "")["file_name"] == "Youtube - Ch - Waiting"
     [message] = telegram_app.bot.sent
@@ -284,3 +295,94 @@ def test_force_does_not_skip_the_secret_check(
 
     assert status == 403
     assert claude_http.token_used_by(client) == "dedicated-token"
+
+
+ANOTHER_ORG = http_response(body=[{"uuid": "someone-elses-org", "capabilities": ["chat"]}])
+
+
+@pytest.fixture
+def one_account_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Config:
+    """The config as the bot reads it, with PERSONAL_ORG_ID naming the fake claude.ai's org."""
+    monkeypatch.setattr("knowledger.config.load_dotenv", lambda **_options: None)
+    env = {
+        "TELEGRAM_BOT_TOKEN": "123:made-up",
+        "CLAUDE_SESSION_TOKEN": "initial-token",
+        "ALLOWED_USER_IDS": "1",
+        "DATA_DIR": str(tmp_path),
+        "TOKEN_SERVER_PORT": "8080",
+        "TOKEN_UPDATE_SECRET": "s3cr3t",
+        "PERSONAL_ORG_ID": ORG_ID,
+    }
+    with mock.patch.dict(os.environ, env, clear=True):
+        return load_config()
+
+
+def _client_with_a_saved_token(tmp_path: Path) -> tuple[ClaudeClient, Path]:
+    saved = tmp_path / "session_token.json"
+    saved.write_text(json.dumps({"token": "initial-token"}))
+    return ClaudeClient("initial-token", persist_path=saved), saved
+
+
+@pytest.mark.parametrize("force", [False, True], ids=["plain", "forced"])
+def test_another_accounts_token_is_refused_and_changes_nothing(
+    one_account_config: Config,
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+    force: bool,
+) -> None:
+    _leave_a_video_waiting(claude_http)
+    # The posted token's account first. The bot's own from then on, so that a token taken by
+    # mistake would get as far as uploading.
+    claude_http.reply("GET", "/organizations", ANOTHER_ORG, ONE_ORG)
+    client, saved = _client_with_a_saved_token(tmp_path)
+    before = saved.read_bytes()
+
+    status, body = asyncio.run(
+        _post(
+            one_account_config,
+            {"secret": "s3cr3t", "token": "other-token", "force": force},
+            client,
+        ),
+    )
+
+    assert status == HTTPStatus.FORBIDDEN
+    assert body == {"error": "token belongs to wrong account"}
+    assert [request.token for request in claude_http.sent] == ["other-token"]
+    assert saved.read_bytes() == before
+    assert claude_http.token_used_by(client) == "initial-token"
+
+
+def test_the_configured_accounts_token_is_adopted(
+    one_account_config: Config,
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+) -> None:
+    client, saved = _client_with_a_saved_token(tmp_path)
+
+    status, body = asyncio.run(
+        _post(one_account_config, {"secret": "s3cr3t", "token": "new-token"}, client),
+    )
+
+    assert status == HTTPStatus.OK
+    assert body == {"outcome": "adopted"}
+    assert json.loads(saved.read_text()) == {"token": "new-token"}
+    assert claude_http.token_used_by(client) == "new-token"
+
+
+def test_a_token_that_cannot_be_saved_is_not_used(
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+) -> None:
+    _leave_a_video_waiting(claude_http)
+    in_the_way = tmp_path / "session_token.json"
+    in_the_way.mkdir()  # nothing can be written over a folder, not even by root
+    client = ClaudeClient("initial-token", persist_path=in_the_way)
+
+    status, body = asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "new-token"}, client),
+    )
+
+    assert status == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert body == {"error": "failed to persist token"}
+    assert _uploads(claude_http) == []
+    assert claude_http.token_used_by(client) == "initial-token"
