@@ -53,6 +53,9 @@ class FakeClaudeClient:
         self.upload_calls = 0
         self.fail_auth_times = 0
 
+    def list_projects(self):
+        return []
+
     def list_docs(self, project_id):
         return list(self.docs.get(project_id, []))
 
@@ -214,6 +217,19 @@ def test_add_supersedes_when_overwrite_intent_changes(tmp_path: Path) -> None:
     assert store.add(overwrite) is False
     assert store.load() == [overwrite]
 
+    other_overwrite = _entry("v1", file_name="f1", overwrite_doc_uuid="other-uuid")
+    assert store.add(other_overwrite) is True
+    assert store.load() == [other_overwrite]
+
+
+def test_plain_request_does_not_cancel_a_blocked_overwrite(tmp_path: Path) -> None:
+    store = PendingTranscriptStore(path=tmp_path / "p.json")
+    overwrite = _entry("v1", overwrite_doc_uuid="old-uuid")
+    store.add(overwrite)
+
+    assert store.add(_entry("v1")) is False
+    assert store.load() == [overwrite]
+
 
 # --- drain_pending_transcripts -----------------------------------------------------
 
@@ -278,7 +294,7 @@ def test_successful_retry_uploads_and_notifies_and_drops_entry(tmp_path: Path) -
     assert history[0].channel_name == "Ch1"
 
 
-def test_already_exists_drops_entry_silently(tmp_path: Path) -> None:
+def test_already_exists_drops_entry_without_uploading(tmp_path: Path) -> None:
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
     app = FakeTelegramApp()
@@ -290,7 +306,6 @@ def test_already_exists_drops_entry_silently(tmp_path: Path) -> None:
         asyncio.run(_drain(app, _config(tmp_path), client, queue, store))
 
     assert store.load() == []
-    assert app.bot.sent == []
     assert client.upload_calls == 0
 
 

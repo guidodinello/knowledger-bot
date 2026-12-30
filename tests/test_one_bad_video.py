@@ -14,6 +14,7 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
+from claude_client import CloudflareChallengeError, ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 from telegram.ext import Application
 
@@ -79,6 +80,7 @@ class FakeClaudeClient:
         self.crashes_on = ""
         self.uploads_fail = False
         self.token_is_dead = False
+        self.refuses_with: AuthError | None = None
 
     def list_projects(self) -> list[dict]:
         # Answers with a dead token too: a running bot has the list cached.
@@ -104,6 +106,8 @@ class FakeClaudeClient:
     def _check_token(self) -> None:
         if self.token_is_dead:
             raise AuthError("expired")
+        if self.refuses_with is not None:
+            raise self.refuses_with
 
 
 @dataclass(slots=True)
@@ -409,6 +413,36 @@ def test_bad_cookies_file_is_one_message_and_loses_nothing(world: World, loop: L
     assert len(world.client.saved) == 3
 
 
+REFUSALS = [
+    pytest.param(ForbiddenError("no"), "claude.ai refused this project", id="project"),
+    pytest.param(
+        CloudflareChallengeError("no", status_code=403),
+        "Something blocked the way to claude.ai",
+        id="block",
+    ),
+]
+
+
+@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+def test_refusal_that_is_not_about_the_token_does_not_ask_for_one(
+    world: World,
+    loop: Loop,
+    refusal: AuthError,
+    reason: str,
+) -> None:
+    loop.put("v")
+    world.client.refuses_with = refusal
+
+    loop.check()
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert "Title v" in text
+    assert "The transcript is queued" in text
+    assert "token" not in text
+    assert QueueLoop(world).waiting == ["v"]
+
+
 def test_persistence_error_is_still_fatal(world: World, loop: Loop) -> None:
     loop.put("v1", "v2")
     world.errors["v1"] = PersistenceError(Path("state.json"), "disk full")
@@ -656,6 +690,48 @@ def test_blocked_overwrite_is_confirmed_once(world: World, blocked_list: Blocked
     assert blocked_list.waiting == []
     [text] = world.app.bot.texts
     assert "Saved — the transcript came through" in text
+
+
+@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+def test_blocked_overwrite_that_is_refused_says_why(
+    world: World,
+    blocked_list: BlockedListLoop,
+    refusal: AuthError,
+    reason: str,
+) -> None:
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+    world.client.refuses_with = refusal
+
+    blocked_list.check()
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert "token" not in text
+    [entry] = world.queue.peek()
+    assert (entry.overwrite_doc_uuid, entry.upload_attempts) == ("old copy", 1)
+
+
+@pytest.mark.parametrize(
+    ("overwrite_doc_uuid", "confirmation"),
+    [(None, "Already in <b>Proj</b>"), ("gone", "Already replaced in <b>Proj</b>")],
+    ids=["new", "overwrite"],
+)
+def test_blocked_video_that_is_already_there_is_confirmed(
+    world: World,
+    blocked_list: BlockedListLoop,
+    overwrite_doc_uuid: str | None,
+    confirmation: str,
+) -> None:
+    world.client.doc_names["p"] = ["Doc Title v"]
+    blocked_list.put("v", overwrite_doc_uuid=overwrite_doc_uuid)
+
+    blocked_list.check()
+    blocked_list.check()
+
+    [text] = world.app.bot.texts
+    assert confirmation in text
+    assert "Title v" in text
+    assert blocked_list.waiting == []
 
 
 # --- The two loops together ----------------------------------------------------------

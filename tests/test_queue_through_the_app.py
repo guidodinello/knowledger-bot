@@ -29,6 +29,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
 from knowledger.youtube import VideoMetadata
@@ -43,6 +44,10 @@ OLD_DOC = {"uuid": "old-doc", "file_name": DOC_NAME}
 CREATED = http_response(HTTPStatus.CREATED, {})
 DELETED = http_response(HTTPStatus.NO_CONTENT, {})
 BROKEN = http_response(HTTPStatus.INTERNAL_SERVER_ERROR, {})
+# Neither comes from claude.ai itself, so neither says anything about the token.
+CLOUDFLARE_BLOCK = http_response(HTTPStatus.FORBIDDEN, "<title>Just a moment...</title>")
+UNRECOGNISED_BLOCK = http_response(HTTPStatus.FORBIDDEN, "<h1>Blocked</h1>", {"server": "proxy"})
+FORBIDDEN_PROJECT = http_response(HTTPStatus.FORBIDDEN, {"error": {}})
 DEAD_TOKEN = http_response(
     HTTPStatus.FORBIDDEN,
     {"error": {"details": {"error_code": "account_session_invalid"}}},
@@ -381,7 +386,9 @@ GONE_DOCS = f"/organizations/{ORG_ID}/projects/gone/docs"
     "answer",
     [
         pytest.param(http_response(HTTPStatus.NOT_FOUND, {"error": {}}), id="deleted-project"),
-        pytest.param(http_response(HTTPStatus.FORBIDDEN, {"error": {}}), id="forbidden-project"),
+        pytest.param(FORBIDDEN_PROJECT, id="forbidden-project"),
+        pytest.param(CLOUDFLARE_BLOCK, id="cloudflare-block"),
+        pytest.param(UNRECOGNISED_BLOCK, id="unrecognised-block"),
         pytest.param(http_response(body={"not": "a list"}), id="odd-answer"),
         pytest.param(http_response(body="<html>not JSON"), id="not-json"),
     ],
@@ -413,9 +420,130 @@ def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
     claude_http: FakeClaudeHttp,
 ) -> None:
     _ask_to_overwrite(chat, claude_http)
-    claude_http.reply("GET", DOCS, http_response(HTTPStatus.FORBIDDEN, {"error": {}}))
+    claude_http.reply("GET", DOCS, FORBIDDEN_PROJECT)
 
     assert "Couldn't replace it just now" in chat.tap("Overwrite")
+
+
+@pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, CLOUDFLARE_BLOCK], ids=["project", "block"])
+def test_tapping_overwrite_can_be_the_attempt_that_reports_it_as_stuck(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+) -> None:
+    failing = {"overwrite_doc_uuid": "old-doc", "upload_attempts": MAX_UPLOAD_ATTEMPTS - 1}
+    _write_queue(config, _saved_entry("abc123", **failing))
+    chat = start_bot(config)
+    _ask_to_overwrite(chat, claude_http)
+    claude_http.reply("GET", DOCS, answer)
+
+    chat.tap("Overwrite")
+
+    assert any(
+        f"Stuck after {MAX_UPLOAD_ATTEMPTS}" in m.text for m in chat.telegram.messages.values()
+    )
+
+
+def _block_uploads_of(claude_http: FakeClaudeHttp, *video_ids: str) -> None:
+    """As a firewall rule that matches something in those transcripts would."""
+    names = {f"Doc {video_id}" for video_id in video_ids}
+
+    def answer(body: str | None) -> Response:
+        return CLOUDFLARE_BLOCK if json.loads(body or "")["file_name"] in names else CREATED
+
+    claude_http.reply("POST", DOCS, answer)
+
+
+def test_blocked_uploads_do_not_hold_up_the_ones_between_them(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, *(_saved_entry(v) for v in ("a", "b", "c", "d")))
+    _block_uploads_of(claude_http, "a", "c")
+
+    assert "2 queued upload(s) saved, 2 still failing" in start_bot(config).send("/refresh")
+    waiting = Queue(path=config.storage.queue_file).peek()
+    assert [(e.video_id, e.upload_attempts) for e in waiting] == [("a", 1), ("c", 1)]
+
+
+@pytest.mark.parametrize("block", [CLOUDFLARE_BLOCK, UNRECOGNISED_BLOCK], ids=["cf", "other"])
+def test_general_block_stops_the_run_at_the_second_entry(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    block: Response,
+) -> None:
+    _write_queue(config, *(_saved_entry(v) for v in ("a", "b", "c", "d")))
+    claude_http.reply("GET", DOCS, block)
+
+    status = start_bot(config).send("/refresh")
+
+    assert "0 queued upload(s) saved, 4 still failing" in status
+    assert "token" not in status
+    assert claude_http.calls("GET").count(f"{API}{DOCS}") == 2
+    waiting = Queue(path=config.storage.queue_file).peek()
+    assert [(e.state, e.upload_attempts) for e in waiting] == [
+        ("pending", 1),
+        ("pending", 1),
+        ("pending", 0),
+        ("pending", 0),
+    ]
+
+
+def test_overwrite_blocked_after_its_delete_is_finished_by_the_next_run(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"), _saved_entry("b"))
+    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]), http_response(body=[]))
+    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    _block_uploads_of(claude_http, "a")
+    chat = start_bot(config)
+    assert "1 queued upload(s) saved, 1 still failing" in chat.send("/refresh")
+    assert len(claude_http.calls("DELETE")) == 1
+
+    claude_http.reply("POST", DOCS, CREATED)
+
+    assert "1 queued upload(s) saved." in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == ["Doc a", "Doc b", "Doc a"]
+    assert Queue(path=config.storage.queue_file).peek() == []
+
+
+@pytest.mark.parametrize(
+    ("answer", "reason"),
+    [
+        pytest.param(FORBIDDEN_PROJECT, "claude.ai refused this project", id="project"),
+        pytest.param(CLOUDFLARE_BLOCK, "Something blocked the way to claude.ai", id="block"),
+    ],
+)
+def test_upload_refused_for_another_reason_is_not_blamed_on_the_token(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Response,
+    reason: str,
+) -> None:
+    claude_http.reply("GET", DOCS, answer)
+
+    chat.send(LINK)
+    queued = chat.tap("Reviews")
+
+    assert reason in queued
+    assert "The transcript is queued" in queued
+    assert "token" not in queued
+
+    def disk_full(*_args: object) -> None:
+        raise PersistenceIOError(Path("q.json"), "disk full")
+
+    monkeypatch.setattr(Queue, "enqueue", disk_full)
+    chat.send(LINK)
+    lost = chat.tap("Reviews")
+
+    assert "send the link again" in lost
+    assert "token" not in lost
 
 
 # --- What gets the retry queue moving ------------------------------------------------

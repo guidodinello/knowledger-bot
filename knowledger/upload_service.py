@@ -14,9 +14,10 @@ whatever their own adapter needs to say or do."""
 import threading
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import Enum, auto
 from pathlib import Path
 
-from claude_client import ForbiddenError
+from claude_client import CloudflareChallengeError, ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
@@ -49,17 +50,24 @@ class AlreadyExists:
     """A doc with this file_name already exists — nothing was uploaded this call."""
 
 
+class Refusal(Enum):
+    """What an AuthError was really about. Only TOKEN is solved by a new token."""
+
+    TOKEN = auto()
+    PROJECT = auto()  # claude.ai refused this project; others may still work
+    BLOCK = auto()  # Cloudflare or a proxy answered, and not claude.ai
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredForAuth:
-    """The Claude session token is invalid/expired. Nothing was uploaded; the caller
-    decides how to persist this for retry (a fresh queue entry, or releasing one
-    already claimed) — that's adapter-specific, not this module's concern."""
+    """The upload was refused, usually because the Claude session token is invalid or
+    expired: see `refusal`. Nothing was uploaded; the caller decides how to persist this
+    for retry (a fresh queue entry, or releasing one already claimed) — that's
+    adapter-specific, not this module's concern."""
 
     step: str  # e.g. "listing project documents", "deleting the old document", "uploading..."
     error: str
-    # claude.ai refused this project and not the token, so a new token won't help and other
-    # projects may still work.
-    only_this_project: bool = False
+    refusal: Refusal
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,7 +83,14 @@ UploadOutcome = Uploaded | AlreadyExists | DeferredForAuth | RetryPending
 
 
 def _deferred(step: str, error: AuthError) -> DeferredForAuth:
-    return DeferredForAuth(step, str(error), only_this_project=isinstance(error, ForbiddenError))
+    match error:
+        case ForbiddenError():
+            refusal = Refusal.PROJECT
+        case CloudflareChallengeError():
+            refusal = Refusal.BLOCK
+        case _:
+            refusal = Refusal.TOKEN
+    return DeferredForAuth(step, str(error), refusal)
 
 
 class TranscriptUploadService:

@@ -28,9 +28,10 @@ from .claude_client import ClaudeClient
 from .config import Config
 from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
+from .project_names import project_names
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
 from .queue_processor import QueueProcessor
-from .telegram_format import esc, fmt_days, subject
+from .telegram_format import bold, esc, fmt_days, subject
 from .transcript import (
     EXPLANATIONS,
     UNPLAYABLE_GIVE_UP_AFTER,
@@ -45,6 +46,7 @@ from .transcript import (
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Refusal,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -104,12 +106,11 @@ class PendingTranscriptStore:
             ) from e
 
     def add(self, entry: PendingTranscript) -> bool:
-        """Persist entry, deduped on project_id+video_id. If an existing entry for the
-        same video has a different ``overwrite_doc_uuid`` — the user's intent changed
-        between attempts, e.g. a plain upload became an overwrite — it is replaced
-        rather than silently dropped, since keeping the older intent would mean the
-        drain later resolves the wrong outcome. Returns False only when an entry with
-        the exact same intent is already queued."""
+        """Persist entry, deduped on project_id+video_id. Returns False, without writing, if
+        what is already waiting for the same video covers it.
+
+        Same rule as Queue.enqueue: an overwrite takes the place of a plain upload, or of an
+        overwrite of another document, and a plain upload never cancels an overwrite."""
         entries = self.load()
         existing = next(
             (
@@ -120,7 +121,7 @@ class PendingTranscriptStore:
             None,
         )
         if existing is not None:
-            if existing.overwrite_doc_uuid == entry.overwrite_doc_uuid:
+            if entry.overwrite_doc_uuid in (None, existing.overwrite_doc_uuid):
                 return False
             self._save([entry if e is existing else e for e in entries])
             return True
@@ -234,10 +235,20 @@ HOW_TO_RESUME = (
 )
 
 
-def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
-    """The shared copy for every auth-blocked transcript that made it into Queue."""
-    tail = HOW_TO_RESUME if newly_queued else f"It was already queued. {HOW_TO_RESUME}"
-    return f"⏳ Waiting on a valid token\n{subject_line}\n\n{tail}"
+def refused_message(subject_line: str, refusal: Refusal, *, newly_queued: bool) -> str:
+    """The shared copy for every refused transcript that made it into Queue. Only promises
+    that a new token will help when the token is what was refused."""
+    next_steps = "I'll try again by myself."
+    match refusal:
+        case Refusal.TOKEN:
+            headline = "Waiting on a valid token"
+            next_steps = HOW_TO_RESUME
+        case Refusal.PROJECT:
+            headline = "claude.ai refused this project"
+        case Refusal.BLOCK:
+            headline = "Something blocked the way to claude.ai"
+    queued = "The transcript is queued." if newly_queued else "The transcript was already queued."
+    return f"⏳ {headline}\n{subject_line}\n\n{queued} {next_steps}"
 
 
 async def _drain_one(
@@ -322,16 +333,26 @@ async def _drain_one(
             )
         case AlreadyExists():
             logger.info("Doc already exists, dropping pending transcript: %s", file_name)
+            names = await project_names(client, config)
             leave_list()
-        case DeferredForAuth():
+            project_name = bold(names.get(entry.project_id, entry.project_id))
+            # The same words as the chat's own answers, which this one stands in for.
+            text = (
+                f"Already in {project_name}\n{entry.subject_line}\n\nNothing uploaded."
+                if entry.overwrite_doc_uuid is None
+                else f"✅ Already replaced in {project_name}\n{entry.subject_line}"
+            )
+            await notify_chat(app, entry.chat_id, text)
+        case DeferredForAuth(refusal=refusal):
             # In this order: if the second write fails, the request is in both files, not in none.
             added = queued or _move_to_retry_queue(queue, entry, transcript, file_name)
             leave_list()
             await notify_chat(
                 app,
                 entry.chat_id,
-                token_expired_message(
+                refused_message(
                     entry.subject_line,
+                    refusal,
                     newly_queued=added is not None,
                 ),
             )

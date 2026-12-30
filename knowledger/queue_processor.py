@@ -20,6 +20,7 @@ from .telegram_format import cap_message, subject
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Refusal,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -40,7 +41,7 @@ class DrainResult:
     uploaded: int = 0
     already_existed: int = 0
     failed_auth: int = 0  # waiting for a valid token, whether this run got to them or not
-    failed_other: int = 0
+    failed_other: int = 0  # also those not tried because everything is being blocked
 
 
 class QueueProcessor:
@@ -56,10 +57,13 @@ class QueueProcessor:
         config: Config,
         client: ClaudeClient,
     ) -> DrainResult:
-        """Try every queued entry once, and stop at the first sign of a dead token."""
+        """Try every queued entry once. Stop at the first sign of a dead token, or when two
+        entries in a row are blocked on the way to claude.ai: one could be blocked for what
+        it contains, but two mean that the rest would be blocked too."""
         service = TranscriptUploadService(client, config.storage.data_dir)
         result = DrainResult()
         attempted: set[str] = set()
+        last_was_blocked = False
 
         def claim_next() -> QueueEntry | None:
             return self._queue.claim(exclude=frozenset(attempted))
@@ -67,6 +71,7 @@ class QueueProcessor:
         while (tried := await self._try_one(service, claim_next)) is not None:
             entry, outcome = tried
             attempted.add(entry.id)
+            is_blocked = isinstance(outcome, DeferredForAuth) and outcome.refusal is Refusal.BLOCK
             match outcome:
                 case Uploaded():
                     result.uploaded += 1
@@ -78,14 +83,21 @@ class QueueProcessor:
                     # but the bot stopped before it could say so.
                     if entry.overwrite_doc_uuid is not None:
                         await _confirm(telegram_app, entry)
-                case RetryPending():
+                case DeferredForAuth(refusal=Refusal.TOKEN):
+                    result.failed_auth = 1 + self._count_not_in(attempted)
+                    break
+                case DeferredForAuth() | RetryPending():
                     result.failed_other += 1
                     await _alert_if_stuck(telegram_app, config, entry)
-                case DeferredForAuth():
-                    not_tried = [e for e in self._queue.peek() if e.id not in attempted]
-                    result.failed_auth = 1 + len(not_tried)
-                    break
+            if is_blocked and last_was_blocked:
+                logger.warning("Two entries in a row were blocked; leaving the rest for later")
+                result.failed_other += self._count_not_in(attempted)
+                break
+            last_was_blocked = is_blocked
         return result
+
+    def _count_not_in(self, attempted: set[str]) -> int:
+        return sum(e.id not in attempted for e in self._queue.peek())
 
     async def process_now(
         self,
@@ -112,8 +124,11 @@ class QueueProcessor:
         if tried is None:
             return AlreadyExists()
         entry, outcome = tried
-        if isinstance(outcome, RetryPending):
-            await _alert_if_stuck(telegram_app, config, entry)
+        match outcome:
+            case DeferredForAuth(refusal=Refusal.PROJECT | Refusal.BLOCK) | RetryPending():
+                await _alert_if_stuck(telegram_app, config, entry)
+            case _:
+                pass
         return outcome
 
     async def _try_one(
@@ -123,6 +138,9 @@ class QueueProcessor:
     ) -> tuple[QueueEntry, UploadOutcome] | None:
         """Claim an entry, upload it, and finish or release it. None if there's nothing to
         claim.
+
+        A dead token isn't the entry's fault. Anything else that may be about this entry
+        alone counts as a failed attempt, so that it ends in a message.
 
         A PersistenceError propagates and can leave the entry claimed, as a crash does.
         Whoever runs next recovers it."""
@@ -137,18 +155,17 @@ class QueueProcessor:
             match outcome:
                 case Uploaded() | AlreadyExists():
                     self._queue.ack(entry.id)
-                case DeferredForAuth():
+                case DeferredForAuth(refusal=Refusal.TOKEN):
                     self._queue.release(entry.id)
-                case RetryPending(step=step, error=error):
+                case DeferredForAuth(step=step, error=error) | RetryPending(step=step, error=error):
                     logger.warning("Queue retry failed: %s, %s: %s", entry.file_name, step, error)
                     self._queue.release(entry.id, increment_attempts=True)
             return entry, outcome
 
     @staticmethod
     async def _upload(service: TranscriptUploadService, entry: QueueEntry) -> UploadOutcome:
-        """Only returns DeferredForAuth when the token itself is the problem. Anything that
-        may be about this entry alone is a failed attempt, so that it ends in a message
-        instead of holding up the entries behind it."""
+        """An unexpected error is a failed attempt, so that it doesn't hold up the entries
+        behind this one."""
         # `entry.file_name` is uploaded as-is, unlike pending_transcripts._drain_one,
         # which re-resolves a degraded (dateless) name before uploading. Deliberate:
         # an entry is in *this* queue because Claude's token expired, not because
@@ -159,7 +176,7 @@ class QueueProcessor:
         # re-resolved. Re-fetching metadata here would spend a round trip per entry on
         # every run, and these entries sit queued across many runs.
         try:
-            outcome = await asyncio.to_thread(
+            return await asyncio.to_thread(
                 service.upload,
                 entry.project_id,
                 entry.transcript,
@@ -170,9 +187,6 @@ class QueueProcessor:
         except Exception as e:
             logger.exception("Unexpected error while uploading %s", entry.file_name)
             return RetryPending(step="unexpected error", error=repr(e))
-        if isinstance(outcome, DeferredForAuth) and outcome.only_this_project:
-            return RetryPending(step=outcome.step, error=outcome.error)
-        return outcome
 
 
 def _subject(entry: QueueEntry) -> str:

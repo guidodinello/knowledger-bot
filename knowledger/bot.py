@@ -35,10 +35,11 @@ from .pending_transcripts import (
     HOW_TO_RESUME,
     PendingTranscript,
     PendingTranscriptStore,
-    token_expired_message,
+    refused_message,
 )
 from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
+from .project_names import project_names
 from .queue import Queue, QueueEntry
 from .queue_processor import DrainResult, QueueProcessor
 from .subscriptions import (
@@ -78,6 +79,7 @@ from .transcript import (
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Refusal,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -527,20 +529,7 @@ def _project_label(value: str, names: dict[str, str]) -> str:
 
 
 async def _project_names(context: CustomContext) -> dict[str, str]:
-    """uuid -> project name, best effort. Display-only, so every failure degrades to an
-    empty mapping (callers fall back to printing the raw value) rather than an error:
-    not being able to name a project is no reason to refuse to list the channels."""
-    projects: list[Project] | None
-    try:
-        projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-    except AuthError, RequestException:
-        logger.warning("Could not load the live project list for display", exc_info=True)
-        try:
-            projects = load_persisted_projects(context.bot_data["config"].storage.data_dir)
-        except PersistenceError:
-            logger.exception("Could not load the cached project list for display")
-            projects = None
-    return {p["uuid"]: p["name"] for p in projects or []}
+    return await project_names(context.bot_data["claude_client"], context.bot_data["config"])
 
 
 def _channel_link(ch: Channel) -> str:
@@ -1192,7 +1181,7 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
-        case DeferredForAuth():
+        case DeferredForAuth(refusal=refusal):
             if update.effective_chat is None:
                 return
             entry = QueueEntry(
@@ -1211,11 +1200,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
                 logger.exception("Failed to enqueue %s", file_name)
                 await query.edit_message_text(
                     "Your session token has expired and I couldn't hold the transcript "
-                    "for later. Update the token and send the link again.",
+                    "for later. Update the token and send the link again."
+                    if refusal is Refusal.TOKEN
+                    else "The upload was refused and I couldn't hold the transcript for "
+                    "later. Wait a few minutes and send the link again.",
                 )
                 return
             await query.edit_message_text(
-                token_expired_message(subject_line, newly_queued=added is not None),
+                refused_message(subject_line, refusal, newly_queued=added is not None),
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
@@ -1355,10 +1347,10 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Replaced in {bold(project_name)}", None
             case AlreadyExists():
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
-            case DeferredForAuth():
+            case DeferredForAuth(refusal=Refusal.TOKEN):
                 headline = "⏳ Waiting on a valid token"
                 next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
-            case RetryPending():
+            case DeferredForAuth() | RetryPending():
                 headline = "⏳ Couldn't replace it just now"
                 next_steps = "It's queued and will retry automatically."
     text = f"{headline}\n{subject_line}" + (f"\n\n{next_steps}" if next_steps else "")
