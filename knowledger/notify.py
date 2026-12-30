@@ -1,6 +1,7 @@
 from collections import defaultdict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Hashable
 from dataclasses import dataclass, field
+from enum import Enum, auto
 
 from logger import get_logger
 from telegram import Bot
@@ -74,6 +75,13 @@ class ListedVideo:
     video_id: str
 
 
+class CheckProblem(Enum):
+    """A problem with the poller's check itself, which belongs to no video."""
+
+    LIST_REFUSED = auto()  # channels.json, or some of its rows, can't be used
+    CHECK_FAILED = auto()  # the check stopped halfway
+
+
 @dataclass(slots=True)
 class ReportedFailures:
     """What the user has already been told, so that a failure repeating at every check is
@@ -84,6 +92,19 @@ class ReportedFailures:
     belongs to no video, so it is reported once for all of them."""
 
     _marks: set[tuple[ListedVideo | None, FailureReason]] = field(default_factory=set)
+    # Apart from the marks above, because a fetch that works says nothing about these.
+    _check_problems: dict[CheckProblem, Hashable] = field(default_factory=dict)
+
+    def add_check_problem(self, problem: CheckProblem, details: Hashable = None) -> bool:
+        """Mark as reported. False if it already was with the same details."""
+        if problem in self._check_problems and self._check_problems[problem] == details:
+            return False
+        self._check_problems[problem] = details
+        return True
+
+    def discard_check_problem(self, problem: CheckProblem) -> None:
+        """It's solved, or its message reached nobody."""
+        self._check_problems.pop(problem, None)
 
     @staticmethod
     def _mark_for(

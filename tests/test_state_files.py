@@ -77,6 +77,72 @@ def test_queue_entry_missing_channel_name_fails_closed(tmp_path: Path) -> None:
         Queue(path=path).peek()
 
 
+def _saved_entry(video_id: str, entry_id: str | None) -> dict[str, object]:
+    """An entry in the queue file. With None, it has no id."""
+    entry: dict[str, object] = {
+        "project_id": "p",
+        "video_id": video_id,
+        "file_name": "f",
+        "transcript": "t",
+        "chat_id": 1,
+        "video_title": "T",
+        "queued_at": "now",
+        "channel_name": "C",
+        "state": "pending",
+    }
+    return entry if entry_id is None else entry | {"id": entry_id}
+
+
+def test_finishing_an_entry_whose_id_was_missing_or_repeated_keeps_the_others(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "q.json"
+    entries = [
+        _saved_entry("a", "same"),
+        _saved_entry("b", "same"),
+        _saved_entry("c", None),
+        _saved_entry("d", None),
+    ]
+    path.write_text(json.dumps({"version": 2, "entries": entries}))
+    queue = Queue(path=path)
+
+    assert queue.recover_abandoned() == 3  # the first "same" keeps its id
+    claimed = queue.claim_by_id("same")
+    assert claimed is not None
+    queue.ack(claimed.id)
+
+    assert claimed.video_id == "a"
+    assert [e.video_id for e in queue.peek()] == ["b", "c", "d"]
+
+
+def test_the_queue_file_keeps_its_format_through_a_claim(tmp_path: Path) -> None:
+    path = tmp_path / "q.json"
+    entry = _saved_entry("a", "1") | {"upload_attempts": 0, "overwrite_doc_uuid": None}
+    pending = {name: value for name, value in entry.items() if name not in ("id", "state")}
+    pending |= {"id": "1", "state": "pending", "claimed_at": None}  # in the order it's saved
+    path.write_text(json.dumps({"version": 2, "entries": [pending]}, indent=2))
+    before = path.read_bytes()
+    queue = Queue(path=path)
+
+    assert queue.claim() is not None
+    assert json.loads(path.read_text())["entries"][0]["state"] == "in_flight"
+    queue.release("1")
+
+    assert path.read_bytes() == before
+
+
+def test_recovering_a_normal_queue_leaves_the_file_as_it_was(tmp_path: Path) -> None:
+    path = tmp_path / "q.json"
+    entries = [_saved_entry("a", "1"), _saved_entry("b", "2")]
+    # Not how the bot formats it, so any rewrite would change the bytes.
+    path.write_text(json.dumps({"version": 2, "entries": entries}))
+    before = path.read_bytes()
+
+    assert Queue(path=path).recover_abandoned() == 0
+
+    assert path.read_bytes() == before
+
+
 def test_poller_state_missing_file_is_empty(tmp_path: Path) -> None:
     state = PollerState.load(tmp_path / "state.json")
     assert state.seen == set()

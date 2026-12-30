@@ -90,6 +90,7 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 
 - The project list is cached at startup; use `/refresh` to pick up new projects without restarting.
 - The auto-upload watch list (`channels.json` under `DATA_DIR`) is re-read on every poll, so `/subscribe` — or an edit by hand — takes effect within one `POLL_INTERVAL_SECONDS` without a restart. A newly watched channel is baseline-seeded: its existing videos are marked as seen, so only what it posts from then on gets uploaded.
+- A row of `channels.json` that can't be used (a missing or unknown field, or a value that isn't text) never stops the bot. While it runs, it refuses the edit, keeps the list it had and tells you which row is wrong. If it starts with a bad row, it watches the other channels, and the videos already waiting from the one left out stay queued. Either way, `/subscribe`, `/unsubscribe` and `/subscribed` don't work until the row is fixed. A file that isn't a valid JSON list does stop the bot at startup.
 - A video with no captions, or one that no longer exists, is reported and dropped (in a watched channel, after 3 days). A blocked or failed transcript request is retried for as long as it takes, and is never treated as "no captions".
 - A video YouTube won't play (private, removed, or a stream that hasn't started) is retried for 14 days, then dropped with a message. In a watched channel, the first warning comes after 3 days.
 - One failing video never stops the others. Each problem is reported once, and again after a restart if it is still there.

@@ -228,6 +228,23 @@ def test_unreadable_file_is_named_and_still_stops_the_bot(bot: Bot, tmp_path: Pa
     assert "Couldn't read petition_queue.json, so the bot may stop again." in message
 
 
+def test_a_bad_channel_row_is_not_counted_and_does_not_stop_the_bot(
+    bot: Bot,
+    tmp_path: Path,
+) -> None:
+    _write_state(tmp_path)
+    channels_file = tmp_path / "channels.json"
+    rows = json.loads(channels_file.read_text())
+    channels_file.write_text(json.dumps([*rows, {"handle": None, "name": "three"}]))
+
+    bot.run_until_crash()
+    bot.run_until_stopped()
+
+    [message] = bot.telegram.messages
+    assert "Watching 2 channels, 3 videos waiting.\n" in message
+    assert "may stop again" not in message
+
+
 def test_no_message_if_the_limit_cannot_be_kept(bot: Bot) -> None:
     bot.run_until_crash()
 
