@@ -15,8 +15,12 @@ BOT="${BOT_NAME:-knowledger}"
 WATCH_SECONDS="${WATCH_SECONDS:-90}"
 WATCH_INTERVAL=2
 
-# The container to go back to. Empty until this script is about to stop it.
-old_id=""
+# A new container is called $NEW until it has passed the watch, and only then becomes $BOT. So
+# $BOT is always one that worked, even if this script is killed halfway.
+NEW="$BOT-new"
+
+# Whether $BOT has to be started again if this fails.
+restore=no
 
 # The SSH connection may be gone by the time this prints. In a subshell because old versions of
 # bash keep the text that couldn't be printed, and add it to the next $(...).
@@ -24,8 +28,10 @@ say() {
     (echo "$*") 2>/dev/null || :
 }
 
-container_id() {
-    docker container inspect --format '{{.Id}}' "$1" 2>/dev/null || :
+# Ends the script if Docker can't answer, so that it isn't taken for "no such container".
+exists() {
+    found="$(docker ps -a --no-trunc --filter "name=^/$1\$" --format '{{.ID}}')" || exit 1
+    [ -n "$found" ]
 }
 
 # A bot that dies and is restarted looks "running" most of the time, so its restarts count too.
@@ -34,26 +40,17 @@ stays_up() {
     while [ "$watched" -lt "$WATCH_SECONDS" ]; do
         sleep "$WATCH_INTERVAL"
         watched=$((watched + WATCH_INTERVAL))
-        state="$(docker container inspect --format '{{.State.Status}} {{.RestartCount}}' "$BOT")" || return 1
+        state="$(docker container inspect --format '{{.State.Status}} {{.RestartCount}}' "$1")" || return 1
         [ "$state" = "running 0" ] || return 1
     done
 }
 
-put_old_back() {
-    failed_id="$(container_id "$BOT")"
-    if [ -n "$failed_id" ] && [ "$failed_id" != "$old_id" ]; then
-        docker rm -f "$BOT-failed" >/dev/null 2>&1
-        docker stop -t 30 "$failed_id" >/dev/null
-        docker rename "$failed_id" "$BOT-failed"
+# Does nothing if there is no new container.
+set_new_aside() {
+    if docker stop -t 30 "$NEW" >/dev/null 2>&1; then
+        docker rm -f "$BOT-failed" >/dev/null 2>&1 || :
+        docker rename "$NEW" "$BOT-failed"
         say "The new container is stopped and kept: docker logs $BOT-failed"
-    fi
-    if [ "$(container_id "$BOT")" != "$old_id" ]; then
-        docker rename "$old_id" "$BOT"
-    fi
-    if docker start "$old_id" >/dev/null && stays_up; then
-        say "The previous bot is back and running."
-    else
-        say "The previous bot did NOT stay up either. No working bot is running."
     fi
 }
 
@@ -62,12 +59,76 @@ on_exit() {
     trap - EXIT
     set +e
     if [ "$status" -ne 0 ]; then
-        say "Deploy failed."
-        if [ -n "$old_id" ]; then
-            put_old_back
+        if [ "$restore" = no ]; then
+            say "Deploy failed. The running bot was left alone."
+        else
+            say "Deploy failed."
+            set_new_aside
+            if docker start "$BOT" >/dev/null && stays_up "$BOT"; then
+                say "The previous bot is back and running."
+            else
+                say "There is no previous bot, or it did NOT stay up either. No working bot is running."
+            fi
         fi
     fi
     exit "$status"
+}
+
+# One deploy at a time. The lock lasts until this script and the command it is running end.
+take_lock() {
+    if ! command -v flock >/dev/null; then
+        say "flock isn't installed on this server."
+        exit 1
+    fi
+    exec 9>deploy.lock
+    if ! flock -n 9; then
+        say "Another deploy is running."
+        exit 1
+    fi
+}
+
+# There is no $BOT if an earlier run was killed between the two renames in promote_new, or if
+# someone stopped halfway through going back by hand.
+recover_bot() {
+    if exists "$BOT"; then
+        return
+    fi
+    for name in "$BOT-replaced" "$BOT-previous"; do
+        if exists "$name"; then
+            docker rename "$name" "$BOT"
+            return
+        fi
+    done
+}
+
+start_new() {
+    docker run -d --name "$NEW" \
+        --restart unless-stopped \
+        --network=host \
+        --env-file .env \
+        -v "$PWD/cookies.txt:/app/cookies.txt:ro" \
+        -v "$PWD/data:/app/data" \
+        -v "$PWD/tls:/app/tls:ro" \
+        --log-opt max-size=10m --log-opt max-file=3 \
+        "$IMAGE" >/dev/null
+}
+
+# $BOT-previous is the last different image that worked. So a deploy of the same image, like
+# `./deploy.sh env`, leaves it alone and doesn't keep the container it replaces.
+promote_new() {
+    if exists "$BOT"; then
+        old_image="$(docker container inspect --format '{{.Image}}' "$BOT")"
+        new_image="$(docker container inspect --format '{{.Image}}' "$NEW")"
+        if [ "$old_image" = "$new_image" ]; then
+            aside="$BOT-replaced"
+        else
+            aside="$BOT-previous"
+        fi
+        docker rm -f "$BOT-replaced" "$aside" >/dev/null 2>&1 || :
+        docker rename "$BOT" "$aside"
+    fi
+    docker rename "$NEW" "$BOT"
+    docker rm -f "$BOT-replaced" >/dev/null 2>&1 || :
 }
 
 main() {
@@ -77,43 +138,35 @@ main() {
     trap '' HUP PIPE
 
     cd "$HOME/knowledger-bot"
+    take_lock
     docker pull "$IMAGE"
+    recover_bot
 
-    current_id="$(container_id "$BOT")"
-    if [ -n "$current_id" ]; then
-        docker rm -f "$BOT-previous" >/dev/null 2>&1 || :
-        old_id="$current_id"
+    restore=yes
+    # There is one already if an earlier run was killed during the watch.
+    set_new_aside
+    if exists "$BOT"; then
         say "Stopping the current bot..."
-        docker stop -t 30 "$old_id" >/dev/null
-        docker rename "$old_id" "$BOT-previous"
-    else
-        # Only there without a current bot if an earlier deploy was cut off.
-        old_id="$(container_id "$BOT-previous")"
+        docker stop -t 30 "$BOT" >/dev/null
     fi
 
     # The chown comes after the stop: an old container running as root would keep creating
     # files that the new one, uid 1001, can't write.
     mkdir -p data
     sudo chown -R 1001:1001 data
-    docker run -d --name "$BOT" \
-        --restart unless-stopped \
-        --network=host \
-        --env-file .env \
-        -v "$PWD/cookies.txt:/app/cookies.txt:ro" \
-        -v "$PWD/data:/app/data" \
-        -v "$PWD/tls:/app/tls:ro" \
-        --log-opt max-size=10m --log-opt max-file=3 \
-        "$IMAGE" >/dev/null
+    start_new
 
     say "Watching the new bot for $WATCH_SECONDS seconds..."
-    if ! stays_up; then
+    if ! stays_up "$NEW"; then
         # A running container has no exit code yet, and Docker shows 0 for it.
         say "The new bot didn't stay up: $(docker container inspect --format \
             '{{.State.Status}}, {{.RestartCount}} restarts{{if ne .State.Status "running"}}, exit code {{.State.ExitCode}}{{end}}' \
-            "$BOT" 2>&1)"
+            "$NEW" 2>&1)"
         exit 1
     fi
-    old_id=""
+    # From here on the new bot is the good one, so a failure must not stop it.
+    restore=no
+    promote_new
     say "The new bot is up."
     # Keeps the image of the previous container: Docker never prunes one a container uses.
     docker image prune -f || :

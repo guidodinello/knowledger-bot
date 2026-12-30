@@ -35,8 +35,9 @@ def _running_file(config: Config) -> Path:
 
 
 async def report_crash(config: Config) -> None:
-    """Call at startup, before anything that can fail on a bad state file. Never raises: a
-    problem here must not keep the bot from starting."""
+    """Call at startup, before the queue and the poller state are loaded, because a corrupt
+    one stops the bot. A corrupt session_token.json isn't covered: load_config() reads it.
+    Never raises: a problem here must not keep the bot from starting."""
     try:
         await _report_crash(config)
     except Exception:
@@ -98,7 +99,6 @@ def _message(config: Config) -> str:
 
 def _status(config: Config) -> list[str]:
     """How many channels and videos the bot has, and which files it can't read."""
-    data_dir = config.storage.data_dir
     counts: list[str] = []
     problems: list[str] = []
 
@@ -111,14 +111,14 @@ def _status(config: Config) -> list[str]:
             return None
 
     waiting: list[Sequence[QueueEntry | PendingTranscript | PendingVideo] | None] = [
-        read(Queue(data_dir / "petition_queue.json").peek),
-        read(PendingTranscriptStore(data_dir / "pending_transcripts.json").load),
+        read(Queue(config.storage.queue_file).peek),
+        read(PendingTranscriptStore(config.storage.pending_transcripts_file).load),
     ]
     if config.poller.auto_transcript_project is not None:
         channels = read(lambda: load_channels(config.poller.channels_path))
         if channels is not None:
             counts.append(f"Watching {_count(channels, 'channel')}")
-        state = read(lambda: PollerState.load(data_dir / "poller_state.json"))
+        state = read(lambda: PollerState.load(config.storage.poller_state_file))
         waiting.append(None if state is None else state.pending)
 
     # A list that can't be read would make the total wrong.

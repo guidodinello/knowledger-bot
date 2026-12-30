@@ -111,6 +111,18 @@ class PollerSettings:
 class StorageSettings:
     data_dir: Path = field(default_factory=lambda: Path("."))
 
+    @property
+    def queue_file(self) -> Path:
+        return self.data_dir / "petition_queue.json"
+
+    @property
+    def pending_transcripts_file(self) -> Path:
+        return self.data_dir / "pending_transcripts.json"
+
+    @property
+    def poller_state_file(self) -> Path:
+        return self.data_dir / "poller_state.json"
+
 
 @dataclass(frozen=True, slots=True)
 class VersionSettings:

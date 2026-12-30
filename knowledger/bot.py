@@ -394,7 +394,7 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
         sections.append(block)
 
     # ⏳ Poller pending — PendingVideo: has upload_attempts and channel_name, no /refresh.
-    state_path = context.bot_data["config"].storage.data_dir / "poller_state.json"
+    state_path = context.bot_data["config"].storage.poller_state_file
     try:
         state = PollerState.load(state_path)
     except PersistenceError:
@@ -1421,7 +1421,7 @@ def build_application(config: Config) -> Application:
         persist_path=config.storage.data_dir / "session_token.json",
         projects_persist_path=config.storage.data_dir / "projects_cache.json",
     )
-    queue = Queue(path=config.storage.data_dir / "petition_queue.json")
+    queue = Queue(path=config.storage.queue_file)
     recovered = queue.recover_abandoned()
     if recovered:
         logger.warning(
@@ -1432,7 +1432,7 @@ def build_application(config: Config) -> Application:
     app.bot_data["queue"] = queue
     app.bot_data["queue_processor"] = QueueProcessor(queue)
     app.bot_data["pending_transcripts"] = PendingTranscriptStore(
-        path=config.storage.data_dir / "pending_transcripts.json",
+        path=config.storage.pending_transcripts_file,
     )
 
     app.add_handler(CommandHandler("start", cmd_start))

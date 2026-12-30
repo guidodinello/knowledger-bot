@@ -139,6 +139,11 @@ case "${1:-}" in
         $SSH "docker logs -f knowledger"
         ;;
     history)
+        # The value stays on the server: nothing from .env is printed.
+        if $SSH "grep -Eq '^[[:space:]]*LOG_FILE=.' $REMOTE_DIR/.env"; then
+            echo "error: the server's .env sets LOG_FILE, so the log is there and not in data/logs." >&2
+            exit 1
+        fi
         $SSH "tail -n 200 $REMOTE_DIR/data/logs/knowledger.log"
         ;;
     restart)
