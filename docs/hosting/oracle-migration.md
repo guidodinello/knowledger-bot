@@ -86,7 +86,11 @@ Keep `.env.oracle` locally, edit it there, and run `./deploy.sh env` to push.
 A push to `main` and the `deploy.sh` commands that recreate the container all run
 `scripts/remote_deploy.sh` on the server. It stops the old bot, starts the new one and watches
 it for 90 seconds. If the new one exits or restarts in that time, the deploy fails and the old
-bot is put back. Only one can run at a time: a second one fails at once and changes nothing.
+bot is put back.
+
+Only one can run at a time. A second one fails at once and touches no container, but
+`./deploy.sh env` and `cookies` have already replaced their file on the server by then, and the
+next deploy reads it.
 
 | Container | What it is |
 |-----------|------------|
@@ -95,8 +99,13 @@ bot is put back. Only one can run at a time: a second one fails at once and chan
 | `knowledger-previous` | The last bot from a different image that passed, stopped |
 | `knowledger-failed` | The last one that didn't stay up, stopped |
 
-`docker logs knowledger-failed` on the server shows why it failed. The deploy doesn't print the
-bot's logs, because the repo's Actions logs are public.
+`docker logs knowledger-failed` on the server shows why the bot didn't stay up. The deploy
+doesn't print the bot's logs, because the repo's Actions logs are public. That container is from
+the last deploy that got as far as creating one. If a deploy fails before that, its own output
+has the error.
+
+If the new bot can't be stopped, the old one isn't started, because two bots would share the
+Telegram token and the data folder. The deploy says so and prints the commands to run.
 
 Commands that keep the same image, like `./deploy.sh env` or `restart`, don't change
 `knowledger-previous`.
@@ -104,9 +113,9 @@ Commands that keep the same image, like `./deploy.sh env` or `restart`, don't ch
 If the server goes down in the middle of a deploy, `knowledger-new` can be left running. Deploy
 again: the next deploy sets it aside and goes back to `knowledger` if it fails.
 
-Two things don't go back with the old bot: state files that the new version already rewrote,
-and the server's `.env` after a bad `./deploy.sh env`. The old bot runs with its old settings,
-but the next deploy reads the bad file again.
+Some things don't go back with the old bot: state files that the new version already rewrote,
+and the server's `.env` and `cookies.txt` after a bad `./deploy.sh env` or `cookies`. The old bot
+runs with its old settings, but it reads the new `cookies.txt`, and the next deploy reads both.
 
 ### Going back by hand
 

@@ -28,9 +28,14 @@ say() {
     (echo "$*") 2>/dev/null || :
 }
 
+# Empty if there is no such container. Fails if Docker can't answer.
+container_id() {
+    docker ps -a --no-trunc --filter "name=^/$1\$" --format '{{.ID}}'
+}
+
 # Ends the script if Docker can't answer, so that it isn't taken for "no such container".
 exists() {
-    found="$(docker ps -a --no-trunc --filter "name=^/$1\$" --format '{{.ID}}')" || exit 1
+    found="$(container_id "$1")" || exit 1
     [ -n "$found" ]
 }
 
@@ -45,12 +50,21 @@ stays_up() {
     done
 }
 
-# Does nothing if there is no new container.
+# Fails if there may still be a new bot running. Two bots at once would share the Telegram
+# token and data/.
 set_new_aside() {
-    if docker stop -t 30 "$NEW" >/dev/null 2>&1; then
+    new_id="$(container_id "$NEW")" || return 1
+    if [ -z "$new_id" ]; then
+        return 0
+    fi
+    if docker stop -t 30 "$NEW" >/dev/null; then
         docker rm -f "$BOT-failed" >/dev/null 2>&1 || :
-        docker rename "$NEW" "$BOT-failed"
-        say "The new container is stopped and kept: docker logs $BOT-failed"
+        if docker rename "$NEW" "$BOT-failed"; then
+            say "The new container is stopped and kept: docker logs $BOT-failed"
+        fi
+    else
+        docker rm -f "$NEW" >/dev/null || return 1
+        say "The new container couldn't be stopped, so it was removed."
     fi
 }
 
@@ -63,8 +77,10 @@ on_exit() {
             say "Deploy failed. The running bot was left alone."
         else
             say "Deploy failed."
-            set_new_aside
-            if docker start "$BOT" >/dev/null && stays_up "$BOT"; then
+            if ! set_new_aside; then
+                say "The new bot may still be running, so the previous one was NOT started. On the server:"
+                say "docker rm -f $NEW && docker start $BOT"
+            elif docker start "$BOT" >/dev/null && stays_up "$BOT"; then
                 say "The previous bot is back and running."
             else
                 say "There is no previous bot, or it did NOT stay up either. No working bot is running."

@@ -55,6 +55,11 @@ case "\$1 \$2" in
         fi
         ;;
 esac
+for last; do :; done
+case "\$1 \$last" in
+    "stop "*-new) [ -z "\${FAIL_STOP_NEW:-}" ] || exit 1 ;;
+    "rm "*-new) [ -z "\${FAIL_REMOVE_NEW:-}" ] || exit 1 ;;
+esac
 exec "$docker_path" "\$@"
 STUB
     cat >"$work/bin/sudo" <<STUB
@@ -245,6 +250,27 @@ docker_fails_once() {
     check_old_was_left_alone
 }
 
+new_bot_cannot_be_stopped() {
+    deploy exits-later FAIL_STOP_NEW=1
+    check_old_is_back
+    check "the new one was removed" "none" "$(inspect '{{.State.Status}}' "$bot-new")"
+
+    # The second time, with a $bot-new left by the first.
+    local attempt
+    for attempt in 1 2; do
+        deploy exits-later FAIL_STOP_NEW=1 FAIL_REMOVE_NEW=1
+        check_deploy_fails
+        check "attempt $attempt: the old bot isn't started next to it" "$old_id exited" \
+            "$(inspect '{{.Id}} {{.State.Status}}' "$bot")"
+        check "attempt $attempt: it says so" 1 \
+            "$(grep -c "may still be running" "$home/output" || true)"
+    done
+
+    deploy other
+    check_deploy_passes
+    check_previous_is_old
+}
+
 flock_is_missing() {
     deploy up PATH="$work/bin-without-flock"
     check_old_was_left_alone
@@ -332,6 +358,7 @@ main() {
         same_image_keeps_the_previous_bot
         going_back_by_hand
         docker_fails_once
+        new_bot_cannot_be_stopped
         flock_is_missing
         another_deploy_is_running
         deploy_is_killed_while_watching
