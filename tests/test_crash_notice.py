@@ -44,6 +44,7 @@ ROOT = Path(__file__).resolve().parents[1]
 @dataclass(slots=True)
 class FakeTelegram:
     messages: list[str] = field(default_factory=list)
+    command_menus: list[list[dict[str, str]]] = field(default_factory=list)  # one for each set
     is_down: bool = False
 
     async def handle(self, _transport: object, request: httpx.Request) -> httpx.Response:
@@ -53,6 +54,9 @@ class FakeTelegram:
         match request.url.path.rsplit("/", 1)[-1]:
             case "getMe":
                 result = {"id": 1, "is_bot": True, "first_name": "Fake", "username": "fake_bot"}
+            case "setMyCommands":
+                sent = parse_qs(request.content.decode())["commands"][0]
+                self.command_menus.append(json.loads(sent))
             case "getUpdates":
                 await asyncio.sleep(0.01)
                 result = []

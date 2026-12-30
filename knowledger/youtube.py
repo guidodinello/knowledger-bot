@@ -53,25 +53,53 @@ class VideoMetadata:
     channel_url: str | None = None
 
 
-_YOUTUBE_HOSTS = ("www.youtube.com", "youtube.com", "m.youtube.com")
+# The links the bot accepts. Both the parser and YOUTUBE_URL_PATTERN are built from these.
+_SHORT_HOST = "youtu.be"
+_YOUTUBE_HOSTS = ("www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com")
+_WATCH_PATH = "/watch"
+_ID_PATH_PREFIXES = ("/shorts/", "/live/")
+
+
+def _any_of(texts: tuple[str, ...]) -> str:
+    return "|".join(map(re.escape, texts))
+
+
+# A video link as typed in a message, with or without "https://". The scheme and host match in
+# any case and the paths don't, as in extract_video_id. Without a scheme, the lookbehind leaves
+# out hosts that only end like YouTube's, e-mail addresses and paths on other sites.
+YOUTUBE_URL_PATTERN = (
+    r"(?:(?i:https?://)|(?<![\w.@/-]))"
+    rf"(?:(?i:{_any_of(_YOUTUBE_HOSTS)})(?:{_any_of((_WATCH_PATH, *_ID_PATH_PREFIXES))})"
+    rf"|(?i:{re.escape(_SHORT_HOST)})/)\S+"
+)
+
+# A link's id ends at the first other character, such as a comma or bracket typed after it.
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def extract_video_id(url: str) -> str | None:
-    parsed = urlparse(url)
+    """The video id in a link, with or without "https://", or None if it isn't a video's."""
+    try:
+        parsed = urlparse(url)
+        if not parsed.scheme:
+            parsed = urlparse(f"https://{url}")
+            if parsed.username is not None:  # an e-mail address
+                return None
+    except ValueError:  # an unmatched "[", for one
+        return None
 
-    if parsed.hostname in _YOUTUBE_HOSTS:
-        if parsed.path == "/watch":
-            qs = parse_qs(parsed.query)
-            ids = qs.get("v")
-            return ids[0] if ids else None
-        if parsed.path.startswith("/shorts/"):
-            return parsed.path.split("/shorts/")[1].split("/")[0] or None
+    candidate = ""
+    if parsed.hostname == _SHORT_HOST:
+        candidate = parsed.path.removeprefix("/")
+    elif parsed.hostname in _YOUTUBE_HOSTS:
+        if parsed.path == _WATCH_PATH:
+            candidate = parse_qs(parsed.query).get("v", [""])[0]
+        for prefix in _ID_PATH_PREFIXES:
+            if parsed.path.startswith(prefix):
+                candidate = parsed.path.removeprefix(prefix)
 
-    if parsed.hostname == "youtu.be":
-        vid = parsed.path.lstrip("/").split("/")[0]
-        return vid or None
-
-    return None
+    video_id = _VIDEO_ID.match(candidate)
+    return video_id.group() if video_id else None
 
 
 def extract_channel_handle(url: str) -> str | None:
@@ -125,7 +153,7 @@ def fetch_video_metadata(url: str, proxy: ProxyConfig | None = None) -> VideoMet
 
     response = requests.get(
         OEMBED_URL,
-        params={"url": url, "format": "json"},
+        params={"url": watch_url(video_id), "format": "json"},
         impersonate="chrome110",
     )
     if response.status_code == 401:

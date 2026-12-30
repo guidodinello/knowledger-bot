@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
@@ -86,6 +87,7 @@ from .upload_service import (
     Video,
 )
 from .youtube import (
+    YOUTUBE_URL_PATTERN,
     VideoMetadata,
     build_doc_name,
     extract_video_id,
@@ -123,8 +125,6 @@ BotApp = Application[
     BotData,
     JobQueue[Any],
 ]
-
-YOUTUBE_URL_PATTERN = r"https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:watch|shorts/)|youtu\.be/)\S+"
 
 
 def _keyboard_for(
@@ -270,7 +270,7 @@ def _help_text() -> str:
     """Bulleted because entries wrap at phone width, and an unbulleted wrap is
     indistinguishable from the next command — the bullet is what marks where one entry
     ends. Descriptions stay verb phrases: the same strings are Telegram's native command
-    menu (see _register_commands), where a bare noun reads as a label, not an action."""
+    menu (see register_commands), where a bare noun reads as a label, not an action."""
     lines = ["Send me a YouTube URL and I'll save its transcript to a Claude project.", ""]
     for name, usage, description in _COMMANDS:
         command = f"/{name} {usage}".rstrip()
@@ -902,11 +902,14 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
     if update.message is None or update.message.text is None or context.user_data is None:
         return
 
-    url = update.message.text.strip()
+    link = re.search(YOUTUBE_URL_PATTERN, update.message.text)
+    if link is None:
+        return
+    url = link.group()
     if not extract_video_id(url):
         await update.message.reply_text(
             "I couldn't find a video ID in that link. Send a normal youtube.com/watch, "
-            "youtu.be or /shorts link.",
+            "youtu.be, /shorts or /live link.",
         )
         return
 
@@ -1381,7 +1384,7 @@ async def handle_error(update: object, context: CustomContext) -> None:
         logger.warning("Could not report the error to the user", exc_info=True)
 
 
-async def _register_commands(app: BotApp) -> None:
+async def register_commands(app: BotApp) -> None:
     """Populate Telegram's native command menu, so the commands are discoverable and
     autocompleted in the client instead of only existing in the /help text.
 
@@ -1399,7 +1402,6 @@ def build_application(config: Config) -> BotApp:
         Application.builder()
         .token(config.telegram.bot_token)
         .context_types(ContextTypes(bot_data=BotData))
-        .post_init(_register_commands)
         .build()
     )
     app.bot_data["config"] = config

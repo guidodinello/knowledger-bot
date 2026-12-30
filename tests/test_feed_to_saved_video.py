@@ -26,7 +26,7 @@ from requests.adapters import HTTPAdapter
 from telegram.ext import Application
 
 import main
-from knowledger import config, poller, weekly_recap
+from knowledger import bot, config, poller, weekly_recap
 from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
 from tests.test_crash_notice import FakeTelegram
 
@@ -288,6 +288,18 @@ def test_failing_first_channel_does_not_stop_the_second(
         "file_name": f"Youtube - Made Up Channel - A made-up video - {new.published[:10]}",
         "content": _captions("new-video"),
     }
+
+
+def test_running_bot_shows_the_command_menu(tmp_path: Path, network: Network) -> None:
+    def shown() -> bool:
+        return bool(network.telegram.command_menus)
+
+    _run_bot(tmp_path, network, shown)
+
+    [menu] = network.telegram.command_menus
+    assert menu == [
+        {"command": name, "description": description} for name, _usage, description in bot._COMMANDS
+    ]
 
 
 def test_weekly_recap_is_sent_when_enabled(

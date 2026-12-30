@@ -132,6 +132,9 @@ class PollerState:
     # Channel ids that channels.json may still have although the loaded list doesn't show
     # them: the file was refused, and they haven't been in a usable one since. In memory only.
     in_doubt: set[str] = field(default_factory=set)
+    # When the first read of each channel still unread started failing, by lowercase handle.
+    # In memory only.
+    unread_since: dict[str, datetime] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> PollerState:
@@ -395,6 +398,15 @@ def _resolve_missing_ids(channels: list[Channel], path: Path, proxy: ProxyConfig
             )
 
 
+def _published_before(video: PendingVideo, moment: datetime) -> bool:
+    """False if the date can't be read: a video left unseen is queued and reported, while one
+    marked as seen is lost."""
+    try:
+        return datetime.fromisoformat(video.published) < moment
+    except ValueError, TypeError:  # TypeError: a date without a time zone
+        return False
+
+
 def _baseline_seed(
     channels: list[Channel],
     state: PollerState,
@@ -404,6 +416,9 @@ def _baseline_seed(
     so the poller only ever processes videos published after a channel starts being
     watched (no back-catalogue storm). Called both on first run (all channels) and
     whenever a channel is newly added to channels.json (just that channel).
+
+    If earlier reads of a channel failed, only what was published before the first failure
+    is marked: what came later is left for detection to enqueue.
 
     Returns the ids of the channels whose feed was actually read. A channel whose fetch
     failed is deliberately left out: marking it seeded anyway would make the next tick
@@ -419,8 +434,10 @@ def _baseline_seed(
             logger.warning("Baseline fetch failed for %s", ch.handle, exc_info=True)
             continue
         # An empty feed is a successful read (a channel with no videos yet) — seeded.
+        unread_since = state.unread_since.get(ch.handle.lower())
         for video in videos:
-            state.seen.add(video.video_id)
+            if unread_since is None or _published_before(video, unread_since):
+                state.seen.add(video.video_id)
         seeded.add(ch.channel_id)
     logger.info("Baseline-seeded %d of %d channels", len(seeded), len(channels))
     return seeded
@@ -457,6 +474,7 @@ async def sync_channels(
     of clearing it: losing the file is a reason to keep watching what we already loaded, not
     to silently stop watching everything. A file that legitimately parses to an empty
     list *does* clear the watch list — that's an edit, not a failure."""
+    started = datetime.now(UTC)
     if not path.exists():
         if current:
             logger.warning("Channels file %s disappeared; keeping the loaded channels", path)
@@ -494,6 +512,10 @@ async def sync_channels(
     ]
     if unseeded:
         state.baseline_seeded |= await asyncio.to_thread(_baseline_seed, unseeded, state, proxy)
+    # A channel that has been read, or has left the list, starts afresh. A channel without an
+    # id is unread too.
+    unread = [ch.handle.lower() for ch in channels if ch.channel_id not in state.baseline_seeded]
+    state.unread_since = {handle: state.unread_since.get(handle, started) for handle in unread}
     # A prune alone changes state without producing anything to seed — still persist it.
     if unseeded or pruned:
         state.save()

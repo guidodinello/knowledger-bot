@@ -1,6 +1,7 @@
 import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from http import HTTPStatus
 from pathlib import Path
@@ -587,6 +588,134 @@ def test_id_backfill_does_not_recreate_a_deleted_channels_file(tmp_path: Path) -
 
     assert stale[0].channel_id == "chan-slow"
     assert not channels_path.exists()
+
+
+# --- Part D: videos published while a new channel can't be read ------------------------
+
+
+def _published(video_id: str, ago: timedelta) -> PendingVideo:
+    """A video of chan-a. A negative `ago` publishes it after the test started."""
+    return replace(
+        _feed_video("chan-a", video_id),
+        published=(datetime.now(UTC) - ago).isoformat(),
+    )
+
+
+BEFORE = _published("before", timedelta(days=1))
+
+
+def _during() -> PendingVideo:
+    """Published now: call it after the check that failed."""
+    return _published("during", timedelta(0))
+
+
+def _fake_feed(monkeypatch: pytest.MonkeyPatch, *reads: list[PendingVideo] | Exception) -> None:
+    """Each read of the feed gets the next of `reads`, then the last one again."""
+    left = list(reads)
+
+    def fetch(channel_id: str, proxy: object = None) -> list[PendingVideo]:
+        answer = left.pop(0) if len(left) > 1 else left[0]
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr("knowledger.poller.fetch_feed", fetch)
+
+
+def _queued(state: PollerState) -> list[str]:
+    return [video.video_id for video in state.pending]
+
+
+CHANNEL_A = Channel(handle="@a", name="A", channel_id="chan-a")
+BLOCKED = RequestException("YouTube blocked us")
+
+
+def test_a_video_published_while_a_new_channel_cannot_be_read_is_queued(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = PollerState(path=tmp_path / "state.json")
+    poller = _poller(tmp_path, FakeClaudeClient([]), [CHANNEL_A], state)
+    _fake_feed(monkeypatch, BLOCKED)
+    asyncio.run(poller._tick())
+    asyncio.run(poller._tick())
+
+    _fake_feed(monkeypatch, [BEFORE, _during()])
+    asyncio.run(poller._tick())
+
+    assert _queued(state) == ["during"]
+    assert "before" in state.seen
+
+
+def test_a_video_is_queued_at_the_next_check_if_the_feed_fails_right_after_the_first_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = PollerState(path=tmp_path / "state.json")
+    poller = _poller(tmp_path, FakeClaudeClient([]), [CHANNEL_A], state)
+    _fake_feed(monkeypatch, BLOCKED)
+    asyncio.run(poller._tick())
+
+    feed = [BEFORE, _during()]
+    _fake_feed(monkeypatch, feed, BLOCKED)
+    asyncio.run(poller._tick())
+    _fake_feed(monkeypatch, feed)
+    asyncio.run(poller._tick())
+
+    assert _queued(state) == ["during"]
+
+
+def test_a_video_published_while_a_new_channels_id_cannot_be_found_is_queued(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = PollerState(path=tmp_path / "state.json")
+    channel = Channel(handle="@a", name="A")
+    poller = _poller(tmp_path, FakeClaudeClient([]), [channel], state)
+    monkeypatch.setattr("knowledger.poller.resolve_channel_id", lambda handle, proxy: None)
+    asyncio.run(poller._tick())
+
+    monkeypatch.setattr("knowledger.poller.resolve_channel_id", lambda handle, proxy: "chan-a")
+    _fake_feed(monkeypatch, [BEFORE, _during()])
+    asyncio.run(poller._tick())
+
+    assert _queued(state) == ["during"]
+
+
+def test_subscribing_again_does_not_upload_what_was_published_in_between(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = PollerState(path=tmp_path / "state.json")
+    poller = _poller(tmp_path, FakeClaudeClient([]), [CHANNEL_A], state)
+    _fake_feed(monkeypatch, BLOCKED)
+    asyncio.run(poller._tick())
+    save_channels(tmp_path / "channels.json", [])
+    asyncio.run(poller._tick())
+
+    save_channels(tmp_path / "channels.json", [CHANNEL_A])
+    _fake_feed(monkeypatch, [_during()])
+    asyncio.run(poller._tick())
+
+    assert _queued(state) == []
+    assert "during" in state.seen
+
+
+@pytest.mark.parametrize("published", ["yesterday", "2026-01-01T00:00:00"])
+def test_an_unreadable_date_after_a_failed_read_keeps_the_video(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    published: str,
+) -> None:
+    state = PollerState(path=tmp_path / "state.json")
+    poller = _poller(tmp_path, FakeClaudeClient([]), [CHANNEL_A], state)
+    _fake_feed(monkeypatch, BLOCKED)
+    asyncio.run(poller._tick())
+
+    _fake_feed(monkeypatch, [replace(_during(), published=published)])
+    asyncio.run(poller._tick())
+
+    assert _queued(state) == ["during"]
 
 
 if __name__ == "__main__":

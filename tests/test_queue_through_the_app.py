@@ -1,13 +1,15 @@
-"""The overwrite button, /refresh and a restart, as the owner uses them.
+"""The overwrite button, /refresh and a restart, as the owner uses them, and what a stranger
+gets from the same messages and buttons.
 
 Messages and button taps go through the bot's real application, with Telegram and claude.ai
-faked at the HTTP level. Only the two calls to YouTube are replaced. A video counts as
+faked at the HTTP level. Only the calls to YouTube are replaced. A video counts as
 "still waiting" when a later /refresh saves it.
 """
 
 import asyncio
 import json
 from collections.abc import Callable, Iterator
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
@@ -21,19 +23,21 @@ from curl_cffi.requests import Response
 from telegram import Update
 from telegram.ext import Application
 
-from knowledger.bot import build_application
+from knowledger.bot import _COMMANDS, build_application
 from knowledger.config import (
     ClaudeSettings,
     Config,
     LoggerConfig,
+    PollerSettings,
     StorageSettings,
     TelegramSettings,
 )
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
+from knowledger.subscriptions import ResolvedChannel
 from knowledger.youtube import VideoMetadata
-from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 
 LINK = "https://youtu.be/abc123"
 DOC_NAME = "Youtube - Some Channel - A made-up talk - 2026-01-01"
@@ -80,6 +84,7 @@ class FakeTelegram:
 
     messages: dict[int, Message] = field(default_factory=dict)
     refuses: str | None = None  # a message with this text is answered with an error
+    popups: list[str] = field(default_factory=list)  # the bot's answers to button taps
 
     async def handle(self, _transport: object, request: httpx.Request) -> httpx.Response:
         params = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
@@ -101,7 +106,9 @@ class FakeTelegram:
             case "getUpdates":
                 await asyncio.sleep(0.01)
                 result = []
-            case "answerCallbackQuery" | "deleteWebhook":
+            case "answerCallbackQuery":
+                self.popups.append(params.get("text", ""))
+            case "deleteWebhook" | "setMyCommands":
                 pass
             case method:
                 raise AssertionError(f"Unexpected Telegram call: {method}")
@@ -110,24 +117,31 @@ class FakeTelegram:
 
 @dataclass(slots=True)
 class Chat:
-    """The owner talking to one run of the bot. Each call returns once the bot is done."""
+    """Someone talking to one run of the bot, the owner unless `user_id` says otherwise. Each
+    call returns once the bot is done."""
 
     app: Application
     telegram: FakeTelegram
     runner: asyncio.Runner
     _ids: Iterator[int] = field(default_factory=lambda: count(1000))
+    user_id: int = 1
 
     def send(self, text: str) -> str:
         """Type `text`, and return the bot's reply to it as it reads in the end."""
         reply_id = len(self.telegram.messages) + 1
-        entities = [{"type": "bot_command", "offset": 0, "length": len(text)}]
+        self.type(text)
+        return self.telegram.messages[reply_id].text
+
+    def type(self, text: str) -> None:
+        """Type `text`, which the bot may leave unanswered."""
+        command = text.split()[0]
+        entities = [{"type": "bot_command", "offset": 0, "length": len(command)}]
         message = _telegram_message(next(self._ids)) | {
-            "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+            "from": self._sender(),
             "text": text,
             "entities": entities if text.startswith("/") else [],
         }
         self._deliver({"message": message})
-        return self.telegram.messages[reply_id].text
 
     def tap(self, label: str) -> str:
         """Tap the newest button called `label`, and return how its message reads in the end."""
@@ -138,7 +152,7 @@ class Chat:
         )
         query = {
             "id": str(next(self._ids)),
-            "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
+            "from": self._sender(),
             "chat_instance": "1",
             "data": data,
             "message": _telegram_message(message_id),
@@ -149,6 +163,9 @@ class Chat:
     def buttons(self) -> list[str]:
         """The buttons under the bot's newest message."""
         return list(self.telegram.messages[max(self.telegram.messages)].buttons)
+
+    def _sender(self) -> dict[str, object]:
+        return {"id": self.user_id, "is_bot": False, "first_name": f"User {self.user_id}"}
 
     def _deliver(self, content: dict[str, object]) -> None:
         update = Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
@@ -445,6 +462,63 @@ def test_tapping_overwrite_can_be_the_attempt_that_reports_it_as_stuck(
     )
 
 
+ODD_ANSWERS = [
+    pytest.param(http_response(body={}), id="object-instead-of-list"),
+    pytest.param(http_response(body="<html>"), id="not-json"),
+]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [*ODD_ANSWERS, pytest.param(http_response(body=[{"file_name": "no id"}]), id="no-id")],
+)
+def test_odd_answer_is_one_failed_attempt_and_the_run_goes_on(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    caplog: pytest.LogCaptureFixture,
+    answer: Response,
+) -> None:
+    _write_queue(config, _saved_entry("a", project_id="odd"), _saved_entry("b"))
+    odd_docs = f"/organizations/{ORG_ID}/projects/odd/docs"
+    claude_http.reply("GET", odd_docs, answer)
+
+    assert "1 queued upload(s) saved, 1 still failing" in start_bot(config).send("/refresh")
+
+    assert _uploaded_names(claude_http) == ["Doc b"]
+    assert claude_http.calls("GET").count(f"{API}{odd_docs}") == 1
+    [entry] = Queue(path=config.storage.queue_file).peek()
+    assert (entry.state, entry.claimed_at, entry.upload_attempts) == ("pending", None, 1)
+    # The client reports it as a failed request. It isn't the queue's net for bugs that
+    # catches it.
+    assert "Doc a, listing project documents:" in caplog.text
+    assert "Unexpected error" not in caplog.text
+
+
+@pytest.mark.parametrize("answer", ODD_ANSWERS)
+def test_odd_list_of_organizations_is_one_failed_attempt_for_each_entry(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+) -> None:
+    """Every upload needs the organization, so this one reaches them all."""
+    _write_queue(config, *(_saved_entry(v) for v in ("a", "b", "c")))
+    chat = start_bot(config)
+    client = chat.app.bot_data["claude_client"]
+    claude_http.reply("GET", "/organizations", answer)
+
+    result = chat.runner.run(
+        chat.app.bot_data["queue_processor"].drain(chat.app, config, client),
+    )
+
+    assert (result.failed_other, result.failed_auth) == (3, 0)
+    waiting = Queue(path=config.storage.queue_file).peek()
+    assert [(e.state, e.upload_attempts) for e in waiting] == [("pending", 1)] * 3
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    assert "3 queued upload(s) saved." in chat.send("/refresh")
+
+
 def _block_uploads_of(claude_http: FakeClaudeHttp, *video_ids: str) -> None:
     """As a firewall rule that matches something in those transcripts would."""
     names = {f"Doc {video_id}" for video_id in video_ids}
@@ -582,6 +656,20 @@ def test_upload_left_half_done_by_a_restart_is_saved_by_refresh(
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
+def test_refresh_that_meets_an_odd_answer_leaves_the_upload_for_the_next_one(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _queue_behind_a_dead_token(chat, claude_http)
+    claude_http.reply("GET", DOCS, http_response(body={}), http_response(body=[]))
+
+    assert "1 still failing" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == []
+
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
 # --- A queue file with odd values ----------------------------------------------------
 
 
@@ -640,6 +728,40 @@ def test_odd_entries_are_each_saved_once_after_a_restart(
     assert "Nothing queued" in chat.send("/inqueue")
 
 
+# --- Which messages are answered -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "have a look: https://youtu.be/abc123 what do you think?",
+        "youtube.com/live/abc123",
+        "https://music.youtube.com/watch?v=abc123&si=made-up",
+        "(youtu.be/abc123)",
+        "Youtube.com/watch?v=abc123",
+        "WWW.youtube.com/watch?v=abc123",
+    ],
+)
+def test_a_video_link_is_offered_for_saving(chat: Chat, text: str) -> None:
+    assert "Which project?" in chat.send(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "notyoutube.com/watch?v=abc123",
+        "write to someone@youtube.com",
+        "https://www.youtube.com/@SomeChannel",
+        "https://www.youtube.com/playlist?list=PLabc123",
+        "youtube.com",
+    ],
+)
+def test_a_message_without_a_video_link_gets_no_reply(chat: Chat, text: str) -> None:
+    chat.type(text)
+
+    assert chat.telegram.messages == {}
+
+
 # --- The project picker --------------------------------------------------------------
 
 
@@ -655,3 +777,95 @@ def test_more_button_shows_every_project(
     chat.tap("More...")
 
     assert chat.buttons() == ["Reviews", "Archive"]
+
+
+# --- A stranger ----------------------------------------------------------------------
+
+STRANGER = 2  # not in allowed_user_ids
+WATCHED = {"handle": "@watched", "name": "Watched", "channel_id": "UC-watched"}
+
+
+@pytest.fixture
+def channels_file(config: Config) -> Path:
+    path = config.storage.data_dir / "channels.json"
+    path.write_text(json.dumps([WATCHED]))
+    return path
+
+
+@pytest.fixture
+def watching_chat(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    channels_file: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Chat:
+    """A bot with one watched channel, so that every command has something to act on."""
+    channel = ResolvedChannel("@made-up", "Made Up", "UC-made-up")
+    monkeypatch.setattr("knowledger.bot.resolve_subscription", lambda *_args: channel)
+    return start_bot(replace(config, poller=PollerSettings(channels_path=channels_file)))
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "/start",
+        *(f"/{name} @made-up" if usage else f"/{name}" for name, usage, _ in _COMMANDS),
+        LINK,
+    ],
+)
+def test_a_strangers_message_gets_nothing(
+    watching_chat: Chat,
+    claude_http: FakeClaudeHttp,
+    text: str,
+) -> None:
+    replace(watching_chat, user_id=STRANGER).type(text)
+
+    assert watching_chat.telegram.messages == {}
+    assert claude_http.sent == []
+    assert watching_chat.send(text)  # the owner gets a reply to the same words
+
+
+def _bring_up_projects(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send(LINK)
+
+
+def _bring_up_subscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send("/subscribe @made-up")
+
+
+def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.send("/unsubscribe")
+
+
+@pytest.mark.parametrize(
+    ("bring_up", "label", "owners_result"),
+    [
+        pytest.param(_bring_up_projects, "Reviews", "Saved to", id="project"),
+        pytest.param(_ask_to_overwrite, "Overwrite", "Replaced in", id="overwrite"),
+        pytest.param(_ask_to_overwrite, "Skip", "Skipped", id="skip"),
+        pytest.param(_bring_up_subscribe, "Archive", "Watching", id="subscribe"),
+        pytest.param(_bring_up_unsubscribe, "Watched", "Stopped watching", id="unsubscribe"),
+    ],
+)
+def test_a_strangers_tap_does_nothing(
+    watching_chat: Chat,
+    claude_http: FakeClaudeHttp,
+    channels_file: Path,
+    bring_up: Callable[[Chat, FakeClaudeHttp], None],
+    label: str,
+    owners_result: str,
+) -> None:
+    bring_up(watching_chat, claude_http)
+    telegram = watching_chat.telegram
+    messages = deepcopy(telegram.messages)
+    popups = len(telegram.popups)
+    requests = len(claude_http.sent)
+    channels = channels_file.read_text()
+
+    replace(watching_chat, user_id=STRANGER).tap(label)
+
+    assert telegram.popups[popups:] == ["Access denied."]
+    assert telegram.messages == messages
+    assert len(claude_http.sent) == requests
+    assert channels_file.read_text() == channels
+    assert owners_result in watching_chat.tap(label)  # the button was live
