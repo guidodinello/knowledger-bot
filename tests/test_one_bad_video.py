@@ -1,0 +1,567 @@
+"""One bad video must not stop the others, and must be reported once (#137).
+
+Both retry loops run for real here, against a fake claude.ai and a fake Telegram. Only
+`fetch_transcript` is scripted, per video. Rules both loops share run against each of them.
+"""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import cast
+from unittest.mock import patch
+
+import pytest
+from telegram.ext import Application
+
+from knowledger.claude_client import ClaudeClient
+from knowledger.config import (
+    ClaudeSettings,
+    Config,
+    LoggerConfig,
+    PollerSettings,
+    StorageSettings,
+    TelegramSettings,
+)
+from knowledger.notify import ReportedFailures
+from knowledger.pending_transcripts import (
+    PendingTranscript,
+    PendingTranscriptStore,
+    drain_pending_transcripts,
+)
+from knowledger.persistence import PersistenceError
+from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
+from knowledger.queue import Queue
+from knowledger.transcript import (
+    FailureReason,
+    TranscriptSetupError,
+    TranscriptTransportError,
+    TranscriptUnavailable,
+    TranscriptUnexpectedError,
+    TranscriptUnplayable,
+)
+
+PRIVATE = "This video is private"
+
+
+def _ago(**kwargs: float) -> str:
+    return (datetime.now(UTC) - timedelta(**kwargs)).isoformat()
+
+
+class FakeBot:
+    def __init__(self) -> None:
+        self.sent: list[tuple[int, str]] = []
+        self.is_down = False
+
+    async def send_message(self, chat_id: int, text: str, **_options: object) -> None:
+        if self.is_down:
+            raise RuntimeError("Telegram is not ready")
+        self.sent.append((chat_id, text))
+
+    @property
+    def texts(self) -> list[str]:
+        return [text for _, text in self.sent]
+
+
+class FakeApp:
+    def __init__(self) -> None:
+        self.bot = FakeBot()
+
+
+class FakeClaudeClient:
+    def __init__(self) -> None:
+        self.saved: list[str] = []
+        self.crashes_on = ""
+
+    def list_projects(self) -> list[dict]:
+        return [{"uuid": "p", "name": "Proj"}]
+
+    def list_docs(self, project_id: str) -> list[dict]:
+        return []
+
+    def upload_content(self, project_id: str, content: str, file_name: str) -> None:
+        if self.crashes_on and self.crashes_on in file_name:
+            raise KeyError("a bug nobody expected")
+        self.saved.append(content)
+
+
+@dataclass
+class World:
+    tmp_path: Path
+    app: FakeApp = field(default_factory=FakeApp)
+    client: FakeClaudeClient = field(default_factory=FakeClaudeClient)
+    reported: ReportedFailures = field(default_factory=ReportedFailures)
+    # What fetching each video raises; a video that isn't here has a transcript.
+    errors: dict[str, Exception] = field(default_factory=dict)
+
+    @property
+    def config(self) -> Config:
+        return Config(
+            logger=LoggerConfig(),
+            telegram=TelegramSettings(bot_token="x", allowed_user_ids=frozenset({1})),
+            claude=ClaudeSettings(session_token="x"),
+            storage=StorageSettings(data_dir=self.tmp_path),
+            poller=PollerSettings(channels_path=self.tmp_path / "channels.json"),
+        )
+
+    def fetch(self, video_id: str, *_args: object, **_kwargs: object) -> str:
+        if video_id in self.errors:
+            raise self.errors[video_id]
+        return f"text of {video_id}"
+
+    @property
+    def queue(self) -> Queue:
+        return Queue(path=self.tmp_path / "queue.json")
+
+
+class PollerLoop:
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.state = PollerState(path=world.tmp_path / "state.json")
+        self.poller = TranscriptPoller(
+            app=cast(Application, world.app),
+            config=world.config,
+            client=cast(ClaudeClient, world.client),
+            queue=world.queue,
+            channels=[],
+            state=self.state,
+            default_project="Proj",
+            reported=world.reported,
+        )
+
+    def put(self, *video_ids: str, waiting_since: str | None = None) -> None:
+        since = waiting_since or _ago(hours=30)
+        self.state.pending += [
+            PendingVideo(
+                channel_id="c",
+                video_id=v,
+                title=f"Title {v}",
+                channel_name="Ch",
+                published=_ago(days=30),
+                first_seen=since,
+            )
+            for v in video_ids
+        ]
+
+    def set_waiting_since(self, when: str) -> None:
+        self.state.pending = [replace(v, first_seen=when) for v in self.state.pending]
+
+    def check(self) -> None:
+        asyncio.run(self.poller._tick())
+
+    @property
+    def waiting(self) -> list[str]:
+        # From the file: that's what a restart would find.
+        return [v.video_id for v in PollerState.load(self.state.path).pending]
+
+
+class BlockedListLoop:
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.store = PendingTranscriptStore(path=world.tmp_path / "pending.json")
+
+    def put(
+        self,
+        *video_ids: str,
+        waiting_since: str | None = None,
+        chat_id: int = 1,
+        project_id: str = "p",
+    ) -> None:
+        for v in video_ids:
+            self.store.add(
+                PendingTranscript(
+                    chat_id=chat_id,
+                    project_id=project_id,
+                    video_id=v,
+                    file_name=f"Doc Title {v}",
+                    video_title=f"Title {v}",
+                    queued_at=waiting_since or _ago(hours=30),
+                    channel_name="Ch",
+                ),
+            )
+
+    def set_waiting_since(self, when: str) -> None:
+        entries = self.store.load()
+        self.store._save([replace(e, queued_at=when) for e in entries])
+
+    def check(self) -> None:
+        asyncio.run(
+            drain_pending_transcripts(
+                cast(Application, self.world.app),
+                self.world.config,
+                cast(ClaudeClient, self.world.client),
+                self.world.queue,
+                self.store,
+                self.world.reported,
+            ),
+        )
+
+    @property
+    def waiting(self) -> list[str]:
+        return [e.video_id for e in self.store.load()]
+
+
+Loop = PollerLoop | BlockedListLoop
+
+
+@pytest.fixture
+def world(tmp_path: Path):
+    world = World(tmp_path)
+    with (
+        patch("knowledger.poller.fetch_transcript", world.fetch),
+        patch("knowledger.pending_transcripts.fetch_transcript", world.fetch),
+    ):
+        yield world
+
+
+@pytest.fixture
+def poller(world: World) -> PollerLoop:
+    return PollerLoop(world)
+
+
+@pytest.fixture
+def blocked_list(world: World) -> BlockedListLoop:
+    return BlockedListLoop(world)
+
+
+@pytest.fixture(params=[PollerLoop, BlockedListLoop], ids=["poller", "blocked-list"])
+def loop(request: pytest.FixtureRequest, world: World) -> Loop:
+    make: Callable[[World], Loop] = request.param
+    return make(world)
+
+
+# --- Both loops ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [TranscriptUnexpectedError("bad"), RuntimeError("not even a TranscriptError")],
+    ids=["ours", "unknown"],
+)
+def test_bad_video_does_not_stop_the_later_ones(world: World, loop: Loop, error: Exception) -> None:
+    loop.put("bad", "good1", "good2")
+    world.errors["bad"] = error
+
+    loop.check()
+
+    assert world.client.saved == ["text of good1", "text of good2"]
+    assert loop.waiting == ["bad"]
+
+
+def test_repeating_failure_is_reported_once(world: World, loop: Loop) -> None:
+    loop.put("bad")
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+
+    for _ in range(3):
+        loop.check()
+
+    assert len(world.app.bot.sent) == 1
+    text = world.app.bot.texts[0]
+    assert "I couldn't save this video" in text
+    assert "Title bad" in text
+    assert "It stays queued and I'll keep trying." in text
+
+
+def test_videos_failing_together_share_one_message(world: World, loop: Loop) -> None:
+    loop.put("bad1", "bad2")
+    world.errors = {v: TranscriptUnexpectedError(v) for v in ("bad1", "bad2")}
+
+    loop.check()
+
+    assert len(world.app.bot.sent) == 1
+    text = world.app.bot.texts[0]
+    assert "I couldn't save these videos" in text
+    assert "Title bad1" in text
+    assert "Title bad2" in text
+    assert text.count("Something unexpected") == 1
+
+
+def test_failure_that_comes_back_is_reported_again(world: World, loop: Loop) -> None:
+    """The fetch worked in between, so this is news. The upload fails then, or the video
+    would have left the list."""
+    loop.put("bad")
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+    loop.check()
+    del world.errors["bad"]
+    world.client.crashes_on = "Title bad"
+    loop.check()
+    world.app.bot.sent.clear()
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+
+    loop.check()
+
+    assert len(world.app.bot.sent) == 1
+
+
+def test_crash_while_saving_is_reported_once_and_skips_nobody(world: World, loop: Loop) -> None:
+    """The fetch works at every check here, which must not count as "fixed"."""
+    loop.put("bad", "good")
+    world.client.crashes_on = "Title bad"
+
+    for _ in range(3):
+        loop.check()
+
+    assert world.client.saved == ["text of good"]
+    assert loop.waiting == ["bad"]
+    assert len([t for t in world.app.bot.texts if "while saving" in t]) == 1
+
+
+def test_report_that_never_arrived_is_sent_again(world: World, loop: Loop) -> None:
+    loop.put("bad")
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+    world.app.bot.is_down = True
+    loop.check()
+    world.app.bot.is_down = False
+
+    loop.check()
+    loop.check()
+
+    assert len(world.app.bot.sent) == 1
+
+
+def test_bad_cookies_file_is_one_message_and_loses_nothing(world: World, loop: Loop) -> None:
+    videos = ["v1", "v2", "v3"]
+    loop.put(*videos)
+    world.errors = {v: TranscriptSetupError(v, FailureReason.BAD_COOKIES) for v in videos}
+
+    loop.check()
+    loop.check()
+
+    assert loop.waiting == videos
+    assert len(world.app.bot.sent) == 1
+    assert "cookies file" in world.app.bot.texts[0]
+
+    world.errors.clear()
+    loop.check()
+    assert loop.waiting == []
+    assert len(world.client.saved) == 3
+
+
+def test_persistence_error_is_still_fatal(world: World, loop: Loop) -> None:
+    loop.put("v1", "v2")
+    world.errors["v1"] = PersistenceError(Path("state.json"), "disk full")
+
+    with pytest.raises(PersistenceError):
+        loop.check()
+
+    assert world.client.saved == []
+
+
+def test_temporary_block_stays_quiet_however_long_it_lasts(world: World, loop: Loop) -> None:
+    loop.put("v", waiting_since=_ago(days=90))
+    world.errors["v"] = TranscriptTransportError("v")
+
+    loop.check()
+
+    assert loop.waiting == ["v"]
+    assert world.app.bot.sent == []
+
+
+def test_video_that_no_longer_exists_leaves_with_a_message(world: World, loop: Loop) -> None:
+    loop.put("gone", waiting_since=_ago(days=4))
+    world.errors["gone"] = TranscriptUnavailable("gone", FailureReason.VIDEO_GONE)
+
+    loop.check()
+
+    assert loop.waiting == []
+    assert len(world.app.bot.sent) == 1
+    assert "no longer available" in world.app.bot.texts[0]
+    assert "captions" not in world.app.bot.texts[0]
+
+
+def test_private_video_is_one_warning_and_then_one_goodbye(world: World, loop: Loop) -> None:
+    loop.put("private", waiting_since=_ago(days=4))
+    world.errors["private"] = TranscriptUnplayable("private", PRIVATE)
+
+    loop.check()
+    loop.check()
+    assert loop.waiting == ["private"]
+    assert len(world.app.bot.sent) == 1
+    assert PRIVATE in world.app.bot.texts[0]
+    assert "for up to 14 days" in world.app.bot.texts[0]
+
+    loop.set_waiting_since(_ago(days=14, minutes=1))
+    loop.check()
+    loop.check()
+    assert loop.waiting == []
+    assert len(world.app.bot.sent) == 2
+    assert "I waited 14 days, so I've stopped trying." in world.app.bot.texts[1]
+
+
+def test_changing_youtube_words_are_not_a_new_failure(world: World, loop: Loop) -> None:
+    loop.put("live", waiting_since=_ago(days=4))
+    for days in (6, 5, 4):
+        words = f"This live event will begin in {days} days."
+        world.errors["live"] = TranscriptUnplayable("live", words)
+        loop.check()
+
+    assert len(world.app.bot.sent) == 1
+
+
+def test_youtube_words_cannot_break_the_message_markup(world: World, loop: Loop) -> None:
+    loop.put("v", waiting_since=_ago(days=4))
+    world.errors["v"] = TranscriptUnplayable("v", "Blocked in <country> by A&B")
+
+    loop.check()
+
+    assert "Blocked in &lt;country&gt; by A&amp;B" in world.app.bot.texts[0]
+
+
+def test_many_failures_still_fit_with_their_closing_line(world: World, loop: Loop) -> None:
+    videos = [f"v{i}" for i in range(60)]
+    loop.put(*videos)
+    world.errors = {v: TranscriptUnexpectedError(v) for v in videos}
+
+    loop.check()
+
+    text = world.app.bot.texts[0]
+    assert "+55 more" in text
+    assert text.endswith("I'll keep trying.")
+
+
+# --- The poller ----------------------------------------------------------------------
+
+
+def test_scheduled_stream_that_airs_in_time_is_saved_without_a_warning(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    poller.put("live", waiting_since=_ago(hours=48))
+    world.errors["live"] = TranscriptUnplayable("live", "This live event will begin in 1 day.")
+    poller.check()
+    assert world.app.bot.sent == []
+    del world.errors["live"]
+
+    poller.check()
+
+    assert world.client.saved == ["text of live"]
+    assert len(world.app.bot.sent) == 1
+    assert "Auto-saved" in world.app.bot.texts[0]
+
+
+def test_stream_first_seen_days_ago_still_gets_time_for_its_captions(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    """Counting only from first_seen, the 72h for captions would be over before it airs."""
+    poller.put("live", waiting_since=_ago(days=6))
+    world.errors["live"] = TranscriptUnplayable("live", "This live event will begin in 1 hour.")
+    poller.check()
+    world.errors["live"] = TranscriptUnavailable("live")
+    poller.check()
+    assert poller.waiting == ["live"]
+    del world.errors["live"]
+
+    poller.check()
+
+    assert world.client.saved == ["text of live"]
+
+
+def test_unreadable_publish_date_does_not_stop_the_others(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    poller.put("bad", "good")
+    poller.state.pending[0] = replace(poller.state.pending[0], published="not a date")
+
+    poller.check()
+    poller.check()
+
+    assert world.client.saved == ["text of good"]
+    assert poller.waiting == ["bad"]
+    assert len([t for t in world.app.bot.texts if "Title bad" in t]) == 1
+
+
+# --- The blocked list ----------------------------------------------------------------
+
+
+def test_unplayable_request_is_reported_at_the_first_failure(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("private", waiting_since=_ago(minutes=5))
+    world.errors["private"] = TranscriptUnplayable("private", PRIVATE)
+
+    blocked_list.check()
+
+    assert len(world.app.bot.sent) == 1
+
+
+@pytest.mark.parametrize("queued_at", ["now", ""])
+def test_unreadable_queue_date_keeps_retrying(
+    world: World,
+    blocked_list: BlockedListLoop,
+    queued_at: str,
+) -> None:
+    blocked_list.put("private")
+    blocked_list.set_waiting_since(queued_at)
+    world.errors["private"] = TranscriptUnplayable("private", PRIVATE)
+
+    blocked_list.check()
+
+    assert blocked_list.waiting == ["private"]
+
+
+def test_queue_date_without_a_timezone_still_counts(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    long_ago = datetime.now(UTC).replace(tzinfo=None) - timedelta(days=20)
+    blocked_list.put("private", waiting_since=long_ago.isoformat())
+    world.errors["private"] = TranscriptUnplayable("private", PRIVATE)
+
+    blocked_list.check()
+
+    assert blocked_list.waiting == []
+
+
+def test_each_chat_hears_about_its_own_videos(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """Same video, asked for in two chats and two projects: neither report hides the other."""
+    blocked_list.put("bad", chat_id=1, project_id="p1")
+    blocked_list.put("bad", chat_id=2, project_id="p2")
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+
+    blocked_list.check()
+    blocked_list.check()
+
+    assert sorted(chat_id for chat_id, _ in world.app.bot.sent) == [1, 2]
+
+
+# --- The two loops together ----------------------------------------------------------
+
+
+def test_bad_cookies_file_is_one_message_across_both_loops(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+) -> None:
+    poller.put("v1")
+    blocked_list.put("v2")
+    world.errors = {v: TranscriptSetupError(v, FailureReason.BAD_COOKIES) for v in ("v1", "v2")}
+
+    for _ in range(2):
+        poller.check()
+        blocked_list.check()
+
+    assert len(world.app.bot.sent) == 1
+
+
+def test_cookies_file_breaking_a_second_time_is_reported_again(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    poller.put("v")
+    broken = TranscriptSetupError("v", FailureReason.BAD_COOKIES)
+    world.errors["v"] = broken
+    poller.check()
+    world.errors["v"] = TranscriptTransportError("v")  # the file loads again
+    poller.check()
+    world.errors["v"] = broken
+
+    poller.check()
+
+    assert len(world.app.bot.sent) == 2

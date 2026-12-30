@@ -8,6 +8,7 @@ from telegram.ext import Application
 
 from knowledger.claude_client import ClaudeClient, Project
 from knowledger.config import ClaudeSettings, Config, LoggerConfig, TelegramSettings
+from knowledger.notify import ReportedFailures
 from knowledger.poller import GIVE_UP_AFTER, PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue
 from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
@@ -45,6 +46,7 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
         channels=[],
         state=PollerState(path=tmp_path / "state.json"),
         default_project="proj",
+        reported=ReportedFailures(),
     )
 
 

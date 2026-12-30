@@ -8,7 +8,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from knowledger.claude_client import AuthError, ClaudeClient
-from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable, fetch_transcript
+from knowledger.transcript import TranscriptError, fetch_transcript
 from knowledger.upload_service import (
     AlreadyExists,
     DeferredForAuth,
@@ -112,11 +112,8 @@ def main() -> None:
     print("\nFetching transcript...")
     try:
         transcript = fetch_transcript(video_id, cookies_path=cookies_path)
-    except TranscriptUnavailable:
-        print("Error: no captions available for this video.", file=sys.stderr)
-        sys.exit(1)
-    except TranscriptTransportError as e:
-        print(f"Error: transcript request was blocked (try again later): {e}", file=sys.stderr)
+    except TranscriptError as e:
+        print(f"Error: {e.explanation}.", file=sys.stderr)
         sys.exit(1)
 
     file_name = build_doc_name(metadata.channel_name, metadata.title, metadata.upload_date)
