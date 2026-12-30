@@ -8,7 +8,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import TypedDict, TypeGuard
 
 from claude_client import AuthError, CloudflareChallengeError, UploadError
 from claude_client import ClaudeClient as PackageClient
@@ -27,7 +27,26 @@ class Project(TypedDict):
 
 class Doc(TypedDict):
     uuid: str
-    file_name: str
+    file_name: str  # "" for a document whose name is null, which never matches a name
+
+
+def _is_project(entry: object) -> TypeGuard[Project]:
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("uuid"), str)
+        and isinstance(entry.get("name"), str)
+    )
+
+
+def _doc(entry: object) -> Doc:
+    """Raises RequestException, which every caller retries, for a document that can't be
+    identified. It could be a copy of the video being saved, so skipping it could upload a
+    second one."""
+    match entry:
+        case {"uuid": str(uuid), "file_name": str() | None as file_name}:
+            return Doc(uuid=uuid, file_name=file_name or "")
+        case _:
+            raise RequestException("claude.ai listed a document without a usable id or name")
 
 
 # A Cloudflare block with one of these is temporary, so the caller should retry. The package
@@ -117,7 +136,12 @@ class ClaudeClient:
             with self._api(org_id) as api:
                 # Without org_id this would list the projects of every org on the account.
                 listed = api.projects.list(org_id=org_id)
-            projects = [cast(Project, project) for _org_id, project in listed]
+            projects = [project for _org_id, project in listed if _is_project(project)]
+            if len(projects) < len(listed):
+                logger.warning(
+                    "Skipping %d project(s) that claude.ai listed without an id or a name",
+                    len(listed) - len(projects),
+                )
             self._projects_cache = projects
             if self._projects_persist_path is not None:
                 self._persist_projects(self._projects_persist_path, projects)
@@ -160,7 +184,7 @@ class ClaudeClient:
 
     def list_docs(self, project_id: str) -> list[Doc]:
         with self._api(self.get_org_id()) as api:
-            return cast(list[Doc], api.docs.list(project_id))
+            return [_doc(entry) for entry in api.docs.list(project_id)]
 
     def delete_doc(self, project_id: str, doc_uuid: str) -> None:
         with self._api(self.get_org_id()) as api:

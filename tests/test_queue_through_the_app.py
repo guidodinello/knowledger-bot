@@ -314,6 +314,64 @@ def test_upload_left_half_done_by_a_restart_is_saved_by_refresh(
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
+# --- A queue file with odd values ----------------------------------------------------
+
+
+def _saved_entry(video_id: str, **fields: object) -> dict[str, object]:
+    """An entry as the bot writes it. `fields` change or add to it."""
+    return {
+        "project_id": "p1",
+        "video_id": video_id,
+        "file_name": f"Doc {video_id}",
+        "transcript": "the text",
+        "chat_id": 1,
+        "video_title": f"Title {video_id}",
+        "queued_at": "2026-01-01T00:00:00+00:00",
+        "channel_name": "Some Channel",
+        "upload_attempts": 0,
+        "overwrite_doc_uuid": None,
+        "id": f"id-{video_id}",
+        "state": "pending",
+        "claimed_at": None,
+    } | fields
+
+
+def _without_id(video_id: str) -> dict[str, object]:
+    return {name: value for name, value in _saved_entry(video_id).items() if name != "id"}
+
+
+def _write_queue(config: Config, *entries: dict[str, object]) -> None:
+    config.storage.queue_file.write_text(json.dumps({"version": 2, "entries": entries}))
+
+
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param(
+            [_saved_entry("a", state="uploading"), _saved_entry("b")],
+            id="unknown-state",
+        ),
+        pytest.param([_saved_entry("a", state=None), _saved_entry("b")], id="null-state"),
+        pytest.param([_without_id("a"), _without_id("b")], id="missing-ids"),
+        pytest.param([_saved_entry("a", id="x"), _saved_entry("b", id="x")], id="repeated-id"),
+        pytest.param([_saved_entry("a", id=["x"]), _saved_entry("b", id=None)], id="ids-not-text"),
+    ],
+)
+def test_odd_entries_are_each_saved_once_after_a_restart(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    entries: list[dict[str, object]],
+) -> None:
+    _write_queue(config, *entries)
+
+    chat = start_bot(config)
+
+    assert "2 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == ["Doc a", "Doc b"]
+    assert "Nothing queued" in chat.send("/inqueue")
+
+
 # --- The project picker --------------------------------------------------------------
 
 

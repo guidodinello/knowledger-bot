@@ -1506,7 +1506,7 @@ def build_application(config: Config) -> BotApp:
     recovered = queue.recover_abandoned()
     if recovered:
         logger.warning(
-            "Recovered %d abandoned in_flight queue entr%s from a prior run",
+            "Repaired %d queue entr%s: an unfinished claim, an unknown state or an unusable id",
             recovered,
             "y" if recovered == 1 else "ies",
         )

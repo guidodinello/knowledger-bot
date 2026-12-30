@@ -5,6 +5,7 @@ import json
 import logging
 from collections.abc import Callable
 from http import HTTPStatus
+from pathlib import Path
 
 import pytest
 from curl_cffi.requests import Response
@@ -12,7 +13,12 @@ from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
 from curl_cffi.requests.exceptions import HTTPError, RequestException, Timeout
 
 from knowledger.claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
-from knowledger.upload_service import AlreadyExists, RetryPending, TranscriptUploadService
+from knowledger.upload_service import (
+    AlreadyExists,
+    RetryPending,
+    TranscriptUploadService,
+    Uploaded,
+)
 from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
 
 TOKEN = "sk-ant-sid01-synthetic"
@@ -273,6 +279,85 @@ def test_an_upload_that_landed_but_timed_out_is_not_uploaded_again(
     assert service.upload("p1", "x", "name") == AlreadyExists()
 
     assert len(claude_http.calls("POST")) == 1
+
+
+# --- listings with odd entries -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        pytest.param({"uuid": "odd", "name": None}, id="null-name"),
+        pytest.param({"uuid": "odd"}, id="no-name"),
+        pytest.param({"uuid": None, "name": "Odd"}, id="null-uuid"),
+        pytest.param({"name": "Odd"}, id="no-uuid"),
+        pytest.param("odd", id="not-an-object"),
+    ],
+)
+def test_a_project_without_an_id_or_a_name_is_left_out(
+    claude_http: FakeClaudeHttp,
+    caplog: pytest.LogCaptureFixture,
+    tmp_path: Path,
+    odd: object,
+) -> None:
+    good = {"uuid": "p1", "name": "Investments", "description": "kept as it came"}
+    claude_http.reply(
+        "GET",
+        f"/organizations/{ORG_ID}/projects",
+        http_response(body=[odd, good]),
+    )
+    cache = tmp_path / "projects_cache.json"
+
+    projects = ClaudeClient(TOKEN, projects_persist_path=cache).list_projects()
+
+    assert projects == [good]
+    assert json.loads(cache.read_text()) == [good]
+    assert "Skipping 1 project" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "odd",
+    [
+        pytest.param({"file_name": "Other"}, id="no-uuid"),
+        pytest.param({"uuid": None, "file_name": "Other"}, id="null-uuid"),
+        pytest.param({"uuid": "d1"}, id="no-file-name"),
+        pytest.param({"uuid": "d1", "file_name": 5}, id="file-name-not-text"),
+        pytest.param("odd", id="not-an-object"),
+    ],
+)
+def test_nothing_is_uploaded_while_a_document_cannot_be_identified(
+    claude_http: FakeClaudeHttp,
+    odd: object,
+) -> None:
+    """It could be a copy of the video, so skipping it could upload a second one."""
+    good = {"uuid": "d2", "file_name": "Another"}
+    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[good, odd]))
+
+    outcome = TranscriptUploadService(ClaudeClient(TOKEN)).upload("p1", "x", "name")
+
+    assert isinstance(outcome, RetryPending)
+    assert outcome.step == "listing project documents"
+    assert claude_http.calls("POST") == []
+
+
+def test_a_document_with_a_null_name_does_not_block_uploads(claude_http: FakeClaudeHttp) -> None:
+    unnamed = {"uuid": "d1", "file_name": None}
+    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[unnamed]))
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
+    service = TranscriptUploadService(ClaudeClient(TOKEN))
+
+    assert service.upload("p1", "x", "name") == Uploaded()
+
+
+def test_a_document_with_a_null_name_can_still_be_replaced(claude_http: FakeClaudeHttp) -> None:
+    unnamed = {"uuid": "d1", "file_name": None}
+    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[unnamed]))
+    claude_http.reply("DELETE", f"{PROJECT}/docs/d1", http_response(HTTPStatus.NO_CONTENT))
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
+    service = TranscriptUploadService(ClaudeClient(TOKEN))
+
+    assert service.upload("p1", "x", "name", overwrite_doc_uuid="d1") == Uploaded()
+    assert claude_http.calls("DELETE") == [f"{API}{PROJECT}/docs/d1"]
 
 
 # --- the token ---------------------------------------------------------------------

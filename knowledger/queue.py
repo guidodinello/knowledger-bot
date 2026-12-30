@@ -1,5 +1,6 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
 from uuid import uuid4
 
@@ -7,8 +8,12 @@ from .persistence import CorruptDataError, atomic_write_json, load_json
 
 SCHEMA_VERSION = 2
 
-PENDING = "pending"
-IN_FLIGHT = "in_flight"
+
+class QueueState(StrEnum):
+    """Durable claim state of an entry."""
+
+    PENDING = "pending"
+    IN_FLIGHT = "in_flight"
 
 
 class OldQueueSchemaError(CorruptDataError):
@@ -29,7 +34,8 @@ class QueueEntry:
     upload_attempts: int = 0  # consecutive non-auth retry failures, for the stuck-entry alert
     overwrite_doc_uuid: str | None = None  # set for an overwrite retry: delete this doc first
     id: str = ""  # assigned by Queue.enqueue(); empty only before first persistence
-    state: str = PENDING  # "pending" | "in_flight" — durable claim state
+    # Plain text when read from a file, which can hold anything: see recover_abandoned().
+    state: QueueState = QueueState.PENDING
     claimed_at: str | None = None  # ISO-8601 UTC, set while in_flight
 
 
@@ -50,7 +56,7 @@ class Queue:
         entries = self._load()
         if any(e.project_id == entry.project_id and e.video_id == entry.video_id for e in entries):
             return None
-        persisted = replace(entry, id=str(uuid4()), state=PENDING, claimed_at=None)
+        persisted = replace(entry, id=str(uuid4()), state=QueueState.PENDING, claimed_at=None)
         self._save(entries + [persisted])
         return persisted
 
@@ -69,16 +75,28 @@ class Queue:
             self._save(remaining)
 
     def recover_abandoned(self) -> int:
-        """Flip any in_flight entry back to pending. Nothing in this process can have a
-        legitimate in_flight claim before it has run its own claim()/ack()/release()
-        cycle, so any in_flight entry found is a claim abandoned by a prior process
-        (crash or unclean shutdown). Safe to call anytime; intended for startup."""
+        """Make every entry claimable, and return how many needed it. Call it once at
+        startup, before anything is claimed: it would undo a claim still in use.
+
+        - A state other than pending goes back to pending. in_flight is a claim abandoned
+          by a prior process (crash or unclean shutdown). Any other state comes from a hand
+          edit or from a newer version, and would never be processed.
+        - An id that is missing, not text or repeated is replaced. Entries are finished by
+          id, so finishing one would remove every entry that shares it.
+
+        Repaired rather than refused: refusing the file would stop the whole bot."""
         entries = self._load()
-        recovered = [
-            replace(e, state=PENDING, claimed_at=None) if e.state == IN_FLIGHT else e
-            for e in entries
-        ]
-        count = sum(1 for e in entries if e.state == IN_FLIGHT)
+        used_ids: set[str] = set()
+        recovered: list[QueueEntry] = []
+        for entry in entries:
+            fixed = entry
+            if entry.state != QueueState.PENDING:
+                fixed = replace(fixed, state=QueueState.PENDING, claimed_at=None)
+            if not isinstance(entry.id, str) or not entry.id or entry.id in used_ids:
+                fixed = replace(fixed, id=str(uuid4()))
+            used_ids.add(fixed.id)
+            recovered.append(fixed)
+        count = sum(before != after for before, after in zip(entries, recovered, strict=True))
         if count:
             self._save(recovered)
         return count
@@ -92,10 +110,17 @@ class Queue:
         process's crash is recover_abandoned()'s job, called once at startup. Returns
         None if there is nothing eligible to claim."""
         entries = self._load()
-        target = next((e for e in entries if e.state == PENDING and e.id not in exclude), None)
+        target = next(
+            (e for e in entries if e.state == QueueState.PENDING and e.id not in exclude),
+            None,
+        )
         if target is None:
             return None
-        claimed = replace(target, state=IN_FLIGHT, claimed_at=datetime.now(UTC).isoformat())
+        claimed = replace(
+            target,
+            state=QueueState.IN_FLIGHT,
+            claimed_at=datetime.now(UTC).isoformat(),
+        )
         self._save([claimed if e.id == claimed.id else e for e in entries])
         return claimed
 
@@ -104,10 +129,17 @@ class Queue:
         synchronous processing. Returns None if it is missing or already claimed
         (e.g. a concurrent drain got to it first) — the caller should not retry."""
         entries = self._load()
-        target = next((e for e in entries if e.id == entry_id and e.state == PENDING), None)
+        target = next(
+            (e for e in entries if e.id == entry_id and e.state == QueueState.PENDING),
+            None,
+        )
         if target is None:
             return None
-        claimed = replace(target, state=IN_FLIGHT, claimed_at=datetime.now(UTC).isoformat())
+        claimed = replace(
+            target,
+            state=QueueState.IN_FLIGHT,
+            claimed_at=datetime.now(UTC).isoformat(),
+        )
         self._save([claimed if e.id == claimed.id else e for e in entries])
         return claimed
 
@@ -129,7 +161,7 @@ class Queue:
         for e in entries:
             if e.id == entry_id:
                 attempts = e.upload_attempts + 1 if increment_attempts else e.upload_attempts
-                e = replace(e, state=PENDING, claimed_at=None, upload_attempts=attempts)
+                e = replace(e, state=QueueState.PENDING, claimed_at=None, upload_attempts=attempts)
             updated.append(e)
         self._save(updated)
 

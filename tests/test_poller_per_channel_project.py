@@ -2,6 +2,7 @@ import asyncio
 import json
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
@@ -38,6 +39,7 @@ from knowledger.poller import (
 )
 from knowledger.queue import Queue
 from knowledger.subscriptions import ResolvedChannel, add_subscription
+from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
 
 class FakeClaudeClient:
@@ -79,7 +81,7 @@ def _old_video(channel_id: str, video_id: str) -> PendingVideo:
 
 def _poller(
     tmp_path: Path,
-    client: FakeClaudeClient,
+    client: FakeClaudeClient | ClaudeClient,
     channels: list[Channel],
     state: PollerState,
     default_project: str = "Default",
@@ -201,6 +203,31 @@ def test_tick_auth_error_resolving_projects_skips_processing_and_notifies(
     assert "Auto-upload is paused" in text
     assert "session token has expired" in text
     assert [v.video_id for v in state.pending] == ["va"]  # left untouched
+
+
+@pytest.mark.parametrize(
+    "nameless",
+    [{"uuid": "odd", "name": None}, {"uuid": "odd"}],
+    ids=["null-name", "no-name"],
+)
+def test_a_project_without_a_name_does_not_stop_the_uploads_to_the_others(
+    tmp_path: Path,
+    claude_http: FakeClaudeHttp,
+    nameless: dict[str, str | None],
+) -> None:
+    projects = f"/organizations/{ORG_ID}/projects"
+    listed = [nameless, {"uuid": "default-id", "name": "Default"}]
+    claude_http.reply("GET", projects, http_response(body=listed))
+    claude_http.reply("GET", f"{projects}/default-id/docs", http_response(body=[]))
+    claude_http.reply("POST", f"{projects}/default-id/docs", http_response(HTTPStatus.CREATED, {}))
+    state = PollerState(path=tmp_path / "state.json", pending=[_old_video("chan-a", "va")])
+    channels = [Channel(handle="@a", name="A", channel_id="chan-a")]
+    poller = _poller(tmp_path, ClaudeClient("made-up"), channels, state)
+
+    asyncio.run(poller._tick())
+
+    assert len(claude_http.calls("POST")) == 1
+    assert state.pending == []
 
 
 # --- Part B: per-channel baseline seeding -------------------------------------------
