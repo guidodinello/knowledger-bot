@@ -157,7 +157,7 @@ Where should its transcripts go?
 - **Editing an existing subscription's project.** Same reasoning; today it's a one-line
   edit of `channels.json`, and the poller now picks that edit up without a restart.
 - **BotFather-side command setup.** Commands are registered programmatically at startup:
-  `build_application()` installs the `_register_commands` `post_init` hook, which calls
+  `main.py` calls `register_commands` before it starts polling, which calls
   `set_my_commands` from the same command list used by `/help`; no manual BotFather edit
   is part of this feature.
 - **Immediate first poll after subscribing.** A new channel is picked up within one

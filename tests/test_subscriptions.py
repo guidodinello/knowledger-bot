@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 from curl_cffi.requests.exceptions import RequestException
 
-from knowledger.bot import YOUTUBE_URL_PATTERN
 from knowledger.poller import Channel, PendingVideo, load_channels
 from knowledger.subscriptions import (
     ResolvedChannel,
@@ -14,7 +13,12 @@ from knowledger.subscriptions import (
     find_subscription,
     resolve_subscription,
 )
-from knowledger.youtube import VideoMetadata, extract_channel_handle, extract_video_id
+from knowledger.youtube import (
+    YOUTUBE_URL_PATTERN,
+    VideoMetadata,
+    extract_channel_handle,
+    extract_video_id,
+)
 
 
 @pytest.mark.parametrize(
@@ -68,6 +72,76 @@ def test_extract_video_id_accepts_every_youtube_host(text: str, expected: str | 
 )
 def test_mobile_video_urls_reach_the_upload_handler(url: str) -> None:
     assert re.fullmatch(YOUTUBE_URL_PATTERN, url)
+
+
+def _first_link_id(message: str) -> str | None:
+    """The video the upload flow finds in `message`, or None if it doesn't answer it."""
+    link = re.search(YOUTUBE_URL_PATTERN, message)
+    return extract_video_id(link.group()) if link else None
+
+
+@pytest.mark.parametrize(
+    "link",
+    [
+        "https://www.youtube.com/watch?v=abc123",
+        "http://youtube.com/watch?v=abc123&t=10",
+        "https://www.youtube.com/watch?app=desktop&v=abc123",
+        "https://m.youtube.com/watch?v=abc123",
+        "https://www.youtube.com/shorts/abc123",
+        "https://youtu.be/abc123?si=made-up",
+        "https://www.youtube.com/live/abc123?si=made-up",
+        "https://music.youtube.com/watch?v=abc123",
+        "youtube.com/watch?v=abc123",
+        "www.youtube.com/live/abc123",
+        "m.youtube.com/shorts/abc123",
+        "youtu.be/abc123",
+        # As a phone keyboard capitalises them. The parser reads a host in any case.
+        "Youtube.com/watch?v=abc123",
+        "WWW.youtube.com/watch?v=abc123",
+        "Youtu.be/abc123",
+        "HTTPS://Music.YouTube.com/shorts/abc123",
+        "Https://youtu.be/abc123",
+    ],
+)
+@pytest.mark.parametrize(
+    "message",
+    ["{}", "look at {} today", "({})", "{}, then", "see {}.", '"{}"', "first line\n{}"],
+)
+def test_a_video_link_is_found_in_a_message(message: str, link: str) -> None:
+    assert _first_link_id(message.format(link)) == "abc123"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "https://notyoutube.com/watch?v=abc123",
+        "notyoutube.com/watch?v=abc123",
+        "evil.youtube.com/watch?v=abc123",
+        "https://example.com/youtube.com/watch?v=abc123",
+        "example-youtu.be/abc123",
+        "someone@youtu.be/abc123",
+        "someone@youtube.com",
+        "https://www.youtube.com/@Foo",
+        "youtube.com/@Foo/live",
+        "https://www.youtube.com/playlist?list=PLabc123",
+        "youtube.com",
+        "NotYoutube.com/watch?v=abc123",
+        "youtube.com/WATCH?v=abc123",  # only the scheme and host are read in any case
+        "@Foo[",
+    ],
+)
+def test_other_text_is_not_a_video_link(text: str) -> None:
+    assert re.search(YOUTUBE_URL_PATTERN, text) is None
+    assert extract_video_id(text) is None
+
+
+@pytest.mark.parametrize("before", ["this...", "-", "1.", "see/", "here"])
+def test_a_full_link_is_found_even_without_a_space_before_it(before: str) -> None:
+    assert _first_link_id(f"{before}https://youtu.be/abc123") == "abc123"
+
+
+def test_the_first_video_link_of_a_message_is_the_one_used() -> None:
+    assert _first_link_id("youtu.be/first1 and https://youtu.be/second2") == "first1"
 
 
 def test_resolve_subscription_from_video_url(monkeypatch: pytest.MonkeyPatch) -> None:

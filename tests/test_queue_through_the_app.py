@@ -107,6 +107,11 @@ class Chat:
     def send(self, text: str) -> str:
         """Type `text`, and return the bot's reply to it as it reads in the end."""
         reply_id = len(self.telegram.messages) + 1
+        self.type(text)
+        return self.telegram.messages[reply_id].text
+
+    def type(self, text: str) -> None:
+        """Type `text`, which the bot may leave unanswered."""
         entities = [{"type": "bot_command", "offset": 0, "length": len(text)}]
         message = _telegram_message(next(self._ids)) | {
             "from": {"id": 1, "is_bot": False, "first_name": "Owner"},
@@ -114,7 +119,6 @@ class Chat:
             "entities": entities if text.startswith("/") else [],
         }
         self._deliver({"message": message})
-        return self.telegram.messages[reply_id].text
 
     def tap(self, label: str) -> str:
         """Tap the newest button called `label`, and return how its message reads in the end."""
@@ -314,6 +318,20 @@ def test_upload_left_half_done_by_a_restart_is_saved_by_refresh(
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
+def test_refresh_that_meets_an_odd_answer_leaves_the_upload_for_the_next_one(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _queue_behind_a_dead_token(chat, claude_http)
+    claude_http.reply("GET", DOCS, http_response(body={}), http_response(body=[]))
+
+    assert "1 still failing" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == []
+
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
 # --- A queue file with odd values ----------------------------------------------------
 
 
@@ -370,6 +388,40 @@ def test_odd_entries_are_each_saved_once_after_a_restart(
     assert "2 queued upload(s) saved" in chat.send("/refresh")
     assert _uploaded_names(claude_http) == ["Doc a", "Doc b"]
     assert "Nothing queued" in chat.send("/inqueue")
+
+
+# --- Which messages are answered -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "have a look: https://youtu.be/abc123 what do you think?",
+        "youtube.com/live/abc123",
+        "https://music.youtube.com/watch?v=abc123&si=made-up",
+        "(youtu.be/abc123)",
+        "Youtube.com/watch?v=abc123",
+        "WWW.youtube.com/watch?v=abc123",
+    ],
+)
+def test_a_video_link_is_offered_for_saving(chat: Chat, text: str) -> None:
+    assert "Which project?" in chat.send(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "notyoutube.com/watch?v=abc123",
+        "write to someone@youtube.com",
+        "https://www.youtube.com/@SomeChannel",
+        "https://www.youtube.com/playlist?list=PLabc123",
+        "youtube.com",
+    ],
+)
+def test_a_message_without_a_video_link_gets_no_reply(chat: Chat, text: str) -> None:
+    chat.type(text)
+
+    assert chat.telegram.messages == {}
 
 
 # --- The project picker --------------------------------------------------------------

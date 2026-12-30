@@ -47,7 +47,7 @@ target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM"]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF100", "BLE001"]
 ignore = ["SIM108"]
 
 [tool.ruff.lint.isort]

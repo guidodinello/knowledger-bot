@@ -82,7 +82,7 @@ async def _handle_update_token(request: web.Request) -> web.Response:
 
     try:
         body = await request.json()
-    except Exception:
+    except Exception:  # noqa: BLE001 - any unreadable body answers 400, which the extension relies on
         return web.json_response({"error": "invalid JSON"}, status=400)
 
     if not isinstance(body, dict):

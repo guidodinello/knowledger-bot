@@ -82,6 +82,10 @@ class ClaudeClient:
         """The one way to reach the package: a client on the current token, with its errors
         translated to the ones the bot's callers handle.
 
+        Put only package calls inside: a ValueError from there means claude.ai sent an
+        answer the package couldn't read, and is retried. One from the bot's own code would
+        be a bug, and mustn't be hidden that way.
+
         The client is built per call because update_token() can run while a worker thread is
         mid-call; a stored one could keep using the old token. Pass `org_id` for anything
         inside an org: on an account with several, an unpinned client raises
@@ -91,8 +95,12 @@ class ClaudeClient:
         CLAUDE_SESSION_TOKEN environment variable, and silently use a different token."""
         if not self._session_token:
             raise AuthError("The Claude session token is empty.")
+        client = PackageClient(self._session_token, org_id=org_id)
         try:
-            yield PackageClient(self._session_token, org_id=org_id)
+            yield client
+        except ValueError as e:
+            # The package's message is in its own words, without the answer's content.
+            raise RequestException(f"claude.ai sent an answer that can't be read: {e}") from e
         except CloudflareChallengeError as e:
             if e.status_code in _TEMPORARY_BLOCK_STATUSES:
                 raise HTTPError(f"HTTP Error {e.status_code}: blocked by Cloudflare") from e
@@ -106,10 +114,10 @@ class ClaudeClient:
         try:
             with self._api() as api:
                 api.orgs.list()
-        except CloudflareChallengeError, RequestException, ValueError:
-            # None of these is claude.ai's verdict on the token: a block in front of it, a
-            # failed request, or a 200 whose body isn't JSON (ValueError). The first is an
-            # AuthError too, so this has to come before the clause below.
+        except CloudflareChallengeError, RequestException:
+            # Neither is claude.ai's verdict on the token: a block in front of it, or a
+            # request that failed, which includes an answer that can't be read. The first is
+            # an AuthError too, so this has to come before the clause below.
             logger.warning("Could not verify the current session token", exc_info=True)
             return TokenStatus.UNKNOWN
         except AuthError:
@@ -124,7 +132,10 @@ class ClaudeClient:
             with self._api() as api:
                 org_ids = api.orgs.chat_capable_ids()
             if not org_ids:
-                raise ValueError("No organization found with 'chat' or 'claude_pro' capabilities")
+                # Retried: an account without chats and an odd answer look the same here.
+                raise RequestException(
+                    "No organization found with 'chat' or 'claude_pro' capabilities",
+                )
             org_id = org_ids[0]
             self._org_id_cache = org_id
         return org_id
@@ -184,7 +195,8 @@ class ClaudeClient:
 
     def list_docs(self, project_id: str) -> list[Doc]:
         with self._api(self.get_org_id()) as api:
-            return [_doc(entry) for entry in api.docs.list(project_id)]
+            listed = api.docs.list(project_id)
+        return [_doc(entry) for entry in listed]
 
     def delete_doc(self, project_id: str, doc_uuid: str) -> None:
         with self._api(self.get_org_id()) as api:
