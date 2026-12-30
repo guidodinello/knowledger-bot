@@ -1,14 +1,15 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final, Literal
 from uuid import uuid4
 
 from .persistence import CorruptDataError, atomic_write_json, load_json
 
 SCHEMA_VERSION = 2
 
-PENDING = "pending"
-IN_FLIGHT = "in_flight"
+PENDING: Final = "pending"
+IN_FLIGHT: Final = "in_flight"
 
 
 class OldQueueSchemaError(CorruptDataError):
@@ -29,7 +30,9 @@ class QueueEntry:
     upload_attempts: int = 0  # consecutive non-auth retry failures, for the stuck-entry alert
     overwrite_doc_uuid: str | None = None  # set for an overwrite retry: delete this doc first
     id: str = ""  # assigned by Queue.enqueue(); empty only before first persistence
-    state: str = PENDING  # "pending" | "in_flight" — durable claim state
+    # Durable claim state. The type binds our own code only: a file can hold anything, which
+    # is why recover_abandoned() repairs it.
+    state: Literal["pending", "in_flight"] = PENDING
     claimed_at: str | None = None  # ISO-8601 UTC, set while in_flight
 
 
@@ -69,16 +72,28 @@ class Queue:
             self._save(remaining)
 
     def recover_abandoned(self) -> int:
-        """Flip any in_flight entry back to pending. Nothing in this process can have a
-        legitimate in_flight claim before it has run its own claim()/ack()/release()
-        cycle, so any in_flight entry found is a claim abandoned by a prior process
-        (crash or unclean shutdown). Safe to call anytime; intended for startup."""
+        """Make every entry claimable, and return how many needed it. Call it once at
+        startup, before anything is claimed: it would undo a claim still in use.
+
+        - A state other than pending goes back to pending. in_flight is a claim abandoned
+          by a prior process (crash or unclean shutdown). Any other state comes from a hand
+          edit or from a newer version, and would never be processed.
+        - An id that is missing, not text or repeated is replaced. Entries are finished by
+          id, so finishing one would remove every entry that shares it.
+
+        Repaired rather than refused: refusing the file would stop the whole bot."""
         entries = self._load()
-        recovered = [
-            replace(e, state=PENDING, claimed_at=None) if e.state == IN_FLIGHT else e
-            for e in entries
-        ]
-        count = sum(1 for e in entries if e.state == IN_FLIGHT)
+        used_ids: set[str] = set()
+        recovered: list[QueueEntry] = []
+        for entry in entries:
+            fixed = entry
+            if entry.state != PENDING:
+                fixed = replace(fixed, state=PENDING, claimed_at=None)
+            if not isinstance(entry.id, str) or not entry.id or entry.id in used_ids:
+                fixed = replace(fixed, id=str(uuid4()))
+            used_ids.add(fixed.id)
+            recovered.append(fixed)
+        count = sum(before != after for before, after in zip(entries, recovered, strict=True))
         if count:
             self._save(recovered)
         return count
