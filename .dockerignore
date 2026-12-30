@@ -1,7 +1,9 @@
 # Allowlist: the build context holds only what the Dockerfile COPYs. Everything else
 # stays out, notably secrets (.env, .env.oracle, cookies.txt), local venvs and caches.
 # A new COPY of a path not listed here fails the build loudly instead of silently
-# shipping something. Keep this in sync with the Dockerfile's COPY lines.
+# shipping something. The exception is changes.txt: its COPY is optional, so leaving it off
+# this list would only drop it from the image. Keep this in sync with the Dockerfile's COPY
+# lines.
 *
 !pyproject.toml
 !uv.lock
@@ -11,6 +13,7 @@
 !knowledger/
 !tests/
 !scripts/
+!changes.txt
 
 # Stale bytecode from a local run could shadow the copied source inside the image.
 **/__pycache__

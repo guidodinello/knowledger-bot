@@ -247,7 +247,7 @@ _COMMANDS: list[tuple[str, str, str]] = [
     ("unsubscribe", "", "stop watching a channel"),
     ("inqueue", "", "what's waiting to upload"),
     ("refresh", "", "reload projects and retry the queue"),
-    ("version", "", "show the running build"),
+    ("version", "", "show the running build and latest changes"),
     ("help", "", "show this message"),
 ]
 
@@ -300,8 +300,16 @@ async def cmd_version(update: Update, context: CustomContext, user: User) -> Non
         line += f", committed {esc(committed)}"
         if age:
             line += f" ({esc(age)})"
+    lines = [line + "."]
+    if version.changes:
+        lines += ["", bold("Latest changes")]
+    for change in version.changes:
+        entry = f"• {esc(change.title)}"
+        if change.pr is not None:
+            entry += f" ({link(f'#{change.pr}', f'{_REPO_URL}/pull/{change.pr}')})"
+        lines.append(entry)
     await update.message.reply_text(
-        line + ".",
+        cap_message("\n".join(lines)),
         parse_mode=PARSE_MODE,
         link_preview_options=NO_PREVIEW,
     )
