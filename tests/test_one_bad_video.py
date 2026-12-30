@@ -33,7 +33,7 @@ from knowledger.pending_transcripts import (
 )
 from knowledger.persistence import PersistenceError
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
-from knowledger.queue import Queue
+from knowledger.queue import Queue, build_auth_fallback_entry
 from knowledger.queue_processor import QueueProcessor
 from knowledger.transcript import (
     FailureReason,
@@ -162,8 +162,11 @@ class PollerLoop:
     def set_waiting_since(self, when: str) -> None:
         self.state.pending = [replace(v, first_seen=when) for v in self.state.pending]
 
+    async def run_once(self) -> None:
+        await self.poller._tick()
+
     def check(self) -> None:
-        asyncio.run(self.poller._tick())
+        asyncio.run(self.run_once())
 
     @property
     def waiting(self) -> list[str]:
@@ -182,6 +185,7 @@ class BlockedListLoop:
         waiting_since: str | None = None,
         chat_id: int = 1,
         project_id: str = "p",
+        file_name: str | None = None,
     ) -> None:
         for v in video_ids:
             self.store.add(
@@ -189,7 +193,7 @@ class BlockedListLoop:
                     chat_id=chat_id,
                     project_id=project_id,
                     video_id=v,
-                    file_name=f"Doc Title {v}",
+                    file_name=file_name or f"Doc Title {v}",
                     video_title=f"Title {v}",
                     queued_at=waiting_since or _ago(hours=30),
                     channel_name="Ch",
@@ -200,21 +204,56 @@ class BlockedListLoop:
         entries = self.store.load()
         self.store._save([replace(e, queued_at=when) for e in entries])
 
-    def check(self) -> None:
-        asyncio.run(
-            drain_pending_transcripts(
-                cast(Application, self.world.app),
-                self.world.config,
-                cast(ClaudeClient, self.world.client),
-                self.world.queue,
-                self.store,
-                self.world.reported,
-            ),
+    async def run_once(self) -> None:
+        await drain_pending_transcripts(
+            cast(Application, self.world.app),
+            self.world.config,
+            cast(ClaudeClient, self.world.client),
+            self.world.queue,
+            self.store,
+            self.world.reported,
         )
+
+    def check(self) -> None:
+        asyncio.run(self.run_once())
 
     @property
     def waiting(self) -> list[str]:
         return [e.video_id for e in self.store.load()]
+
+
+class QueueLoop:
+    def __init__(self, world: World) -> None:
+        self.world = world
+        self.processor = QueueProcessor(world.queue)
+
+    def put(self, *video_ids: str, file_name: str | None = None) -> None:
+        for v in video_ids:
+            self.world.queue.enqueue(
+                build_auth_fallback_entry(
+                    project_id="p",
+                    video_id=v,
+                    file_name=file_name or f"Queued Title {v}",
+                    transcript=f"text of {v}",
+                    chat_id=1,
+                    video_title=f"Title {v}",
+                    channel_name="Ch",
+                ),
+            )
+
+    async def run_once(self) -> None:
+        await self.processor.drain(
+            cast(Application, self.world.app),
+            self.world.config,
+            cast(ClaudeClient, self.world.client),
+        )
+
+    def check(self) -> None:
+        asyncio.run(self.run_once())
+
+    @property
+    def waiting(self) -> list[str]:
+        return [e.video_id for e in self.world.queue.peek()]
 
 
 Loop = PollerLoop | BlockedListLoop
@@ -608,12 +647,7 @@ def _everything_the_bot_does_by_itself(poller: PollerLoop, blocked_list: Blocked
 
 def _run_retry_queue(world: World) -> None:
     """What /refresh and a new token do."""
-    drain = QueueProcessor(world.queue).drain(
-        cast(Application, world.app),
-        world.config,
-        cast(ClaudeClient, world.client),
-    )
-    asyncio.run(drain)
+    QueueLoop(world).check()
 
 
 def _meet_a_dead_token(world: World, poller: PollerLoop) -> None:

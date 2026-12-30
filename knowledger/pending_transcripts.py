@@ -24,9 +24,8 @@ from typing import TYPE_CHECKING
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
-from .claude_client import AuthError, ClaudeClient, Doc
+from .claude_client import ClaudeClient
 from .config import Config
-from .history import UploadRecord, record_upload
 from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
@@ -48,6 +47,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 from .youtube import build_doc_name, fetch_video_metadata, is_undated_doc_name, watch_url
 
@@ -241,12 +241,10 @@ def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
 async def _drain_one(
     app: BotApp,
     config: Config,
-    client: ClaudeClient,
     service: TranscriptUploadService,
     queue: Queue,
     store: PendingTranscriptStore,
     entry: PendingTranscript,
-    docs_by_project: dict[str, list[Doc]],
     reported: ReportedFailures,
 ) -> TranscriptError | None:
     """Try one entry. Returns the error if the user should hear about it; the entry stays
@@ -285,45 +283,13 @@ async def _drain_one(
 
     file_name = await asyncio.to_thread(_resolve_doc_name, entry, config)
 
-    # Cache doc listings per project for the whole batch — several pending entries
-    # commonly share a project_id (the same block affecting several requests), and
-    # TranscriptUploadService.upload() would otherwise re-list on every single call.
-    # Mirrors QueueProcessor._process_entry's identical batching.
-    if entry.project_id not in docs_by_project:
-        try:
-            docs_by_project[entry.project_id] = await asyncio.to_thread(
-                client.list_docs,
-                entry.project_id,
-            )
-        except AuthError:
-            # In this order: if the second write fails, the request is in both files, not in none.
-            added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
-            leave_list()
-            await notify_chat(
-                app,
-                entry.chat_id,
-                token_expired_message(
-                    entry.subject_line,
-                    newly_queued=added is not None,
-                ),
-            )
-            return None
-        except RequestException:
-            logger.warning(
-                "Failed to list docs for project %s; will retry",
-                entry.project_id,
-                exc_info=True,
-            )
-            return None
-
     outcome = await asyncio.to_thread(
         service.upload,
         entry.project_id,
         transcript,
         file_name,
         overwrite_doc_uuid=entry.overwrite_doc_uuid,
-        docs=docs_by_project[entry.project_id],
-        video_id=entry.video_id,
+        video=Video(entry.video_id, entry.video_title, entry.channel_name),
     )
     match outcome:
         case Uploaded():
@@ -332,17 +298,6 @@ async def _drain_one(
                 "Retried upload succeeded: %s -> project %s",
                 file_name,
                 entry.project_id,
-            )
-            record_upload(
-                config.storage.data_dir,
-                UploadRecord(
-                    project_id=entry.project_id,
-                    file_name=file_name,
-                    video_title=entry.video_title,
-                    channel_name=entry.channel_name,
-                    uploaded_at=datetime.now(UTC).isoformat(),
-                    video_id=entry.video_id,
-                ),
             )
             await notify_chat(
                 app,
@@ -384,7 +339,6 @@ async def drain_pending_transcripts(
     reported: ReportedFailures,
 ) -> None:
     service = TranscriptUploadService(client, config.storage.data_dir)
-    docs_by_project: dict[str, list[Doc]] = {}
     new_failures: dict[int, list[NewFailure]] = defaultdict(list)  # by chat
     for entry in store.load():
         # One entry's failure must not reach the next one, whatever it is.
@@ -392,12 +346,10 @@ async def drain_pending_transcripts(
             error = await _drain_one(
                 app,
                 config,
-                client,
                 service,
                 queue,
                 store,
                 entry,
-                docs_by_project,
                 reported,
             )
         except PersistenceError:

@@ -11,16 +11,31 @@ the individual client calls this replaces. Telegram text, poller notifications, 
 CLI output all stay outside this module; callers translate the returned outcome into
 whatever their own adapter needs to say or do."""
 
+import threading
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
 from .claude_client import AuthError, ClaudeClient, Doc
-from .history import find_upload
+from .history import UploadRecord, find_upload, record_upload
 
 logger = get_logger(__name__)
+
+# One upload at a time in the whole process: every caller builds its own service, and several
+# of them can hold the same video. See TranscriptUploadService.upload().
+_upload_lock = threading.Lock()
+
+
+@dataclass(frozen=True, slots=True)
+class Video:
+    """What the upload history keeps about the video behind a transcript."""
+
+    video_id: str
+    title: str
+    channel_name: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,51 +129,64 @@ class TranscriptUploadService:
         file_name: str,
         *,
         overwrite_doc_uuid: str | None = None,
-        docs: list[Doc] | None = None,
-        video_id: str | None = None,
+        video: Video | None = None,
     ) -> UploadOutcome:
         """Store `transcript` as `file_name` in `project_id`.
 
-        `video_id`, when given, widens duplicate detection beyond an exact name match
-        — see `find_existing`.
+        `video`, when given, widens duplicate detection beyond an exact name match (see
+        `find_existing`), and is recorded in the upload history.
 
         If `overwrite_doc_uuid` is given, delete that doc first (skipping the delete,
         idempotently, if it's already gone — e.g. a prior attempt's confirmation was
         lost) rather than uploading a second copy under the same name.
 
-        `docs` lets a caller that's already listing many entries against the same
-        project in one pass (the queue processor draining a batch) supply its own
-        cached listing instead of triggering a redundant list_docs call here; other
-        callers omit it and this method lists the project itself. After a successful
-        delete, this method mutates that same list in place to drop the deleted entry
-        — a caller reusing its own cached list across multiple calls for the same
-        project (as the queue processor does) sees the update automatically instead of
-        needing to know to invalidate its cache itself.
-        """
-        if docs is None:
-            try:
-                docs = self._client.list_docs(project_id)
-            except AuthError as e:
-                return DeferredForAuth(step="listing project documents", error=str(e))
-            except RequestException as e:
-                return RetryPending(step="listing project documents", error=str(e))
+        Several loops can hold the same video, so everything from reading the project's
+        documents to writing the history happens under one lock. With a list read earlier,
+        or a history written later, two of them could each save a copy."""
+        with _upload_lock:
+            outcome = self._upload(project_id, transcript, file_name, overwrite_doc_uuid, video)
+            if isinstance(outcome, Uploaded) and video is not None and self._data_dir is not None:
+                record_upload(
+                    self._data_dir,
+                    UploadRecord(
+                        project_id=project_id,
+                        file_name=file_name,
+                        video_title=video.title,
+                        channel_name=video.channel_name,
+                        uploaded_at=datetime.now(UTC).isoformat(),
+                        video_id=video.video_id,
+                    ),
+                )
+            return outcome
 
-        if overwrite_doc_uuid is not None:
-            if any(d["uuid"] == overwrite_doc_uuid for d in docs):
-                try:
-                    self._client.delete_doc(project_id, overwrite_doc_uuid)
-                except AuthError as e:
-                    return DeferredForAuth(step="deleting the old document", error=str(e))
-                except RequestException as e:
-                    return RetryPending(step="deleting the old document", error=str(e))
-                docs[:] = [d for d in docs if d["uuid"] != overwrite_doc_uuid]
-            elif self.find_existing(project_id, file_name, docs, video_id=video_id) is not None:
-                # The old doc is already gone AND a replacement for this video already
-                # exists: a prior attempt landed and we just never saw the
-                # confirmation. Uploading again would create a duplicate.
+    def _upload(
+        self,
+        project_id: str,
+        transcript: str,
+        file_name: str,
+        overwrite_doc_uuid: str | None,
+        video: Video | None,
+    ) -> UploadOutcome:
+        try:
+            docs = self._client.list_docs(project_id)
+        except AuthError as e:
+            return DeferredForAuth(step="listing project documents", error=str(e))
+        except RequestException as e:
+            return RetryPending(step="listing project documents", error=str(e))
+
+        if overwrite_doc_uuid is not None and any(d["uuid"] == overwrite_doc_uuid for d in docs):
+            try:
+                self._client.delete_doc(project_id, overwrite_doc_uuid)
+            except AuthError as e:
+                return DeferredForAuth(step="deleting the old document", error=str(e))
+            except RequestException as e:
+                return RetryPending(step="deleting the old document", error=str(e))
+        else:
+            # For an overwrite, the old doc is already gone. If a copy of this video exists
+            # too, a prior attempt landed and we just never saw the confirmation.
+            video_id = video.video_id if video is not None else None
+            if self.find_existing(project_id, file_name, docs, video_id=video_id) is not None:
                 return AlreadyExists()
-        elif self.find_existing(project_id, file_name, docs, video_id=video_id) is not None:
-            return AlreadyExists()
 
         try:
             self._client.upload_content(project_id, transcript, file_name)

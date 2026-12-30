@@ -30,7 +30,6 @@ from telegram.ext import (
 
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
-from .history import UploadRecord, record_upload
 from .notify import ReportedFailures
 from .pending_transcripts import (
     PendingTranscript,
@@ -81,6 +80,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 from .youtube import (
     VideoMetadata,
@@ -1064,10 +1064,10 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             project_id,
         )
     except AuthError:
-        # Can't dedupe right now — fall through to fetch + service.upload, which will
-        # hit the same AuthError again via its own internal list_docs(docs=None) call
-        # and correctly return DeferredForAuth for the queuing logic below, instead of
-        # dead-ending here before a transcript was ever fetched.
+        # Can't dedupe right now — fall through to fetch + service.upload, which lists
+        # the documents again, hits the same AuthError and correctly returns
+        # DeferredForAuth for the queuing logic below, instead of dead-ending here before
+        # a transcript was ever fetched.
         docs = None
     except Exception:
         logger.exception("Failed to list docs for project %s", project_id)
@@ -1164,40 +1164,26 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         return
 
     logger.info("Uploading %s to project %s", file_name, project_id)
-    # `docs` was just fetched above (for the duplicate check) and no upload happens
-    # here unless that check found nothing — reuse it instead of listing again.
     outcome = await asyncio.to_thread(
         service.upload,
         project_id,
         transcript,
         file_name,
-        docs=docs,
-        video_id=metadata.video_id,
+        video=Video(metadata.video_id, metadata.title, metadata.channel_name),
     )
 
     match outcome:
         case Uploaded():
             context.user_data.pop(f"video_{msg_id_str}", None)
             logger.info("Upload complete: %s -> project %s", file_name, project_id)
-            record_upload(
-                context.bot_data["config"].storage.data_dir,
-                UploadRecord(
-                    project_id=project_id,
-                    file_name=file_name,
-                    video_title=metadata.title,
-                    channel_name=metadata.channel_name,
-                    uploaded_at=datetime.now(UTC).isoformat(),
-                    video_id=metadata.video_id,
-                ),
-            )
             await query.edit_message_text(
                 f"✅ Saved to {bold(project_name)}\n{subject_line}",
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
         case AlreadyExists():
-            # Rare race: a doc with this name appeared between the check above and
-            # this upload attempt. Same "nothing to do" outcome as the check finding
+            # A copy of this video appeared between the check above and this upload
+            # attempt, most likely the poller's. Same "nothing to do" outcome as the check finding
             # it up front.
             await query.edit_message_text(
                 f"Already in {bold(project_name)}\n{subject_line}\n\nNothing uploaded.",
@@ -1378,7 +1364,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             claimed.transcript,
             claimed.file_name,
             overwrite_doc_uuid=doc_uuid,
-            video_id=claimed.video_id,
+            video=Video(claimed.video_id, claimed.video_title, claimed.channel_name),
         )
         match outcome:
             case Uploaded():
@@ -1387,17 +1373,6 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                     "Overwrite complete: %s -> project %s",
                     pending["file_name"],
                     pending["project_id"],
-                )
-                record_upload(
-                    context.bot_data["config"].storage.data_dir,
-                    UploadRecord(
-                        project_id=claimed.project_id,
-                        file_name=claimed.file_name,
-                        video_title=claimed.video_title,
-                        channel_name=claimed.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=claimed.video_id,
-                    ),
                 )
                 await query.edit_message_text(
                     f"✅ Replaced in {bold(project_name)}\n{subject_line}",

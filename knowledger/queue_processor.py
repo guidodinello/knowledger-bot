@@ -6,15 +6,12 @@ calls stay atomic on their own (see queue.py)."""
 
 import asyncio
 from dataclasses import dataclass
-from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
-from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
-from .claude_client import AuthError, ClaudeClient, Doc
+from .claude_client import ClaudeClient
 from .config import Config
-from .history import UploadRecord, record_upload
 from .notify import notify, notify_chat
 from .queue import Queue, QueueEntry
 from .telegram_format import cap_message, subject
@@ -24,6 +21,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 
 if TYPE_CHECKING:
@@ -67,7 +65,6 @@ class QueueProcessor:
     ) -> DrainResult:
         service = TranscriptUploadService(client, config.storage.data_dir)
         result = DrainResult()
-        docs_by_project: dict[str, list[Doc]] = {}
         attempted: set[str] = set()
         while True:
             entry = self._queue.claim(exclude=frozenset(attempted))
@@ -78,9 +75,7 @@ class QueueProcessor:
                 entry,
                 telegram_app,
                 config,
-                client,
                 service,
-                docs_by_project,
                 result,
             )
         return result
@@ -90,35 +85,9 @@ class QueueProcessor:
         entry: QueueEntry,
         telegram_app: BotApp,
         config: Config,
-        client: ClaudeClient,
         service: TranscriptUploadService,
-        docs_by_project: dict[str, list[Doc]],
         result: DrainResult,
     ) -> None:
-        if entry.project_id not in docs_by_project:
-            try:
-                docs_by_project[entry.project_id] = await asyncio.to_thread(
-                    client.list_docs,
-                    entry.project_id,
-                )
-            except AuthError:
-                self._queue.release(entry.id)
-                result.failed_auth += 1
-                return
-            except RequestException:
-                # Unknown state for this project — don't guess; release rather than
-                # risk treating "listing failed" as "the doc doesn't exist" for every
-                # entry sharing this project_id.
-                logger.exception("Failed to list docs for project %s", entry.project_id)
-                await self._release_with_alert(
-                    telegram_app,
-                    config,
-                    entry,
-                    result,
-                    "I can't reach Claude to check this project",
-                )
-                return
-
         # `entry.file_name` is uploaded as-is, unlike pending_transcripts._drain_one,
         # which re-resolves a degraded (dateless) name before uploading. Deliberate:
         # an entry is in *this* queue because Claude's token expired, not because
@@ -134,25 +103,13 @@ class QueueProcessor:
             entry.transcript,
             entry.file_name,
             overwrite_doc_uuid=entry.overwrite_doc_uuid,
-            docs=docs_by_project[entry.project_id],
-            video_id=entry.video_id,
+            video=Video(entry.video_id, entry.video_title, entry.channel_name),
         )
 
         match outcome:
             case Uploaded():
                 self._queue.ack(entry.id)
                 result.uploaded += 1
-                record_upload(
-                    config.storage.data_dir,
-                    UploadRecord(
-                        project_id=entry.project_id,
-                        file_name=entry.file_name,
-                        video_title=entry.video_title,
-                        channel_name=entry.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=entry.video_id,
-                    ),
-                )
                 await notify_chat(
                     telegram_app,
                     entry.chat_id,

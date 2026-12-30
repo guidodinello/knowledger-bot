@@ -438,37 +438,6 @@ def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Pat
     assert "already queued" in app.bot.sent[0][1]
 
 
-def test_docs_are_listed_once_per_project_across_a_batch(tmp_path: Path) -> None:
-    """Several pending entries sharing a project_id must share one list_docs() call
-    for the whole drain batch, not one call each."""
-    store = PendingTranscriptStore(path=tmp_path / "p.json")
-    store.add(_entry("v1", file_name="f1", project_id="shared"))
-    store.add(_entry("v2", file_name="f2", project_id="shared"))
-    app = FakeTelegramApp()
-    queue = Queue(path=tmp_path / "q.json")
-
-    class CountingClient(FakeClaudeClient):
-        def __init__(self) -> None:
-            super().__init__()
-            self.list_docs_calls = 0
-
-        def list_docs(self, project_id):
-            self.list_docs_calls += 1
-            return super().list_docs(project_id)
-
-    client = CountingClient()
-
-    with patch("knowledger.pending_transcripts.fetch_transcript", return_value="transcript text"):
-        asyncio.run(_drain(app, _config(tmp_path), client, queue, store))
-
-    assert client.list_docs_calls == 1
-    assert store.load() == []
-    assert client.docs["shared"] == [
-        {"uuid": "u1", "file_name": "f1"},
-        {"uuid": "u1", "file_name": "f2"},
-    ]
-
-
 def test_notify_failure_does_not_abort_remaining_entries_in_batch(tmp_path: Path) -> None:
     """A best-effort notification failure (e.g. the Telegram Application racing its
     own startup init) for one entry must not stop the rest of the batch from being

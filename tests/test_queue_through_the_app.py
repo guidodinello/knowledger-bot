@@ -200,6 +200,24 @@ def _uploaded_names(claude_http: FakeClaudeHttp) -> list[str]:
     return [json.loads(post.body or "")["file_name"] for post in posts]
 
 
+def test_video_saved_by_the_poller_while_its_transcript_was_fetched_is_not_saved_again(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fetch(*_args: object, **_kwargs: object) -> str:
+        claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
+        return "the text"
+
+    monkeypatch.setattr("knowledger.bot.fetch_transcript", fetch)
+    chat.send(LINK)
+
+    status = chat.tap("Reviews")
+
+    assert "Already in <b>Reviews</b>" in status
+    assert _uploaded_names(claude_http) == []
+
+
 # --- The overwrite button ------------------------------------------------------------
 
 

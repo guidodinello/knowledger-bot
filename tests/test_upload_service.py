@@ -12,6 +12,7 @@ from knowledger.upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 
 
@@ -158,36 +159,6 @@ def test_overwrite_delete_auth_error_defers() -> None:
     assert client.uploaded == []
 
 
-def test_pre_fetched_docs_skip_internal_list_call() -> None:
-    """Passing `docs=` (the queue processor's per-drain cache) must not trigger an
-    additional list_docs call."""
-    client = FakeClient()
-    client.list_docs_error = RuntimeError("should not be called")
-    service = TranscriptUploadService(cast(ClaudeClient, client))
-
-    outcome = service.upload("proj", "transcript", "f.md", docs=[])
-
-    assert outcome == Uploaded()
-
-
-def test_successful_overwrite_delete_invalidates_caller_supplied_docs_cache() -> None:
-    """A caller reusing its own cached `docs` list across multiple upload() calls for
-    the same project (the queue processor's docs_by_project) must see the deleted
-    entry drop out automatically — the service mutates the list it was given in place
-    rather than pushing cache-invalidation responsibility onto every caller."""
-    client = FakeClient()
-    client.docs = [{"uuid": "old", "file_name": "f.md"}]
-    cached_docs = client.docs
-    service = TranscriptUploadService(cast(ClaudeClient, client))
-
-    outcome = service.upload(
-        "proj", "new-transcript", "f.md", overwrite_doc_uuid="old", docs=cached_docs
-    )
-
-    assert outcome == Uploaded()
-    assert cached_docs == []
-
-
 # --- duplicate detection by video id ------------------------------------------------
 #
 # The two upload paths name the same video differently when the interactive flow can't
@@ -213,13 +184,17 @@ def _record(tmp_path: Path, file_name: str, video_id: str, project_id: str = "pr
     )
 
 
+def _video(video_id: str) -> Video:
+    return Video(video_id, title="Title", channel_name="Ch")
+
+
 def test_already_uploaded_video_is_not_duplicated_under_a_different_name(tmp_path: Path) -> None:
     client = FakeClient()
     client.docs = [{"uuid": "u1", "file_name": DATELESS}]
     _record(tmp_path, DATELESS, "vid1")
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
-    outcome = service.upload("proj", "transcript", DATED, video_id="vid1")
+    outcome = service.upload("proj", "transcript", DATED, video=_video("vid1"))
 
     assert outcome == AlreadyExists()
     assert client.uploaded == []
@@ -235,7 +210,7 @@ def test_a_different_video_with_the_same_stem_still_uploads(tmp_path: Path) -> N
     _record(tmp_path, "Youtube - Ch - Title - 2026-08-03", "yesterday")
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
-    outcome = service.upload("proj", "transcript", DATED, video_id="today")
+    outcome = service.upload("proj", "transcript", DATED, video=_video("today"))
 
     assert outcome == Uploaded()
     assert client.uploaded == [("proj", "transcript", DATED)]
@@ -247,7 +222,7 @@ def test_history_for_another_project_does_not_block_the_upload(tmp_path: Path) -
     _record(tmp_path, DATELESS, "vid1", project_id="other-project")
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
-    outcome = service.upload("proj", "transcript", DATED, video_id="vid1")
+    outcome = service.upload("proj", "transcript", DATED, video=_video("vid1"))
 
     assert outcome == Uploaded()
 
@@ -261,7 +236,7 @@ def test_history_record_whose_doc_was_deleted_does_not_block_the_upload(tmp_path
     _record(tmp_path, DATELESS, "vid1")
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
-    outcome = service.upload("proj", "transcript", DATED, video_id="vid1")
+    outcome = service.upload("proj", "transcript", DATED, video=_video("vid1"))
 
     assert outcome == Uploaded()
 
@@ -274,8 +249,8 @@ def test_unreadable_history_falls_back_to_name_matching(tmp_path: Path) -> None:
     client.docs = [{"uuid": "u1", "file_name": DATELESS}]
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
-    assert service.upload("proj", "transcript", DATED, video_id="vid1") == Uploaded()
-    assert service.upload("proj", "transcript", DATELESS, video_id="vid1") == AlreadyExists()
+    assert service.upload("proj", "transcript", DATED, video=_video("vid1")) == Uploaded()
+    assert service.upload("proj", "transcript", DATELESS, video=_video("vid1")) == AlreadyExists()
 
 
 def test_without_a_data_dir_detection_is_by_name_only(tmp_path: Path) -> None:
@@ -286,7 +261,7 @@ def test_without_a_data_dir_detection_is_by_name_only(tmp_path: Path) -> None:
     _record(tmp_path, DATELESS, "vid1")
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
-    assert service.upload("proj", "transcript", DATED, video_id="vid1") == Uploaded()
+    assert service.upload("proj", "transcript", DATED, video=_video("vid1")) == Uploaded()
 
 
 def test_overwrite_that_already_landed_under_a_different_name_is_not_duplicated(
@@ -300,7 +275,7 @@ def test_overwrite_that_already_landed_under_a_different_name_is_not_duplicated(
     service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
 
     outcome = service.upload(
-        "proj", "transcript", DATELESS, overwrite_doc_uuid="already-gone", video_id="vid1"
+        "proj", "transcript", DATELESS, overwrite_doc_uuid="already-gone", video=_video("vid1")
     )
 
     assert outcome == AlreadyExists()

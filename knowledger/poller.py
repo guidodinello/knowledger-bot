@@ -27,7 +27,6 @@ from logger import get_logger
 
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
-from .history import UploadRecord, record_upload
 from .notify import (
     CheckProblem,
     ListedVideo,
@@ -63,6 +62,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    Video,
 )
 from .youtube import build_doc_name
 
@@ -712,23 +712,12 @@ class TranscriptPoller:
             project_id,
             transcript,
             file_name,
-            video_id=video.video_id,
+            video=Video(video.video_id, video.title, video.channel_name),
         )
         match outcome:
             case Uploaded():
                 logger.info("Auto-uploaded %s to project %s", file_name, project_id)
                 self._queue.remove(project_id, video.video_id)
-                record_upload(
-                    self._config.storage.data_dir,
-                    UploadRecord(
-                        project_id=project_id,
-                        file_name=file_name,
-                        video_title=video.title,
-                        channel_name=video.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=video.video_id,
-                    ),
-                )
                 await notify(
                     self._app,
                     self._config,
