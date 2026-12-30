@@ -321,8 +321,9 @@ async def _drain_one(
                 entry.project_id,
             )
         except AuthError:
-            leave_list()
+            # In this order: if the second write fails, the request is in both files, not in none.
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
+            leave_list()
             await _notify_chat(
                 app,
                 entry.chat_id,
@@ -379,8 +380,9 @@ async def _drain_one(
             logger.info("Doc already exists, dropping pending transcript: %s", file_name)
             leave_list()
         case DeferredForAuth():
-            leave_list()
+            # In this order: if the second write fails, the request is in both files, not in none.
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
+            leave_list()
             await _notify_chat(
                 app,
                 entry.chat_id,

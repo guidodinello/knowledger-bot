@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -23,7 +24,7 @@ from knowledger.pending_transcripts import (
     PendingTranscriptStore,
     drain_pending_transcripts,
 )
-from knowledger.persistence import CorruptDataError
+from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.telegram_format import NO_PREVIEW
 from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
@@ -356,6 +357,46 @@ def test_auth_error_listing_docs_moves_entry_into_petition_queue(tmp_path: Path)
     assert len(queued) == 1
     assert queued[0].transcript == "transcript text"
     assert "Waiting on a valid token" in app.bot.sent[0][1]
+
+
+@pytest.mark.parametrize("dies_while", ["listing", "uploading"])
+def test_request_survives_when_the_second_file_cannot_be_written(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    dies_while: str,
+) -> None:
+    """Moving a request to the retry queue writes two files. On a full disk either write can
+    be the one that fails, and the request has to be in one of them afterwards."""
+    store = PendingTranscriptStore(path=tmp_path / "p.json")
+    store.add(_entry("v1"))
+    queue = Queue(path=tmp_path / "q.json")
+
+    class DeadTokenClient(FakeClaudeClient):
+        def list_docs(self, project_id):
+            if dies_while == "listing":
+                raise AuthError("expired")
+            return super().list_docs(project_id)
+
+    client = DeadTokenClient()
+    client.fail_auth_times = 1
+    real_replace = os.replace
+    writes = []
+
+    def second_write_fails(source: Path, target: Path) -> None:
+        writes.append(target)
+        if len(writes) == 2:
+            raise OSError("No space left on device")
+        real_replace(source, target)
+
+    monkeypatch.setattr("knowledger.persistence.os.replace", second_write_fails)
+    with (
+        patch("knowledger.pending_transcripts.fetch_transcript", return_value="transcript text"),
+        pytest.raises(PersistenceIOError),
+    ):
+        asyncio.run(_drain(FakeTelegramApp(), _config(tmp_path), client, queue, store))
+
+    waiting = [e.video_id for e in store.load()] + [e.video_id for e in queue.peek()]
+    assert "v1" in waiting
 
 
 def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Path) -> None:
