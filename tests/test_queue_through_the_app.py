@@ -17,6 +17,7 @@ from urllib.parse import parse_qs
 
 import httpx
 import pytest
+from curl_cffi.requests import Response
 from telegram import Update
 from telegram.ext import Application
 
@@ -29,6 +30,7 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.queue import Queue
+from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
 
@@ -72,9 +74,12 @@ class FakeTelegram:
     """The chat as the owner sees it: each of the bot's messages as it reads now."""
 
     messages: dict[int, Message] = field(default_factory=dict)
+    refuses: str | None = None  # a message with this text is answered with an error
 
     async def handle(self, _transport: object, request: httpx.Request) -> httpx.Response:
         params = {name: values[0] for name, values in parse_qs(request.content.decode()).items()}
+        if self.refuses is not None and self.refuses in params.get("text", ""):
+            raise httpx.ConnectError("Telegram is down")
         result: object = True
         match request.url.path.rsplit("/", 1)[-1]:
             case "getMe":
@@ -309,6 +314,84 @@ def test_overwrite_wins_over_an_upload_of_the_same_video_that_was_waiting(
     assert "✅ Replaced in <b>Reviews</b>" in status
     assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
     assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
+def test_overwrite_with_no_message_from_telegram_records_nothing(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    """The owner reads "I couldn't finish that", so it must not happen later either."""
+    _ask_to_overwrite(chat, claude_http)
+    chat.telegram.refuses = "Replacing the existing copy"
+
+    chat.tap("Overwrite")
+
+    assert "couldn't finish that" in chat.telegram.messages[max(chat.telegram.messages)].text
+    assert claude_http.calls("DELETE") == []
+    assert "Nothing queued" in chat.send("/inqueue")
+
+    chat.telegram.refuses = None
+    _ask_to_overwrite(chat, claude_http)
+    assert "✅ Replaced in <b>Reviews</b>" in chat.tap("Overwrite")
+
+
+def test_overwrite_whose_result_cannot_be_shown_is_not_reported_as_failed(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _ask_to_overwrite(chat, claude_http)
+    chat.telegram.refuses = "✅ Replaced"
+
+    chat.tap("Overwrite")
+
+    assert _uploaded_names(claude_http) == [DOC_NAME]
+    assert not any("couldn't finish" in m.text for m in chat.telegram.messages.values())
+
+
+# --- Projects and answers that aren't as expected ------------------------------------
+
+GONE_DOCS = f"/organizations/{ORG_ID}/projects/gone/docs"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(http_response(HTTPStatus.NOT_FOUND, {"error": {}}), id="deleted-project"),
+        pytest.param(http_response(HTTPStatus.FORBIDDEN, {"error": {}}), id="forbidden-project"),
+        pytest.param(http_response(body={"not": "a list"}), id="odd-answer"),
+        pytest.param(http_response(body="<html>not JSON"), id="not-json"),
+    ],
+)
+def test_project_that_cannot_be_read_does_not_block_the_others_and_ends_in_a_message(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+) -> None:
+    _write_queue(config, _saved_entry("a", project_id="gone"), _saved_entry("b"))
+    claude_http.reply("GET", GONE_DOCS, answer)
+    chat = start_bot(config)
+
+    assert "1 queued upload(s) saved, 1 still failing" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == ["Doc b"]
+    [entry] = Queue(path=config.storage.queue_file).peek()
+    assert (entry.video_id, entry.state, entry.upload_attempts) == ("a", "pending", 1)
+
+    for _ in range(MAX_UPLOAD_ATTEMPTS - 1):
+        chat.send("/refresh")
+    stuck = [m.text for m in chat.telegram.messages.values() if "Stuck after" in m.text]
+    assert len(stuck) == 1
+    assert "Title a" in stuck[0]
+
+
+def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _ask_to_overwrite(chat, claude_http)
+    claude_http.reply("GET", DOCS, http_response(HTTPStatus.FORBIDDEN, {"error": {}}))
+
+    assert "Couldn't replace it just now" in chat.tap("Overwrite")
 
 
 # --- What gets the retry queue moving ------------------------------------------------

@@ -1304,12 +1304,13 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
     if update.effective_chat is None:
         return
 
-    # Durability fix (audit finding 1): record the replacement BEFORE deleting the old
-    # doc. If the upload fails after the delete lands, the replacement stays durably
-    # queued (claimed, then released rather than acked) instead of being lost — the
-    # queue processor's own idempotency check (old doc already gone) picks it up later
-    # without re-attempting the delete.
-    draft = QueueEntry(
+    # Shown before the overwrite is recorded: if Telegram fails here, the user is told that it
+    # couldn't be done, and that has to be true.
+    await query.edit_message_text("Replacing the existing copy…")
+
+    # Recorded before the old copy is deleted, so an upload that fails after the delete stays
+    # queued, and the retry queue finishes it even if the bot stops halfway.
+    entry = QueueEntry(
         project_id=pending["project_id"],
         video_id=pending["video_id"],
         file_name=pending["file_name"],
@@ -1320,9 +1321,8 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
         channel_name=pending["channel_name"],
         overwrite_doc_uuid=doc_uuid,
     )
-    queue: Queue = context.bot_data["queue"]
     try:
-        persisted = queue.enqueue(draft)
+        context.bot_data["queue"].enqueue(entry)
     except PersistenceError:
         logger.exception("Failed to durably queue overwrite for %s", pending["file_name"])
         await query.edit_message_text(
@@ -1330,104 +1330,44 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             "existing copy. It's untouched — send the link again to retry.",
         )
         return
-    if persisted is None:
-        await query.edit_message_text(
-            f"{subject_line}\n\nThis overwrite is already queued — run /refresh once "
-            "your token is valid again.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
-
-    claimed = queue.claim_by_id(persisted.id)
-    if claimed is None:
-        # A concurrent /refresh or token-update drain already claimed it — it will
-        # complete there; nothing left for this handler to do.
-        await query.edit_message_text(
-            f"{subject_line}\n\nThis overwrite is already running — I'll confirm shortly.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
+    # The queue entry owns the overwrite from here on, however this attempt ends.
+    context.user_data.pop(f"video_{msg_id_str}", None)
+    context.user_data.pop(f"pending_{msg_id_str}", None)
 
     logger.info("Overwriting %s in project %s", pending["file_name"], pending["project_id"])
-    await query.edit_message_text("Replacing the existing copy…")
-
-    service = TranscriptUploadService(
-        context.bot_data["claude_client"],
-        context.bot_data["config"].storage.data_dir,
-    )
     try:
-        outcome = await asyncio.to_thread(
-            service.upload,
-            claimed.project_id,
-            claimed.transcript,
-            claimed.file_name,
-            overwrite_doc_uuid=doc_uuid,
-            video=Video(claimed.video_id, claimed.video_title, claimed.channel_name),
+        outcome = await context.bot_data["queue_processor"].process_now(
+            context.application,
+            context.bot_data["config"],
+            context.bot_data["claude_client"],
+            project_id=pending["project_id"],
+            video_id=pending["video_id"],
         )
+    except PersistenceError:
+        logger.exception("Could not update the queue while overwriting %s", pending["file_name"])
+        headline = "⏳ I couldn't record how the replacement went"
+        next_steps = "It's queued, so I'll check it and finish it if needed."
+    else:
         match outcome:
             case Uploaded():
-                queue.ack(claimed.id)
-                logger.info(
-                    "Overwrite complete: %s -> project %s",
-                    pending["file_name"],
-                    pending["project_id"],
-                )
-                await query.edit_message_text(
-                    f"✅ Replaced in {bold(project_name)}\n{subject_line}",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
+                headline, next_steps = f"✅ Replaced in {bold(project_name)}", None
             case AlreadyExists():
-                # Old doc already gone and a replacement already exists: a prior
-                # attempt landed and we just never saw the confirmation.
-                queue.ack(claimed.id)
-                await query.edit_message_text(
-                    f"✅ Already replaced in {bold(project_name)}\n{subject_line}",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
+                headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth():
-                queue.release(claimed.id)
-                await query.edit_message_text(
-                    f"⏳ Waiting on a valid token\n{subject_line}\n\n"
+                headline = "⏳ Waiting on a valid token"
+                next_steps = (
                     "The replacement is queued. Update your Claude session token, "
-                    "then run /refresh.",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
+                    "then run /refresh."
                 )
-            case RetryPending(step=step, error=error):
-                logger.warning(
-                    "Overwrite failed for %s while %s: %s",
-                    claimed.file_name,
-                    step,
-                    error,
-                )
-                queue.release(claimed.id, increment_attempts=True)
-                await query.edit_message_text(
-                    f"⏳ Couldn't replace it just now\n{subject_line}\n\n"
-                    "It's queued and will retry automatically.",
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
-                )
+            case RetryPending():
+                headline = "⏳ Couldn't replace it just now"
+                next_steps = "It's queued and will retry automatically."
+    text = f"{headline}\n{subject_line}" + (f"\n\n{next_steps}" if next_steps else "")
+    try:
+        await query.edit_message_text(text, parse_mode=PARSE_MODE, link_preview_options=NO_PREVIEW)
     except Exception:
-        # Anything unexpected (a programming error, a malformed API response) must
-        # still release the claim — otherwise the entry is stuck in_flight until the
-        # next process restart's recover_abandoned(), instead of being retried by the
-        # very next drain.
-        logger.exception("Unexpected error during overwrite for %s", claimed.file_name)
-        queue.release(claimed.id, increment_attempts=True)
-        await query.edit_message_text(
-            "Something went wrong while replacing it. The replacement is queued and "
-            "will retry automatically.",
-        )
-    finally:
-        # The durable QueueEntry (not this dict) now owns retry state regardless of
-        # outcome, so this Telegram-interaction bookkeeping is stale the moment we
-        # reach here on any exit path — success, failure, or unexpected exception.
-        context.user_data.pop(f"video_{msg_id_str}", None)
-        context.user_data.pop(f"pending_{msg_id_str}", None)
+        # Raising would tell the user that it couldn't be done, which isn't so.
+        logger.warning("Could not show how the overwrite ended", exc_info=True)
 
 
 async def handle_error(update: object, context: CustomContext) -> None:

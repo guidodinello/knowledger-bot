@@ -1,10 +1,11 @@
-"""Single durable-queue processor shared by every drain trigger (/refresh, the
-HTTP token-update endpoint, and the poller's auth-fallback retries all enqueue into the
-same Queue) so overlapping drains cannot upload the same entry twice — the asyncio.Lock
-makes the whole batch's network calls single-flight, while individual claim/ack/release
-calls stay atomic on their own (see queue.py)."""
+"""The one owner of the retry queue's entries: only this module claims, finishes or releases
+them. /refresh, an adopted token and the overwrite button all go through the same
+QueueProcessor, so an entry is never uploaded twice at once or left claimed.
+
+Everybody else only adds entries, with Queue.enqueue()."""
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ from .upload_service import (
     RetryPending,
     TranscriptUploadService,
     Uploaded,
+    UploadOutcome,
     Video,
 )
 
@@ -36,13 +38,15 @@ MAX_UPLOAD_ATTEMPTS = 5  # non-auth upload failures before alerting; also the re
 class DrainResult:
     uploaded: int = 0
     already_existed: int = 0
-    failed_auth: int = 0
+    failed_auth: int = 0  # waiting for a valid token, whether this run got to them or not
     failed_other: int = 0
 
 
 class QueueProcessor:
     def __init__(self, queue: Queue) -> None:
         self._queue = queue
+        # Held for one entry at a time and not for a whole run, so that the overwrite button
+        # waits for one upload at most.
         self._lock = asyncio.Lock()
 
     async def drain(
@@ -51,43 +55,99 @@ class QueueProcessor:
         config: Config,
         client: ClaudeClient,
     ) -> DrainResult:
-        """Attempt every currently-queued entry once. Serialized by the lock so two
-        concurrent triggers (e.g. /refresh and a token-update drain) never process the
-        queue at the same time — the second call simply waits for the first to finish."""
-        async with self._lock:
-            return await self._drain_locked(telegram_app, config, client)
+        """Try every queued entry once, and stop at the first sign of a dead token."""
+        service = TranscriptUploadService(client, config.storage.data_dir)
+        result = DrainResult()
+        attempted: set[str] = set()
 
-    async def _drain_locked(
+        def claim_next() -> QueueEntry | None:
+            return self._queue.claim(exclude=frozenset(attempted))
+
+        while (tried := await self._try_one(service, claim_next)) is not None:
+            entry, outcome = tried
+            attempted.add(entry.id)
+            match outcome:
+                case Uploaded():
+                    result.uploaded += 1
+                    await _confirm(telegram_app, entry)
+                case AlreadyExists():
+                    logger.info("Queued entry already uploaded, skipping: %s", entry.file_name)
+                    result.already_existed += 1
+                    # The user is still waiting to hear about an overwrite: its upload landed,
+                    # but the bot stopped before it could say so.
+                    if entry.overwrite_doc_uuid is not None:
+                        await _confirm(telegram_app, entry)
+                case RetryPending():
+                    result.failed_other += 1
+                    await _alert_if_stuck(telegram_app, config, entry)
+                case DeferredForAuth():
+                    not_tried = [e for e in self._queue.peek() if e.id not in attempted]
+                    result.failed_auth = 1 + len(not_tried)
+                    break
+        return result
+
+    async def process_now(
         self,
         telegram_app: BotApp,
         config: Config,
         client: ClaudeClient,
-    ) -> DrainResult:
-        service = TranscriptUploadService(client, config.storage.data_dir)
-        result = DrainResult()
-        attempted: set[str] = set()
-        while True:
-            entry = self._queue.claim(exclude=frozenset(attempted))
-            if entry is None:
-                break
-            attempted.add(entry.id)
-            await self._process_entry(
-                entry,
-                telegram_app,
-                config,
-                service,
-                result,
-            )
-        return result
+        *,
+        project_id: str,
+        video_id: str,
+    ) -> UploadOutcome:
+        """Try one entry that was just queued. The caller tells the user how it went, except
+        when it's stuck. If it fails, it stays queued.
 
-    async def _process_entry(
+        AlreadyExists also means that another run finished the entry first."""
+
+        def claim_requested() -> QueueEntry | None:
+            for e in self._queue.peek():
+                if e.project_id == project_id and e.video_id == video_id:
+                    return self._queue.claim_by_id(e.id)
+            return None
+
+        service = TranscriptUploadService(client, config.storage.data_dir)
+        tried = await self._try_one(service, claim_requested)
+        if tried is None:
+            return AlreadyExists()
+        entry, outcome = tried
+        if isinstance(outcome, RetryPending):
+            await _alert_if_stuck(telegram_app, config, entry)
+        return outcome
+
+    async def _try_one(
         self,
-        entry: QueueEntry,
-        telegram_app: BotApp,
-        config: Config,
         service: TranscriptUploadService,
-        result: DrainResult,
-    ) -> None:
+        claim: Callable[[], QueueEntry | None],
+    ) -> tuple[QueueEntry, UploadOutcome] | None:
+        """Claim an entry, upload it, and finish or release it. None if there's nothing to
+        claim.
+
+        A PersistenceError propagates and can leave the entry claimed, as a crash does.
+        Whoever runs next recovers it."""
+        async with self._lock:
+            # Nobody else claims, so with the lock held any claim found here is abandoned.
+            if self._queue.recover_abandoned():
+                logger.warning("Recovered queue entries left claimed by an earlier run")
+            entry = claim()
+            if entry is None:
+                return None
+            outcome = await self._upload(service, entry)
+            match outcome:
+                case Uploaded() | AlreadyExists():
+                    self._queue.ack(entry.id)
+                case DeferredForAuth():
+                    self._queue.release(entry.id)
+                case RetryPending(step=step, error=error):
+                    logger.warning("Queue retry failed: %s, %s: %s", entry.file_name, step, error)
+                    self._queue.release(entry.id, increment_attempts=True)
+            return entry, outcome
+
+    @staticmethod
+    async def _upload(service: TranscriptUploadService, entry: QueueEntry) -> UploadOutcome:
+        """Only returns DeferredForAuth when the token itself is the problem. Anything that
+        may be about this entry alone is a failed attempt, so that it ends in a message
+        instead of holding up the entries behind it."""
         # `entry.file_name` is uploaded as-is, unlike pending_transcripts._drain_one,
         # which re-resolves a degraded (dateless) name before uploading. Deliberate:
         # an entry is in *this* queue because Claude's token expired, not because
@@ -96,74 +156,41 @@ class QueueProcessor:
         # that also denies the watch page its upload date. The entries that do arrive
         # here from a YouTube-blocked origin are handed over by _drain_one, already
         # re-resolved. Re-fetching metadata here would spend a round trip per entry on
-        # every /refresh drain, and these entries sit queued across many drains.
-        outcome = await asyncio.to_thread(
-            service.upload,
-            entry.project_id,
-            entry.transcript,
-            entry.file_name,
-            overwrite_doc_uuid=entry.overwrite_doc_uuid,
-            video=Video(entry.video_id, entry.video_title, entry.channel_name),
-        )
-
-        match outcome:
-            case Uploaded():
-                self._queue.ack(entry.id)
-                result.uploaded += 1
-                await notify_chat(
-                    telegram_app,
-                    entry.chat_id,
-                    "✅ Saved, after waiting on your token\n"
-                    + subject(entry.video_title, entry.channel_name, entry.video_id),
-                )
-            case AlreadyExists():
-                logger.info("Queued entry already uploaded, skipping: %s", entry.file_name)
-                self._queue.ack(entry.id)
-                result.already_existed += 1
-            case DeferredForAuth():
-                self._queue.release(entry.id)
-                result.failed_auth += 1
-            case RetryPending(step=step, error=error):
-                logger.warning(
-                    "Queue retry failed for %s while %s: %s",
-                    entry.file_name,
-                    step,
-                    error,
-                )
-                await self._release_with_alert(
-                    telegram_app,
-                    config,
-                    entry,
-                    result,
-                    "the upload keeps failing",
-                )
-
-    async def _release_with_alert(
-        self,
-        telegram_app: BotApp,
-        config: Config,
-        entry: QueueEntry,
-        result: DrainResult,
-        reason: str,
-    ) -> None:
-        """Release with an incremented attempt count, and alert every MAX_UPLOAD_ATTEMPTS
-        attempts so a genuinely broken entry doesn't fail invisibly forever.
-
-        `reason` is a plain-language clause, not a format template: this used to take a
-        pre-interpolated string with a literal `{attempts}` placeholder and `.format()`
-        it here, which raised on any video title containing a brace — silently losing
-        the very alert that was supposed to surface a stuck entry."""
-        self._queue.release(entry.id, increment_attempts=True)
-        attempts = entry.upload_attempts + 1
-        if attempts % MAX_UPLOAD_ATTEMPTS == 0:
-            await notify(
-                telegram_app,
-                config,
-                cap_message(
-                    f"🛑 Stuck after {attempts} attempts — {reason}.\n"
-                    + subject(entry.video_title, entry.channel_name, entry.video_id)
-                    + "\n\nIt stays queued and keeps retrying; check the logs if it "
-                    "doesn't clear.",
-                ),
+        # every run, and these entries sit queued across many runs.
+        try:
+            outcome = await asyncio.to_thread(
+                service.upload,
+                entry.project_id,
+                entry.transcript,
+                entry.file_name,
+                overwrite_doc_uuid=entry.overwrite_doc_uuid,
+                video=Video(entry.video_id, entry.video_title, entry.channel_name),
             )
-        result.failed_other += 1
+        except Exception as e:
+            logger.exception("Unexpected error while uploading %s", entry.file_name)
+            return RetryPending(step="unexpected error", error=repr(e))
+        if isinstance(outcome, DeferredForAuth) and outcome.only_this_project:
+            return RetryPending(step=outcome.step, error=outcome.error)
+        return outcome
+
+
+def _subject(entry: QueueEntry) -> str:
+    return subject(entry.video_title, entry.channel_name, entry.video_id)
+
+
+async def _confirm(telegram_app: BotApp, entry: QueueEntry) -> None:
+    text = f"✅ Saved, after waiting on your token\n{_subject(entry)}"
+    await notify_chat(telegram_app, entry.chat_id, text)
+
+
+async def _alert_if_stuck(telegram_app: BotApp, config: Config, entry: QueueEntry) -> None:
+    """Every MAX_UPLOAD_ATTEMPTS failed attempts, so a genuinely broken entry doesn't fail
+    invisibly forever. `entry` is as it was before this attempt."""
+    attempts = entry.upload_attempts + 1
+    if attempts % MAX_UPLOAD_ATTEMPTS != 0:
+        return
+    text = (
+        f"🛑 Stuck after {attempts} attempts — the upload keeps failing.\n{_subject(entry)}\n\n"
+        "It stays queued and keeps retrying; check the logs if it doesn't clear."
+    )
+    await notify(telegram_app, config, cap_message(text))

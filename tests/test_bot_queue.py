@@ -16,6 +16,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS, DrainResult, QueueProcessor
 
@@ -47,6 +48,7 @@ class FakeClaudeClient:
         self.fail_auth_times = 0
         self.fail_list_times = 0
         self.fail_list_auth_times = 0
+        self.crash_upload_times = 0
 
     def list_docs(self, project_id):
         if self.fail_list_auth_times > 0:
@@ -65,6 +67,9 @@ class FakeClaudeClient:
         if self.fail_upload_times > 0:
             self.fail_upload_times -= 1
             raise RequestException("boom")
+        if self.crash_upload_times > 0:
+            self.crash_upload_times -= 1
+            raise KeyError("a bug nobody expected")
         self.docs.setdefault(project_id, []).append({"uuid": "u1", "file_name": file_name})
 
     def delete_doc(self, project_id, uuid):
@@ -243,7 +248,7 @@ def test_overwrite_retry_after_delete_already_landed_is_idempotent(tmp_path: Pat
 def test_overwrite_retry_after_lost_confirmation_is_not_duplicated(tmp_path: Path) -> None:
     """The old doc is gone AND a doc with the target name already exists — the previous
     attempt's delete+upload actually landed, we just never saw the confirmation. Retrying
-    must not upload a second copy."""
+    must not upload a second copy, and the user must hear that it was replaced."""
     queue = Queue(path=tmp_path / "q.json")
     client = FakeClaudeClient()
     client.docs["p"] = [{"uuid": "landed-uuid", "file_name": "f6"}]
@@ -256,6 +261,7 @@ def test_overwrite_retry_after_lost_confirmation_is_not_duplicated(tmp_path: Pat
     assert result.already_existed == 1
     assert client.upload_calls == calls_before
     assert len(client.docs["p"]) == 1
+    assert ["Saved" in text for _, text in app.bot.sent] == [True]
 
 
 def test_transient_list_docs_failure_releases_overwrite_without_skipping_delete(
@@ -283,8 +289,8 @@ def test_transient_list_docs_failure_releases_overwrite_without_skipping_delete(
 
 def test_two_concurrent_drains_upload_an_entry_once(tmp_path: Path) -> None:
     """A durable queue processor shared between callers (e.g. /refresh and a
-    token-update-triggered drain) must serialize whole-batch draining so overlapping
-    triggers cannot both claim and upload the same entry."""
+    token-update-triggered drain) must hold its lock through each entry, so overlapping
+    triggers cannot both claim and upload the same one."""
     queue = Queue(path=tmp_path / "q.json")
     queue.enqueue(_entry("v8", "f8"))
     client = FakeClaudeClient()
@@ -300,6 +306,7 @@ def test_two_concurrent_drains_upload_an_entry_once(tmp_path: Path) -> None:
     results = asyncio.run(_run_both())
 
     assert sum(r.uploaded for r in results) == 1
+    assert sum(r.already_existed for r in results) == 0  # the second run never tried it
     assert client.upload_calls == 1
     assert queue.peek() == []
 
@@ -364,11 +371,9 @@ def test_claim_recovers_abandoned_in_flight_entry_after_simulated_crash(tmp_path
 
 
 def test_claim_does_not_reset_an_entry_in_flight_via_claim_by_id(tmp_path: Path) -> None:
-    """claim() must never touch an entry already legitimately in_flight elsewhere in
-    the same process (e.g. bot.py's interactive-overwrite path calls claim_by_id()
-    outside the QueueProcessor lock). Resetting it back to pending — as a prior,
-    buggy version of claim() did on every call to self-heal crash leftovers — would
-    let a concurrent drain re-claim and double-process the same entry."""
+    """claim() must never touch an entry that is already in_flight. Resetting it back to
+    pending — as a prior, buggy version of claim() did on every call to self-heal crash
+    leftovers — would let the same entry be processed twice."""
     path = tmp_path / "q.json"
     queue = Queue(path=path)
     persisted = queue.enqueue(_entry("v9", "f9"))
@@ -378,10 +383,82 @@ def test_claim_does_not_reset_an_entry_in_flight_via_claim_by_id(tmp_path: Path)
     assert held is not None
     assert held.state == "in_flight"
 
-    # A concurrent drain's claim() call must find nothing pending — not reset and
-    # re-claim the entry `held` is still working on.
     assert queue.claim() is None
     assert queue.peek()[0].state == "in_flight"
+
+
+def test_unexpected_error_does_not_stop_the_queue_or_lose_the_entry(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v1", "f1"))
+    queue.enqueue(_entry("v2", "f2"))
+    client = FakeClaudeClient()
+    client.crash_upload_times = 1
+    app = FakeTelegramApp()
+
+    asyncio.run(_drain(app, _config(tmp_path), client, queue))
+    assert [d["file_name"] for d in client.docs["p"]] == ["f2"]
+
+    asyncio.run(_drain(app, _config(tmp_path), client, queue))
+    assert [d["file_name"] for d in client.docs["p"]] == ["f2", "f1"]
+    assert queue.peek() == []
+
+
+def test_dead_token_stops_the_run_and_every_entry_counts_as_waiting(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    for n in range(5):
+        queue.enqueue(_entry(f"v{n}", f"f{n}"))
+    client = FakeClaudeClient()
+    client.fail_list_auth_times = 1  # a second request would work
+
+    result = asyncio.run(_drain(FakeTelegramApp(), _config(tmp_path), client, queue))
+
+    assert result == DrainResult(failed_auth=5)
+    assert client.upload_calls == 0
+    assert [e.upload_attempts for e in queue.peek()] == [0] * 5  # not their fault
+
+
+def test_dead_token_does_not_count_again_what_already_failed(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    for n in range(3):
+        queue.enqueue(_entry(f"v{n}", f"f{n}"))
+
+    class TokenDiesAfterOneUpload(FakeClaudeClient):
+        def list_docs(self, project_id):
+            if self.upload_calls == 1:
+                raise AuthError("expired")
+            return super().list_docs(project_id)
+
+    client = TokenDiesAfterOneUpload()
+    client.fail_upload_times = 1
+
+    result = asyncio.run(_drain(FakeTelegramApp(), _config(tmp_path), client, queue))
+
+    assert result == DrainResult(failed_other=1, failed_auth=2)
+
+
+def test_entry_that_could_not_be_finished_is_finished_by_the_next_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The disk fills up between the upload and the write that takes the entry out."""
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v1", "f1"))
+    client = FakeClaudeClient()
+    app = FakeTelegramApp()
+    processor = QueueProcessor(queue)
+    with monkeypatch.context() as disk:
+        disk.setattr(Queue, "ack", _full_disk)
+        with pytest.raises(PersistenceIOError):
+            asyncio.run(_drain(app, _config(tmp_path), client, queue, processor))
+
+    asyncio.run(_drain(app, _config(tmp_path), client, queue, processor))
+
+    assert queue.peek() == []
+    assert len(client.docs["p"]) == 1
+
+
+def _full_disk(queue: Queue, _entry_id: str) -> None:
+    raise PersistenceIOError(queue.path, "No space left on device")
 
 
 if __name__ == "__main__":

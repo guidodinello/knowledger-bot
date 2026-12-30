@@ -227,7 +227,12 @@ class QueueLoop:
         self.world = world
         self.processor = QueueProcessor(world.queue)
 
-    def put(self, *video_ids: str, file_name: str | None = None) -> None:
+    def put(
+        self,
+        *video_ids: str,
+        file_name: str | None = None,
+        overwrite_doc_uuid: str | None = None,
+    ) -> None:
         for v in video_ids:
             self.world.queue.enqueue(
                 build_auth_fallback_entry(
@@ -238,6 +243,7 @@ class QueueLoop:
                     chat_id=1,
                     video_title=f"Title {v}",
                     channel_name="Ch",
+                    overwrite_doc_uuid=overwrite_doc_uuid,
                 ),
             )
 
@@ -683,6 +689,23 @@ def test_video_met_with_a_dead_token_is_saved_once_when_refresh_comes_first(
     _everything_the_bot_does_by_itself(poller, blocked_list)
 
     assert world.client.saved == ["text of v"]
+
+
+def test_poller_does_not_cancel_an_overwrite_that_is_waiting(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    """The poller finds the copy to be replaced, which isn't the new one."""
+    name = f"Youtube - Ch - Title v - {_ago(days=30)[:10]}"
+    world.client.doc_names["p"] = [name]
+    queue = QueueLoop(world)
+    queue.put("v", file_name=name, overwrite_doc_uuid=name)
+    poller.put("v")
+
+    poller.check()
+
+    assert poller.waiting == []
+    assert queue.waiting == ["v"]
 
 
 def test_upload_that_keeps_failing_ends_in_a_message(world: World, poller: PollerLoop) -> None:

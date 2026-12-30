@@ -717,7 +717,6 @@ class TranscriptPoller:
         match outcome:
             case Uploaded():
                 logger.info("Auto-uploaded %s to project %s", file_name, project_id)
-                self._queue.remove(project_id, video.video_id)
                 await notify(
                     self._app,
                     self._config,
@@ -726,7 +725,6 @@ class TranscriptPoller:
                 return None
             case AlreadyExists():
                 logger.info("Doc already exists, skipping: %s", file_name)
-                self._queue.remove(project_id, video.video_id)
                 return None
             case DeferredForAuth():
                 _enqueue_auth_fallback(

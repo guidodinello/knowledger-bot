@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
+from claude_client import ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
@@ -56,6 +57,9 @@ class DeferredForAuth:
 
     step: str  # e.g. "listing project documents", "deleting the old document", "uploading..."
     error: str
+    # claude.ai refused this project and not the token, so a new token won't help and other
+    # projects may still work.
+    only_this_project: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,6 +72,10 @@ class RetryPending:
 
 
 UploadOutcome = Uploaded | AlreadyExists | DeferredForAuth | RetryPending
+
+
+def _deferred(step: str, error: AuthError) -> DeferredForAuth:
+    return DeferredForAuth(step, str(error), only_this_project=isinstance(error, ForbiddenError))
 
 
 class TranscriptUploadService:
@@ -170,7 +178,7 @@ class TranscriptUploadService:
         try:
             docs = self._client.list_docs(project_id)
         except AuthError as e:
-            return DeferredForAuth(step="listing project documents", error=str(e))
+            return _deferred("listing project documents", e)
         except RequestException as e:
             return RetryPending(step="listing project documents", error=str(e))
 
@@ -178,7 +186,7 @@ class TranscriptUploadService:
             try:
                 self._client.delete_doc(project_id, overwrite_doc_uuid)
             except AuthError as e:
-                return DeferredForAuth(step="deleting the old document", error=str(e))
+                return _deferred("deleting the old document", e)
             except RequestException as e:
                 return RetryPending(step="deleting the old document", error=str(e))
         else:
@@ -191,7 +199,7 @@ class TranscriptUploadService:
         try:
             self._client.upload_content(project_id, transcript, file_name)
         except AuthError as e:
-            return DeferredForAuth(step="uploading the document", error=str(e))
+            return _deferred("uploading the document", e)
         except RequestException as e:
             return RetryPending(step="uploading the document", error=str(e))
         return Uploaded()
