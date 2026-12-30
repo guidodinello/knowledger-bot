@@ -27,10 +27,10 @@ from logger import get_logger
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
 from .history import UploadRecord, record_upload
-from .notify import ListedVideo, NewFailure, ReportedFailures, report_failures
+from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
-from .telegram_format import NO_PREVIEW, PARSE_MODE, esc, fmt_days, subject
+from .telegram_format import esc, fmt_days, subject
 from .transcript import (
     EXPLANATIONS,
     UNPLAYABLE_GIVE_UP_AFTER,
@@ -203,30 +203,6 @@ def _enqueue_auth_fallback(
     return queue.enqueue(queue_entry)
 
 
-async def _notify_chat(
-    app: BotApp,
-    chat_id: int,
-    text: str,
-    *,
-    parse_mode: str | None = None,
-) -> bool:
-    """Best-effort: a failure here (e.g. this task's first tick racing the Telegram
-    Application's own startup initialization) must not be treated as the drain
-    itself failing — the transcript is already safely handled by this point, only
-    the user-facing confirmation would be missing. Returns whether it was delivered."""
-    try:
-        await app.bot.send_message(
-            chat_id,
-            text,
-            parse_mode=parse_mode,
-            link_preview_options=NO_PREVIEW,
-        )
-    except Exception:
-        logger.warning("Failed to notify chat %d", chat_id, exc_info=True)
-        return False
-    return True
-
-
 def _waited(entry: PendingTranscript, now: datetime) -> timedelta:
     """How long the entry has been queued. Zero when its date can't be read, so that a bad
     date keeps the video instead of dropping it."""
@@ -295,11 +271,10 @@ async def _drain_one(
         if ending is not None:
             logger.info("Giving up on %s: %s", entry.video_id, e.reason.name)
             leave_list()
-            await _notify_chat(
+            await notify_chat(
                 app,
                 entry.chat_id,
                 f"{entry.subject_line}\n\n{esc(e.explanation)}{ending}",
-                parse_mode=PARSE_MODE,
             )
             return None
         if isinstance(e, TranscriptTransportError):
@@ -324,14 +299,13 @@ async def _drain_one(
             # In this order: if the second write fails, the request is in both files, not in none.
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
             leave_list()
-            await _notify_chat(
+            await notify_chat(
                 app,
                 entry.chat_id,
                 token_expired_message(
                     entry.subject_line,
                     newly_queued=added is not None,
                 ),
-                parse_mode=PARSE_MODE,
             )
             return None
         except RequestException:
@@ -370,11 +344,10 @@ async def _drain_one(
                     video_id=entry.video_id,
                 ),
             )
-            await _notify_chat(
+            await notify_chat(
                 app,
                 entry.chat_id,
                 f"✅ Saved — the transcript came through\n{entry.subject_line}",
-                parse_mode=PARSE_MODE,
             )
         case AlreadyExists():
             logger.info("Doc already exists, dropping pending transcript: %s", file_name)
@@ -383,14 +356,13 @@ async def _drain_one(
             # In this order: if the second write fails, the request is in both files, not in none.
             added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
             leave_list()
-            await _notify_chat(
+            await notify_chat(
                 app,
                 entry.chat_id,
                 token_expired_message(
                     entry.subject_line,
                     newly_queued=added is not None,
                 ),
-                parse_mode=PARSE_MODE,
             )
         case RetryPending(step=step, error=error):
             logger.warning(
@@ -445,7 +417,7 @@ async def drain_pending_transcripts(
                 NewFailure(entry.listed, entry.subject_line, reason, explanation),
             )
     for chat_id, failures in new_failures.items():
-        send = partial(_notify_chat, app, chat_id, parse_mode=PARSE_MODE)
+        send = partial(notify_chat, app, chat_id)
         await report_failures(app, config, reported, failures, send)
 
 

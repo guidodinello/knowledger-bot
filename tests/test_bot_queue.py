@@ -4,6 +4,7 @@ from typing import cast
 
 import pytest
 from curl_cffi.requests.exceptions import RequestException
+from telegram.error import TimedOut
 from telegram.ext import Application
 
 from knowledger.bot import drain_queue
@@ -22,8 +23,11 @@ from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS, DrainResult, QueuePr
 class FakeBot:
     def __init__(self) -> None:
         self.sent: list[tuple[int, str]] = []
+        self.unreachable_chats: set[int] = set()
 
     async def send_message(self, chat_id, text, parse_mode=None, **kwargs) -> None:
+        if chat_id in self.unreachable_chats:
+            raise TimedOut
         self.sent.append((chat_id, text))
 
 
@@ -125,6 +129,21 @@ def test_success_notifies_and_drops_entry(tmp_path: Path) -> None:
     # The confirmation names the video, not the derived doc file name.
     assert "Title" in text
     assert "f1" not in text
+
+
+def test_undelivered_confirmation_does_not_stop_the_next_entry(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v1", "f1", chat_id=1))
+    queue.enqueue(_entry("v2", "f2", chat_id=2))
+    client = FakeClaudeClient()
+    app = FakeTelegramApp()
+    app.bot.unreachable_chats = {1}
+
+    result = asyncio.run(_drain(app, _config(tmp_path), client, queue))
+
+    assert result.uploaded == 2
+    assert [d["file_name"] for d in client.docs["p"]] == ["f1", "f2"]
+    assert [chat_id for chat_id, _ in app.bot.sent] == [2]
 
 
 def test_auth_error_releases_silently_then_succeeds(tmp_path: Path) -> None:

@@ -15,9 +15,9 @@ from logger import get_logger
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
 from .history import UploadRecord, record_upload
-from .notify import notify
+from .notify import notify, notify_chat
 from .queue import Queue, QueueEntry
-from .telegram_format import NO_PREVIEW, PARSE_MODE, cap_message, subject
+from .telegram_format import cap_message, subject
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
@@ -153,12 +153,11 @@ class QueueProcessor:
                         video_id=entry.video_id,
                     ),
                 )
-                await telegram_app.bot.send_message(
+                await notify_chat(
+                    telegram_app,
                     entry.chat_id,
                     "✅ Saved, after waiting on your token\n"
                     + subject(entry.video_title, entry.channel_name, entry.video_id),
-                    parse_mode=PARSE_MODE,
-                    link_preview_options=NO_PREVIEW,
                 )
             case AlreadyExists():
                 logger.info("Queued entry already uploaded, skipping: %s", entry.file_name)
