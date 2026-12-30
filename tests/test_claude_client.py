@@ -126,10 +126,10 @@ def test_any_other_failure_raises_the_request_exception_that_callers_retry(
         pytest.param(FORBIDDEN, TokenStatus.INVALID, id="403-other"),
         pytest.param(
             http_response(HTTPStatus.FORBIDDEN, CHALLENGE_HTML),
-            TokenStatus.INVALID,
+            TokenStatus.UNKNOWN,
             id="403-cloudflare",
         ),
-        pytest.param(UNRECOGNISED_403, TokenStatus.INVALID, id="403-unrecognised"),
+        pytest.param(UNRECOGNISED_403, TokenStatus.UNKNOWN, id="403-unrecognised"),
         pytest.param(
             http_response(HTTPStatus.SERVICE_UNAVAILABLE, CHALLENGE_HTML),
             TokenStatus.UNKNOWN,

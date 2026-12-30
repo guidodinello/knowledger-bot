@@ -38,7 +38,7 @@ _TEMPORARY_BLOCK_STATUSES = (HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.SERVICE_UN
 class TokenStatus(StrEnum):
     """Outcome of probing the live session cookie. UNKNOWN is deliberately distinct from
     INVALID: callers deciding whether to *replace* a token must not treat "Claude was
-    unreachable" as "this token is dead"."""
+    unreachable", or "Cloudflare blocked the request", as "this token is dead"."""
 
     VALID = "valid"
     INVALID = "invalid"
@@ -87,11 +87,14 @@ class ClaudeClient:
         try:
             with self._api() as api:
                 api.orgs.list()
-        except AuthError:
-            return TokenStatus.INVALID
-        except (RequestException, ValueError):  # ValueError: a 200 whose body isn't JSON
+        except (CloudflareChallengeError, RequestException, ValueError):
+            # None of these is claude.ai's verdict on the token: a block in front of it, a
+            # failed request, or a 200 whose body isn't JSON (ValueError). The first is an
+            # AuthError too, so this has to come before the clause below.
             logger.warning("Could not verify the current session token", exc_info=True)
             return TokenStatus.UNKNOWN
+        except AuthError:
+            return TokenStatus.INVALID
         return TokenStatus.VALID
 
     def get_org_id(self) -> str:

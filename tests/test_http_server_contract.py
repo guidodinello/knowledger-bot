@@ -159,6 +159,27 @@ def test_a_token_claude_calls_invalid_is_replaced(
     assert claude_http.token_used_by(client) == "browser-token"
 
 
+def test_a_cloudflare_block_does_not_replace_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    """A block never reached claude.ai, so it's no evidence that the token is dead. The
+    extension only reads `outcome: adopted` as success, so the answer must not carry one."""
+    monkeypatch.setattr(ClaudeClient, "check_token", _REAL_CHECK_TOKEN)
+    challenge = http_response(HTTPStatus.FORBIDDEN, "<title>Just a moment...</title>")
+    claude_http.reply("GET", "/organizations", challenge)
+    client = ClaudeClient("dedicated-token")
+
+    status, body = asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "browser-token"}, client),
+    )
+
+    assert status == 503
+    assert body == {"error": "could not verify current token"}
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    assert claude_http.token_used_by(client) == "dedicated-token"
+
+
 def test_force_replaces_a_live_token(
     monkeypatch: pytest.MonkeyPatch,
     claude_http: FakeClaudeHttp,

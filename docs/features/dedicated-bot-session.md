@@ -73,7 +73,7 @@ one if the current one has stopped working. The extension degrades into a fallba
 fires only when the bot is genuinely broken — which is what you'd want it to be anyway.
 
 The probe is three-valued, and the distinction matters: `UNKNOWN` (Claude unreachable,
-5xx, network error) is not `INVALID`. Treating "couldn't tell" as "dead" would mean a
+5xx, network error, a Cloudflare block) is not `INVALID`. Treating "couldn't tell" as "dead" would mean a
 transient Claude outage during any login is enough to replace a perfectly good token.
 `UNKNOWN` therefore fails closed and returns `503`, which is self-healing — the next login
 POSTs again.
