@@ -24,6 +24,10 @@ it needs ships wheels only for Linux x86_64, and none yet for Python 3.15.
     uv venv --python 3.14 .venv-transcribe
     uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp
 
+Python 3.13 fails at import with NameError, because annotations name the TYPE_CHECKING-only
+CrisperWhisperModel unquoted and only 3.14 evaluates them lazily: recreate an older
+.venv-transcribe with `uv venv --clear --python 3.14 .venv-transcribe`, then the install line above.
+
 The [convert] extra (torch + transformers) is only needed the first time a model size and
 compute type is used: the Hugging Face checkpoint is converted once into
 ~/.cache/crisperwhisper/ (or $CRISPERWHISPER_CACHE). crisperwhisper preloads the CUDA 12
