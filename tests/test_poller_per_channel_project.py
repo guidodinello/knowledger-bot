@@ -6,7 +6,7 @@ from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 from curl_cffi.requests.exceptions import RequestException
@@ -22,6 +22,7 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.notify import ReportedFailures
+from knowledger.notify import notify as real_notify
 from knowledger.persistence import CorruptDataError
 from knowledger.poller import (
     UPLOAD_DELAY,
@@ -189,7 +190,8 @@ def test_tick_auth_error_resolving_projects_skips_processing_and_notifies(
     state.pending = [_old_video("chan-a", "va")]
     poller = _poller(tmp_path, client, channels, state)
 
-    notify = AsyncMock()
+    # From the real function: patch(autospec=True) can't spec the autouse fixture's mock.
+    notify = create_autospec(real_notify)
     with patch("knowledger.poller.notify", notify):
         asyncio.run(poller._tick())
         asyncio.run(poller._tick())

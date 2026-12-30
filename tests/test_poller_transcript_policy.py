@@ -52,7 +52,7 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
 
 @pytest.fixture(autouse=True)
 def notify():
-    with patch("knowledger.poller.notify", new=AsyncMock()) as mock:
+    with patch("knowledger.poller.notify", autospec=True) as mock:
         yield mock
 
 
