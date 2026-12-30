@@ -7,6 +7,7 @@ from typing import Any, TypedDict
 from urllib.parse import quote
 
 from curl_cffi.requests.exceptions import RequestException
+from logger import get_logger
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update, User
 from telegram.ext import (
     Application,
@@ -21,7 +22,6 @@ from telegram.ext import (
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .history import UploadRecord, record_upload
-from .logger import get_logger
 from .pending_transcripts import (
     PendingTranscript,
     PendingTranscriptStore,

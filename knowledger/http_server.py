@@ -6,11 +6,11 @@ from http import HTTPStatus
 
 from aiohttp import web
 from aiohttp.web_middlewares import middleware
+from logger import get_logger
 from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
 from .config import Config, TokenServerSettings
-from .logger import get_logger
 from .queue_processor import QueueProcessor
 
 logger = get_logger(__name__)

@@ -14,9 +14,9 @@ from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
 from defusedxml.ElementTree import ParseError
+from logger import get_logger
 
 from .config import ProxyConfig
-from .logger import get_logger
 from .poller import (
     Channel,
     channels_file_lock,

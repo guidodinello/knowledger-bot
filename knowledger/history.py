@@ -16,7 +16,8 @@ narrows next week's recap.
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from .logger import get_logger
+from logger import get_logger
+
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 
 logger = get_logger(__name__)
