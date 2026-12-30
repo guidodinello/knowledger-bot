@@ -1,6 +1,7 @@
 import pytest
 
 from knowledger.youtube import (
+    OEMBED_URL,
     _extract_og_title,
     build_doc_name,
     fetch_video_metadata,
@@ -63,6 +64,32 @@ def test_incomplete_oembed_metadata_raises_value_error(
 
     with pytest.raises(ValueError, match="incomplete video metadata"):
         fetch_video_metadata("https://youtu.be/abc123")
+
+
+def test_youtube_is_asked_about_the_watch_page_whatever_form_the_link_has(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Answer:
+        status_code = 200
+        text = ""
+
+        def raise_for_status(self) -> None:
+            pass
+
+        def json(self) -> dict[str, str]:
+            return {"title": "A made-up talk", "author_name": "Some Channel"}
+
+    asked: list[tuple[str, object]] = []
+
+    def get(url: str, params: object = None, **_options: object) -> Answer:
+        asked.append((url, params))
+        return Answer()
+
+    monkeypatch.setattr("knowledger.youtube.requests.get", get)
+
+    fetch_video_metadata("music.youtube.com/watch?v=abc123&si=made-up")
+
+    assert asked[0] == (OEMBED_URL, {"url": watch_url("abc123"), "format": "json"})
 
 
 def test_doc_name_carries_a_date_suffix_when_the_upload_date_is_known() -> None:

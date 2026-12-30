@@ -53,25 +53,35 @@ class VideoMetadata:
     channel_url: str | None = None
 
 
-_YOUTUBE_HOSTS = ("www.youtube.com", "youtube.com", "m.youtube.com")
+_YOUTUBE_HOSTS = ("www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com")
+_ID_PATH_PREFIXES = ("/shorts/", "/live/")
+# A link's id ends at the first other character, such as a comma or bracket typed after it.
+_VIDEO_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
 def extract_video_id(url: str) -> str | None:
-    parsed = urlparse(url)
+    """The video id in a link, with or without "https://", or None if it isn't a video's."""
+    try:
+        parsed = urlparse(url)
+        if not parsed.scheme:
+            parsed = urlparse(f"https://{url}")
+            if parsed.username is not None:  # an e-mail address
+                return None
+    except ValueError:  # an unmatched "[", for one
+        return None
 
-    if parsed.hostname in _YOUTUBE_HOSTS:
-        if parsed.path == "/watch":
-            qs = parse_qs(parsed.query)
-            ids = qs.get("v")
-            return ids[0] if ids else None
-        if parsed.path.startswith("/shorts/"):
-            return parsed.path.split("/shorts/")[1].split("/")[0] or None
-
+    candidate = ""
     if parsed.hostname == "youtu.be":
-        vid = parsed.path.lstrip("/").split("/")[0]
-        return vid or None
+        candidate = parsed.path.removeprefix("/")
+    elif parsed.hostname in _YOUTUBE_HOSTS:
+        if parsed.path == "/watch":
+            candidate = parse_qs(parsed.query).get("v", [""])[0]
+        for prefix in _ID_PATH_PREFIXES:
+            if parsed.path.startswith(prefix):
+                candidate = parsed.path.removeprefix(prefix)
 
-    return None
+    video_id = _VIDEO_ID.match(candidate)
+    return video_id.group() if video_id else None
 
 
 def extract_channel_handle(url: str) -> str | None:
@@ -125,7 +135,7 @@ def fetch_video_metadata(url: str, proxy: ProxyConfig | None = None) -> VideoMet
 
     response = requests.get(
         OEMBED_URL,
-        params={"url": url, "format": "json"},
+        params={"url": watch_url(video_id), "format": "json"},
         impersonate="chrome110",
     )
     if response.status_code == 401:

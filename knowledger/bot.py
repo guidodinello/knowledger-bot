@@ -1,4 +1,5 @@
 import asyncio
+import re
 from collections import defaultdict
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
@@ -121,7 +122,12 @@ BotApp = Application[
     JobQueue[Any],
 ]
 
-YOUTUBE_URL_PATTERN = r"https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:watch|shorts/)|youtu\.be/)\S+"
+# A video link, with or without "https://". Without it, the lookbehind leaves out hosts that only
+# end like YouTube's, e-mail addresses and paths on other sites.
+YOUTUBE_URL_PATTERN = (
+    r"(?:https?://|(?<![\w.@/-]))"
+    r"(?:(?:(?:www|m|music)\.)?youtube\.com/(?:watch|shorts/|live/)|youtu\.be/)\S+"
+)
 
 
 def _keyboard_for(
@@ -911,11 +917,14 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
     if update.message is None or update.message.text is None or context.user_data is None:
         return
 
-    url = update.message.text.strip()
+    link = re.search(YOUTUBE_URL_PATTERN, update.message.text)
+    if link is None:
+        return
+    url = link.group()
     if not extract_video_id(url):
         await update.message.reply_text(
             "I couldn't find a video ID in that link. Send a normal youtube.com/watch, "
-            "youtu.be or /shorts link.",
+            "youtu.be, /shorts or /live link.",
         )
         return
 
