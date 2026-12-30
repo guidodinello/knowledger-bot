@@ -16,8 +16,9 @@ dependencies = [
 ]
 
 [tool.uv.sources]
-# Git sources: neither is on PyPI. uv.lock pins the exact commits, so a sync never picks up
-# new ones. To take an update, run `uv lock --upgrade-package <name>`.
+# Git sources: claude-client is not on PyPI, and the `logger` there is an unrelated project,
+# so these entries are what pick the right packages. uv.lock pins the exact commits, so a sync
+# never picks up new ones. To take an update, run `uv lock --upgrade-package <name>`.
 claude-client = { git = "https://github.com/guidodinello/claude-client", branch = "main" }
 logger = { git = "https://github.com/guidodinello/logger", branch = "main" }
 

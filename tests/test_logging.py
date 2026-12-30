@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
 from unittest import mock
 
@@ -52,8 +53,9 @@ _get_updates_calls = 0
 async def _fake_telegram(_transport: object, request: httpx.Request) -> httpx.Response:
     global _get_updates_calls
     if f"/bot{BOT_TOKEN}/" not in request.url.path:
-        error = {"ok": False, "error_code": 401, "description": "Unauthorized"}
-        return httpx.Response(401, json=error)
+        status = HTTPStatus.UNAUTHORIZED
+        error = {"ok": False, "error_code": status, "description": status.phrase}
+        return httpx.Response(status, json=error)
 
     result: object = True
     match request.url.path.rsplit("/", 1)[-1]:
@@ -68,7 +70,7 @@ async def _fake_telegram(_transport: object, request: httpx.Request) -> httpx.Re
             result = []
         case "sendMessage":
             result = {"message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}}
-    return httpx.Response(200, json={"ok": True, "result": result})
+    return httpx.Response(HTTPStatus.OK, json={"ok": True, "result": result})
 
 
 def _post(path: str, *headers: str, body: str = "") -> bytes:
