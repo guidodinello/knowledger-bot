@@ -58,6 +58,8 @@ class FakeTelegram:
             case "sendMessage":
                 self.messages.append(parse_qs(request.content.decode())["text"][0])
                 result = {"message_id": 1, "date": 0, "chat": {"id": 1, "type": "private"}}
+            case _:
+                pass
         return httpx.Response(HTTPStatus.OK, json={"ok": True, "result": result})
 
 

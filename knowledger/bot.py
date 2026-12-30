@@ -1016,20 +1016,19 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
 
     project_id, msg_id_str = parts
 
-    match project_id:
-        case "more":
-            try:
-                projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-            except AuthError:
-                await query.edit_message_text(_AUTH_EXPIRED)
-                return
-            except RequestException:
-                logger.exception("Failed to load full project list for upload picker")
-                await query.edit_message_text(_PROJECTS_UNREACHABLE)
-                return
-            keyboard = _keyboard_for(projects, msg_id_str)
-            await query.edit_message_reply_markup(reply_markup=keyboard)
+    if project_id == "more":
+        try:
+            projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
+        except AuthError:
+            await query.edit_message_text(_AUTH_EXPIRED)
             return
+        except RequestException:
+            logger.exception("Failed to load full project list for upload picker")
+            await query.edit_message_text(_PROJECTS_UNREACHABLE)
+            return
+        keyboard = _keyboard_for(projects, msg_id_str)
+        await query.edit_message_reply_markup(reply_markup=keyboard)
+        return
 
     metadata: VideoMetadata | None = context.user_data.get(f"video_{msg_id_str}")
 

@@ -11,7 +11,9 @@ a posted one, and these tests must never reach the real claude.ai. The ones that
 real probe answer it through the claude_http fixture."""
 
 import asyncio
+import json
 from http import HTTPStatus
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -27,9 +29,9 @@ from knowledger.config import (
     TokenServerSettings,
 )
 from knowledger.http_server import build_aiohttp_app
-from knowledger.queue import Queue
+from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import QueueProcessor
-from tests.conftest import ONE_ORG, FakeClaudeHttp, http_response
+from tests.conftest import ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 
 
 def _config(**token_server_overrides) -> Config:
@@ -45,25 +47,45 @@ def _config(**token_server_overrides) -> Config:
 _REAL_CHECK_TOKEN = ClaudeClient.check_token
 
 
+class FakeBot:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    async def send_message(self, chat_id: int, text: str, **_options: object) -> None:
+        self.sent.append(text)
+
+
 class FakeTelegramApp:
-    """Never actually invoked in these tests — drain() only runs after a successful
-    token update, and its background task result isn't awaited here."""
+    """Records what the queue drain that follows an adopted token tells the user. Closing
+    the test server waits for that drain."""
+
+    def __init__(self) -> None:
+        self.bot = FakeBot()
 
 
 async def _post(
     config: Config,
     payload: dict,
     client: ClaudeClient | None = None,
+    telegram_app: FakeTelegramApp | None = None,
 ) -> tuple[int, dict]:
     client = client if client is not None else ClaudeClient("initial-token")
     processor = QueueProcessor(Queue())
-    app = build_aiohttp_app(client, processor, cast(Application, FakeTelegramApp()), config)
+    telegram_app = telegram_app if telegram_app is not None else FakeTelegramApp()
+    app = build_aiohttp_app(client, processor, cast(Application, telegram_app), config)
     server = TestServer(app)
     async with (
         TestClient(server) as test_client,
         test_client.post("/update-token", json=payload) as resp,
     ):
         return resp.status, await resp.json()
+
+
+@pytest.fixture(autouse=True)
+def _files_in_a_temporary_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queue() and the default DATA_DIR mean the current folder, which is where a bot run
+    locally keeps its real files."""
+    monkeypatch.chdir(tmp_path)
 
 
 @pytest.fixture(autouse=True)
@@ -101,6 +123,35 @@ def test_valid_secret_and_token_updates(claude_http: FakeClaudeHttp) -> None:
     assert status == 200
     assert body == {"outcome": "adopted"}
     assert claude_http.token_used_by(client) == "new-token"
+
+
+def test_an_adopted_token_uploads_what_was_waiting(claude_http: FakeClaudeHttp) -> None:
+    Queue().enqueue(
+        QueueEntry(
+            project_id="p1",
+            video_id="v1",
+            file_name="Youtube - Ch - Waiting",
+            transcript="the transcript",
+            chat_id=1,
+            video_title="Waiting",
+            queued_at="2026-01-01T00:00:00+00:00",
+            channel_name="Ch",
+        ),
+    )
+    docs = f"/organizations/{ORG_ID}/projects/p1/docs"
+    claude_http.reply("GET", docs, http_response(body=[]))
+    claude_http.reply("POST", docs, http_response(HTTPStatus.CREATED, {}))
+    telegram_app = FakeTelegramApp()
+
+    asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "new-token"}, telegram_app=telegram_app),
+    )
+
+    [upload] = [request for request in claude_http.sent if request.method == "POST"]
+    assert upload.token == "new-token"
+    assert json.loads(upload.body or "")["file_name"] == "Youtube - Ch - Waiting"
+    [message] = telegram_app.bot.sent
+    assert "Saved" in message
 
 
 def test_live_token_is_not_replaced(

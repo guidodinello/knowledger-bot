@@ -51,9 +51,9 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
 
 
 @pytest.fixture(autouse=True)
-def _no_notify():
-    with patch("knowledger.poller.notify", new=AsyncMock()):
-        yield
+def notify():
+    with patch("knowledger.poller.notify", autospec=True) as mock:
+        yield mock
 
 
 def test_transport_error_never_ages_into_give_up_even_past_the_window(tmp_path) -> None:
@@ -70,7 +70,7 @@ def test_transport_error_never_ages_into_give_up_even_past_the_window(tmp_path) 
     assert result.video_id == "v"
 
 
-def test_unavailable_gives_up_after_window(tmp_path) -> None:
+def test_unavailable_gives_up_after_window(tmp_path, notify: AsyncMock) -> None:
     old_enough = datetime.now(UTC) - GIVE_UP_AFTER - timedelta(hours=1)
     video = _video(old_enough)
     poller = _poller(tmp_path)
@@ -79,6 +79,8 @@ def test_unavailable_gives_up_after_window(tmp_path) -> None:
         result = asyncio.run(poller._process_video(_PROJECT, video, datetime.now(UTC)))
 
     assert result is None  # given up
+    notify.assert_called_once()
+    assert "Still no captions after" in notify.call_args.args[2]
 
 
 def test_unavailable_within_window_stays_pending(tmp_path) -> None:

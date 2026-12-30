@@ -42,12 +42,16 @@ class FakeClaudeClient:
         self.fail_upload_times = 0
         self.fail_auth_times = 0
         self.fail_list_times = 0
+        self.fail_list_auth_times = 0
 
     def list_docs(self, project_id):
+        if self.fail_list_auth_times > 0:
+            self.fail_list_auth_times -= 1
+            raise AuthError("expired")
         if self.fail_list_times > 0:
             self.fail_list_times -= 1
             raise RequestException("list boom")
-        return self.docs.get(project_id, [])
+        return list(self.docs.get(project_id, []))
 
     def upload_content(self, project_id, content, file_name):
         self.upload_calls += 1
@@ -138,6 +142,20 @@ def test_auth_error_releases_silently_then_succeeds(tmp_path: Path) -> None:
 
     result = asyncio.run(_drain(app, _config(tmp_path), client, queue))
     assert result.uploaded == 1
+
+
+def test_dead_token_while_listing_keeps_the_entry_until_the_token_works(tmp_path: Path) -> None:
+    """An upload lists the documents first, so this is where a dead token normally shows."""
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v1", "f1"))
+    client = FakeClaudeClient()
+    client.fail_list_auth_times = 1
+    app = FakeTelegramApp()
+    asyncio.run(_drain(app, _config(tmp_path), client, queue))
+
+    asyncio.run(_drain(app, _config(tmp_path), client, queue))
+
+    assert [d["file_name"] for d in client.docs.get("p", [])] == ["f1"]
 
 
 def test_alert_fires_once_at_threshold_then_recovers(tmp_path: Path) -> None:
