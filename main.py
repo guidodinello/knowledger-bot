@@ -8,7 +8,7 @@ from urllib.parse import unquote
 
 from logger import TELEGRAM_BOT_TOKEN, get_logger, init_logging
 
-from knowledger.bot import build_application
+from knowledger.bot import BotApp, build_application
 from knowledger.config import Config, load_config
 from knowledger.crash_notice import mark_stopped, report_crash
 from knowledger.pending_transcripts import run_pending_transcript_retrier
@@ -65,14 +65,17 @@ def _setup_logging(config: Config) -> None:
         get_logger(__name__).error("Can't write the log file %s", config.logger.file)
 
 
-async def _run_polling(app) -> None:
+async def _run_polling(app: BotApp) -> None:
+    updater = app.updater
+    if updater is None:
+        raise RuntimeError("The Telegram application has no updater, so it can't read messages")
     async with app:
-        await app.updater.start_polling()
+        await updater.start_polling()
         await app.start()
         try:
             await asyncio.Event().wait()
         finally:
-            await app.updater.stop()
+            await updater.stop()
             await app.stop()
 
 

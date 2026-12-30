@@ -22,6 +22,8 @@ from telegram.ext import (
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
+    ExtBot,
+    JobQueue,
     MessageHandler,
     filters,
 )
@@ -108,7 +110,16 @@ class PendingUpload(TypedDict):
     video_title: str  # the real title; file_name is the derived doc name, not user-facing
 
 
-CustomContext = CallbackContext[Any, dict, dict, BotData]
+CustomContext = CallbackContext[Any, dict[Any, Any], dict[Any, Any], BotData]
+# What build_application() returns. With a bare Application, bot_data accepts any key.
+BotApp = Application[
+    ExtBot[None],
+    CustomContext,
+    dict[Any, Any],
+    dict[Any, Any],
+    BotData,
+    JobQueue[Any],
+]
 
 YOUTUBE_URL_PATTERN = r"https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:watch|shorts/)|youtu\.be/)\S+"
 
@@ -364,7 +375,7 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
 
 
 async def drain_queue(
-    telegram_app: Application,
+    telegram_app: BotApp,
     config: Config,
     client: ClaudeClient,
     queue: Queue,
@@ -1464,7 +1475,7 @@ async def handle_error(update: object, context: CustomContext) -> None:
         logger.warning("Could not report the error to the user", exc_info=True)
 
 
-async def _register_commands(app: Application) -> None:
+async def _register_commands(app: BotApp) -> None:
     """Populate Telegram's native command menu, so the commands are discoverable and
     autocompleted in the client instead of only existing in the /help text.
 
@@ -1477,7 +1488,7 @@ async def _register_commands(app: Application) -> None:
         logger.warning("Could not register the Telegram command menu", exc_info=True)
 
 
-def build_application(config: Config) -> Application:
+def build_application(config: Config) -> BotApp:
     app = (
         Application.builder()
         .token(config.telegram.bot_token)

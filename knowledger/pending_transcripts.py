@@ -19,10 +19,10 @@ from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
-from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
@@ -50,6 +50,9 @@ from .upload_service import (
     Uploaded,
 )
 from .youtube import build_doc_name, fetch_video_metadata, is_undated_doc_name, watch_url
+
+if TYPE_CHECKING:
+    from .bot import BotApp
 
 logger = get_logger(__name__)
 
@@ -201,7 +204,7 @@ def _enqueue_auth_fallback(
 
 
 async def _notify_chat(
-    app: Application,
+    app: BotApp,
     chat_id: int,
     text: str,
     *,
@@ -260,7 +263,7 @@ def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
 
 
 async def _drain_one(
-    app: Application,
+    app: BotApp,
     config: Config,
     client: ClaudeClient,
     service: TranscriptUploadService,
@@ -399,7 +402,7 @@ async def _drain_one(
 
 
 async def drain_pending_transcripts(
-    app: Application,
+    app: BotApp,
     config: Config,
     client: ClaudeClient,
     queue: Queue,
@@ -444,7 +447,7 @@ async def drain_pending_transcripts(
         await report_failures(app, config, reported, failures, send)
 
 
-async def run_pending_transcript_retrier(app: Application, config: Config) -> None:
+async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:
     """Started unconditionally alongside Telegram polling — unlike the auto-transcript
     poller, this retry backs the always-on interactive upload flow, not an opt-in
     feature, so it must not depend on AUTO_TRANSCRIPT_PROJECT being configured."""

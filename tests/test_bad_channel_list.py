@@ -16,8 +16,8 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
-from telegram.ext import Application
 
+from knowledger.bot import BotApp
 from knowledger.config import (
     ClaudeSettings,
     Config,
@@ -145,7 +145,7 @@ class World:
                 "reported_failures": ReportedFailures(),
             },
         )
-        asyncio.run(run_poller(cast(Application, app), self.config))
+        asyncio.run(run_poller(cast(BotApp, app), self.config))
 
     def feed(self, channel_id: str, _proxy: object = None) -> list[PendingVideo]:
         long_ago = (datetime.now(UTC) - timedelta(days=2)).isoformat()

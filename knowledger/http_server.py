@@ -3,15 +3,18 @@ import hmac
 import ssl
 from enum import StrEnum
 from http import HTTPStatus
+from typing import TYPE_CHECKING
 
 from aiohttp import web
 from aiohttp.web_middlewares import middleware
 from logger import get_logger
-from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
 from .config import Config, TokenServerSettings
 from .queue_processor import QueueProcessor
+
+if TYPE_CHECKING:
+    from .bot import BotApp
 
 logger = get_logger(__name__)
 
@@ -141,7 +144,7 @@ async def _handle_update_token(request: web.Request) -> web.Response:
         return web.json_response({"error": "failed to persist token"}, status=500)
     logger.info("Token updated via HTTP endpoint")
 
-    telegram_app: Application = request.app["telegram_app"]
+    telegram_app: BotApp = request.app["telegram_app"]
     config: Config = request.app["config"]
     processor: QueueProcessor = request.app["queue_processor"]
     _run_in_background(request.app, processor.drain(telegram_app, config, client))
@@ -170,7 +173,7 @@ def _make_cors_middleware(allowed_origin: str):
 def build_aiohttp_app(
     client: ClaudeClient,
     processor: QueueProcessor,
-    telegram_app: Application,
+    telegram_app: BotApp,
     config: Config,
 ) -> web.Application:
     """Takes the single `config` as its source of truth for token-server settings
