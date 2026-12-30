@@ -52,7 +52,7 @@ class FakeClaudeClient:
         self.fail_auth_times = 0
 
     def list_docs(self, project_id):
-        return self.docs.get(project_id, [])
+        return list(self.docs.get(project_id, []))
 
     def upload_content(self, project_id, content, file_name):
         self.upload_calls += 1

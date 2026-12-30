@@ -13,9 +13,10 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
+from curl_cffi.requests.exceptions import RequestException
 from telegram.ext import Application
 
-from knowledger.claude_client import ClaudeClient
+from knowledger.claude_client import AuthError, ClaudeClient
 from knowledger.config import (
     ClaudeSettings,
     Config,
@@ -33,6 +34,7 @@ from knowledger.pending_transcripts import (
 from knowledger.persistence import PersistenceError
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue
+from knowledger.queue_processor import QueueProcessor
 from knowledger.transcript import (
     FailureReason,
     TranscriptSetupError,
@@ -72,18 +74,31 @@ class FakeApp:
 class FakeClaudeClient:
     def __init__(self) -> None:
         self.saved: list[str] = []
+        self.doc_names: dict[str, list[str]] = {}  # by project
         self.crashes_on = ""
+        self.uploads_fail = False
+        self.token_is_dead = False
 
     def list_projects(self) -> list[dict]:
+        # Answers with a dead token too: a running bot has the list cached.
         return [{"uuid": "p", "name": "Proj"}]
 
     def list_docs(self, project_id: str) -> list[dict]:
-        return []
+        self._check_token()
+        return [{"uuid": name, "file_name": name} for name in self.doc_names.get(project_id, [])]
 
     def upload_content(self, project_id: str, content: str, file_name: str) -> None:
+        self._check_token()
+        if self.uploads_fail:
+            raise RequestException("claude.ai is having a bad day")
         if self.crashes_on and self.crashes_on in file_name:
             raise KeyError("a bug nobody expected")
         self.saved.append(content)
+        self.doc_names.setdefault(project_id, []).append(file_name)
+
+    def _check_token(self) -> None:
+        if self.token_is_dead:
+            raise AuthError("expired")
 
 
 @dataclass(slots=True)
@@ -420,6 +435,18 @@ def test_many_failures_still_fit_with_their_closing_line(world: World, loop: Loo
     assert text.endswith("I'll keep trying.")
 
 
+def test_video_whose_upload_failed_is_saved_once_uploads_work(world: World, loop: Loop) -> None:
+    loop.put("v")
+    world.client.uploads_fail = True
+    loop.check()
+    world.client.uploads_fail = False
+
+    loop.check()
+    loop.check()
+
+    assert world.client.saved == ["text of v"]
+
+
 # --- The poller ----------------------------------------------------------------------
 
 
@@ -568,3 +595,70 @@ def test_cookies_file_breaking_a_second_time_is_reported_again(
     poller.check()
 
     assert len(world.app.bot.sent) == 2
+
+
+# --- A dead token, then a good one ---------------------------------------------------
+
+
+def _everything_the_bot_does_by_itself(poller: PollerLoop, blocked_list: BlockedListLoop) -> None:
+    """With no command from the owner. A timer for the retry queue (#139) belongs here."""
+    poller.check()
+    blocked_list.check()
+
+
+def _run_retry_queue(world: World) -> None:
+    """What /refresh and a new token do."""
+    drain = QueueProcessor(world.queue).drain(
+        cast(Application, world.app),
+        world.config,
+        cast(ClaudeClient, world.client),
+    )
+    asyncio.run(drain)
+
+
+def _meet_a_dead_token(world: World, poller: PollerLoop) -> None:
+    """One poller check of a due video while the token is dead. It works again afterwards."""
+    poller.put("v")
+    world.client.token_is_dead = True
+    poller.check()
+    world.client.token_is_dead = False
+
+
+def test_video_met_with_a_dead_token_is_saved_without_a_command(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+) -> None:
+    _meet_a_dead_token(world, poller)
+
+    _everything_the_bot_does_by_itself(poller, blocked_list)
+    assert world.client.saved == ["text of v"]
+
+    _run_retry_queue(world)
+    assert world.client.saved == ["text of v"]
+
+
+def test_video_met_with_a_dead_token_is_saved_once_when_refresh_comes_first(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+) -> None:
+    _meet_a_dead_token(world, poller)
+
+    _run_retry_queue(world)
+    assert world.client.saved == ["text of v"]
+
+    _everything_the_bot_does_by_itself(poller, blocked_list)
+    assert world.client.saved == ["text of v"]
+
+
+def test_upload_that_keeps_failing_ends_in_a_message(world: World, poller: PollerLoop) -> None:
+    poller.put("v")
+    world.client.uploads_fail = True
+
+    for _ in range(30):  # more than enough; how many it takes isn't this test's business
+        poller.check()
+
+    stuck = [text for text in world.app.bot.texts if "keeps failing" in text]
+    assert stuck
+    assert "Title v" in stuck[0]

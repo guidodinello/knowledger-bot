@@ -85,6 +85,13 @@ async def _post_wrong_secret(settings: TokenServerSettings, url: str, **request_
             await server
 
 
+@pytest.fixture(autouse=True)
+def _files_in_a_temporary_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Queue() and the default DATA_DIR mean the current folder, which is where a bot run
+    locally keeps its real files."""
+    monkeypatch.chdir(tmp_path)
+
+
 def test_serves_https_when_cert_and_key_are_set(tmp_path: Path) -> None:
     cert, key, ca_cert = _throwaway_cert(tmp_path)
     port = _free_port()
