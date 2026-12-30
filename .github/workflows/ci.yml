@@ -365,8 +365,22 @@ jobs:
           docker run --rm --user 1000:1000 -e HOME=/tmp knowledger:test \
             .venv/bin/python -m pytest tests/ -q -p no:cacheprovider
 
+      # deploy.yml writes this file from the git history. The test image above is built
+      # without it, so that both kinds of build are covered.
+      - name: Write a list of changes
+        run: |
+          echo 'feat: listed by CI (#1)' > changes.txt
+
       - name: Build runtime image
         run: docker build -t knowledger:runtime .
+
+      # The file is optional to the Dockerfile, so dropping it from .dockerignore would not
+      # fail the build. Run as the image's own user.
+      - name: Runtime image has the list of changes
+        run: |
+          docker run --rm knowledger:runtime python -c \
+            'from knowledger.config import CHANGES_FILE, Change, load_changes
+          assert load_changes(CHANGES_FILE) == (Change("Listed by CI", 1),)'
 
       - name: Runtime image starts and is lean
         run: |

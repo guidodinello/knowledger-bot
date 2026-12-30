@@ -1,4 +1,5 @@
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import cast
@@ -124,10 +125,59 @@ class StorageSettings:
         return self.data_dir / "poller_state.json"
 
 
+# Every commit title on main, newest first. deploy.yml writes it and the Dockerfile copies it
+# next to the package. CI's test image and local builds don't have it.
+CHANGES_FILE = Path(__file__).resolve().parents[1] / "changes.txt"
+_CHANGES_LISTED = 5
+# `feat: x`, `fix(scope): x`, `feat!: x`.
+_LISTED_TITLE = re.compile(r"(?:feat|fix)(?:\((?P<scope>[^()]*)\))?!?:\s+(?P<title>\S.*)")
+# Only at the end, where GitHub puts it when it squash-merges.
+_PR_SUFFIX = re.compile(r"\s+\(#(?P<pr>[0-9]+)\)$")
+_DEPENDENCY_SCOPES = {"deps", "deps-dev"}
+
+
+@dataclass(frozen=True, slots=True)
+class Change:
+    title: str
+    pr: int | None
+
+
+def parse_changes(log: str) -> tuple[Change, ...]:
+    """The latest features and fixes in the output of `git log --format=%s`."""
+    changes: list[Change] = []
+    # Not splitlines(), which also splits on characters that a title can contain.
+    for line in log.split("\n"):
+        match = _LISTED_TITLE.fullmatch(line.rstrip())
+        if match is None or match["scope"] in _DEPENDENCY_SCOPES:
+            continue
+        title = match["title"]
+        pr = None
+        if suffix := _PR_SUFFIX.search(title):
+            title = title[: suffix.start()]
+            pr = int(suffix["pr"])
+        changes.append(Change(title[:1].upper() + title[1:], pr))
+        if len(changes) == _CHANGES_LISTED:
+            break
+    return tuple(changes)
+
+
+def load_changes(path: Path) -> tuple[Change, ...]:
+    """The list is only information, so a problem reading it never stops the bot."""
+    try:
+        log = path.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return ()
+    except OSError as e:
+        logger.warning("Can't read the list of changes at %s: %s", path, e)
+        return ()
+    return parse_changes(log)
+
+
 @dataclass(frozen=True, slots=True)
 class VersionSettings:
     commit_sha: str | None = None
     commit_date: str | None = None
+    changes: tuple[Change, ...] = ()
 
 
 # Single source of truth for the weekly recap's day-code -> UTC weekday mapping —
@@ -274,5 +324,6 @@ def load_config() -> Config:
         version=VersionSettings(
             commit_sha=os.getenv("GIT_SHA") or None,
             commit_date=os.getenv("GIT_COMMIT_DATE") or None,
+            changes=load_changes(CHANGES_FILE),
         ),
     )

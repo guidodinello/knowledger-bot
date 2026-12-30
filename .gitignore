@@ -24,6 +24,8 @@ poller_state.json
 petition_queue.json
 upload_history.json
 channels.json
+# Written by deploy.yml for the image build
+/changes.txt
 /data/
 /running
 *.tmp
