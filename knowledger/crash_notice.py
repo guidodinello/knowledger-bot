@@ -21,7 +21,7 @@ from .config import Config
 from .notify import broadcast
 from .pending_transcripts import PendingTranscript, PendingTranscriptStore
 from .persistence import PersistenceError
-from .poller import PendingVideo, PollerState, load_channels
+from .poller import PendingVideo, PollerState, load_usable_channels
 from .queue import Queue, QueueEntry
 
 logger = get_logger(__name__)
@@ -115,8 +115,10 @@ def _status(config: Config) -> list[str]:
         read(PendingTranscriptStore(config.storage.pending_transcripts_file).load),
     ]
     if config.poller.auto_transcript_project is not None:
-        channels = read(lambda: load_channels(config.poller.channels_path))
-        if channels is not None:
+        # A bad row doesn't stop the bot, and the poller reports it.
+        loaded = read(lambda: load_usable_channels(config.poller.channels_path))
+        if loaded is not None:
+            channels, _bad_rows = loaded
             counts.append(f"Watching {_count(channels, 'channel')}")
         state = read(lambda: PollerState.load(config.storage.poller_state_file))
         waiting.append(None if state is None else state.pending)
