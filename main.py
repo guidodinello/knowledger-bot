@@ -3,11 +3,14 @@ import logging
 import re
 import signal
 import sys
+from pathlib import Path
+from urllib.parse import unquote
 
 from logger import TELEGRAM_BOT_TOKEN, get_logger, init_logging
 
 from knowledger.bot import build_application
 from knowledger.config import Config, load_config
+from knowledger.crash_notice import mark_stopped, report_crash
 from knowledger.pending_transcripts import run_pending_transcript_retrier
 
 # By shape, not by value: /update-token replaces the token while the bot runs.
@@ -18,13 +21,35 @@ def _log_uncaught(exc_type, exc, traceback) -> None:
     get_logger(__name__).critical("Uncaught exception", exc_info=(exc_type, exc, traceback))
 
 
+def _configured_secrets(config: Config) -> set[str]:
+    secrets = {config.token_server.secret or ""}
+    if config.transcript.proxy:
+        url = config.transcript.proxy.url
+        credentials = url.rpartition("@")[0].rpartition("//")[2]
+        password = credentials.partition(":")[2]
+        # It can be logged as written in the URL or percent-decoded.
+        secrets |= {url, password, unquote(password)}
+    # An empty pattern would match everywhere, and init_logging rejects it.
+    return secrets - {""}
+
+
+def _can_write(log_file: Path) -> bool:
+    try:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        log_file.open("a").close()
+    except OSError:
+        return False
+    return True
+
+
 def _setup_logging(config: Config) -> None:
     redact = [TELEGRAM_BOT_TOKEN, _CLAUDE_SESSION_TOKEN]
-    # An empty pattern would match everywhere, and init_logging rejects it.
-    if config.token_server.secret:
-        redact.append(re.compile(re.escape(config.token_server.secret)))
+    redact += [re.compile(re.escape(secret)) for secret in _configured_secrets(config)]
+    # Without this check, a log file that can't be opened would stop the bot before it could
+    # tell anyone.
+    can_write = _can_write(config.logger.file)
     init_logging(
-        log_file=config.logger.file,
+        log_file=config.logger.file if can_write else None,
         level=config.logger.level,
         console_time=True,
         redact=redact,
@@ -36,6 +61,8 @@ def _setup_logging(config: Config) -> None:
     # Python prints an uncaught exception itself, unredacted, and PTB puts the token in
     # the message of the InvalidToken it raises for a rejected one.
     sys.excepthook = _log_uncaught
+    if not can_write:
+        get_logger(__name__).error("Can't write the log file %s", config.logger.file)
 
 
 async def _run_polling(app) -> None:
@@ -55,6 +82,8 @@ async def main_async(config: Config) -> None:
     # config.token_server's secret-requires-port invariant is validated at construction
     # time (TokenServerSettings.__post_init__), not here.
 
+    # First, because build_application() already fails on a corrupt queue file.
+    await report_crash(config)
     app = build_application(config)
 
     try:
@@ -95,6 +124,9 @@ async def main_async(config: Config) -> None:
                 # that TaskGroup itself turns into cross-cancellation of the siblings and
                 # an ExceptionGroup — no manual handling needed for that case.
                 logger.info("Shutdown signal received, stopping...")
+                # Now, not once everything has stopped: a stop so slow that Docker has to
+                # kill the bot isn't a crash.
+                mark_stopped(config)
                 for t in tasks:
                     t.cancel()
 

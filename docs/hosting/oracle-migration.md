@@ -69,8 +69,9 @@ A `deploy.sh` script at the project root handles common operations from your loc
 
 ```bash
 ./deploy.sh env      # push .env.oracle to server and recreate container
-./deploy.sh update   # git pull on server, rebuild image, recreate container
-./deploy.sh logs     # tail container logs
+./deploy.sh update   # deploy the image CI built for origin/main
+./deploy.sh logs     # follow the running container's logs
+./deploy.sh history  # print the end of the log file, which survives deploys
 ./deploy.sh restart  # recreate container (e.g. after manual server edits)
 ```
 
@@ -79,6 +80,50 @@ Keep `.env.oracle` locally, edit it there, and run `./deploy.sh env` to push.
 > **Note:** `docker restart` is not enough for env changes — it reuses the container's
 > original environment. You must `rm -f` the container and recreate it to pick up new
 > values from `--env-file`.
+
+### When a deploy fails
+
+A push to `main` and the `deploy.sh` commands that recreate the container all run
+`scripts/remote_deploy.sh` on the server. It stops the old bot, starts the new one and watches
+it for 90 seconds. If the new one exits or restarts in that time, the deploy fails and the old
+bot is put back.
+
+| Container | What it is |
+|-----------|------------|
+| `knowledger` | The bot that is running |
+| `knowledger-previous` | The one before it, stopped, after a deploy that passed |
+| `knowledger-failed` | The last one that didn't stay up, stopped |
+
+`docker logs knowledger-failed` on the server shows why it failed. The deploy doesn't print the
+bot's logs, because the repo's Actions logs are public.
+
+Two things don't go back with the old bot: state files that the new version already rewrote,
+and the server's `.env` after a bad `./deploy.sh env`. The old bot runs with its old settings,
+but the next deploy reads the bad file again.
+
+### Going back by hand
+
+For a deploy that passed but misbehaves later. On the server:
+
+```bash
+docker rm -f knowledger-failed
+docker stop -t 30 knowledger && docker rename knowledger knowledger-failed
+docker rename knowledger-previous knowledger && docker start knowledger
+```
+
+The next push to `main` deploys the new version again, so revert the change too.
+
+### Logs
+
+The bot writes to `~/knowledger-bot/data/logs/knowledger.log` on the server, which survives
+deploys. It keeps at most 20 MB, with secrets removed. If `LOG_FILE` is set in the server's
+`.env`, it replaces that location.
+
+To try a change to `scripts/remote_deploy.sh` without a server:
+
+```bash
+scripts/rehearse_deploy.sh
+```
 
 ## 9. YouTube IP blocking — resolved with residential proxy
 

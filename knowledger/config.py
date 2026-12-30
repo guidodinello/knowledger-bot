@@ -1,6 +1,5 @@
 import os
 from dataclasses import dataclass, field
-from datetime import date
 from pathlib import Path
 from typing import cast
 
@@ -61,7 +60,7 @@ class ProxyConfig:
 @dataclass(frozen=True, slots=True)
 class LoggerConfig:
     level: LogLevel = "INFO"
-    file: Path = field(default_factory=lambda: Path(f"logs/knowledger_{date.today()}.log"))
+    file: Path = field(default_factory=lambda: Path("logs/knowledger.log"))
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +219,9 @@ def load_config() -> Config:
     logger_defaults = LoggerConfig()
     logger_config = LoggerConfig(
         level=cast(LogLevel, raw_log_level.upper()) if raw_log_level else logger_defaults.level,
-        file=Path(raw_log_file) if raw_log_file else logger_defaults.file,
+        # In the data folder, so that a deploy doesn't delete it. One fixed name, because
+        # the size limit applies to each name.
+        file=Path(raw_log_file) if raw_log_file else data_dir / logger_defaults.file,
     )
 
     return Config(

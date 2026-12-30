@@ -8,7 +8,6 @@ Python prints to stderr on its own is part of what is under test.
 
 import asyncio
 import os
-import re
 import signal
 import socket
 import subprocess
@@ -41,7 +40,18 @@ REJECTED_TOKEN = f"987654321:{REJECTED_SECRET}"
 STARTUP_SESSION_SECRET = "y" * 40
 SENT_SESSION_SECRET = "z" * 40  # posted to the token server, unknown at startup
 UPDATE_SECRET = "made.up+update.secret"  # regex metacharacters, on purpose
-SECRETS = (BOT_SECRET, REJECTED_SECRET, STARTUP_SESSION_SECRET, SENT_SESSION_SECRET, UPDATE_SECRET)
+PROXY_PASSWORD = "made/up=proxy"  # percent-encoded inside the URL
+PROXY_URL_PASSWORD = "made%2Fup%3Dproxy"
+PROXY_URL = f"http://someone:{PROXY_URL_PASSWORD}@proxy.example:10001"
+SECRETS = (
+    BOT_SECRET,
+    REJECTED_SECRET,
+    STARTUP_SESSION_SECRET,
+    SENT_SESSION_SECRET,
+    UPDATE_SECRET,
+    PROXY_PASSWORD,
+    PROXY_URL_PASSWORD,
+)
 
 
 # --- The observed process ------------------------------------------------------------------
@@ -112,6 +122,9 @@ async def _scenario(app, _config) -> None:
     except RuntimeError:
         logger.exception("Request failed")
 
+    logger.info("proxy url: %s", PROXY_URL)
+    logger.info("proxy password: %s", PROXY_PASSWORD)
+
     session = _session_token(SENT_SESSION_SECRET)
     empty = "Content-Length: 0"
     await _send_to_token_server(_post(f"/update-token?token={session}", empty))
@@ -160,7 +173,7 @@ def _free_port() -> int:
 
 
 def _run_bot(tmp_path: Path, bot_token: str, **env: str) -> Run:
-    log_file = tmp_path / "bot.log"
+    log_file = Path(env.get("LOG_FILE", tmp_path / "logs" / "knowledger.log"))
     process = subprocess.run(
         [sys.executable, "-m", "tests.test_logging"],
         cwd=ROOT,
@@ -169,7 +182,6 @@ def _run_bot(tmp_path: Path, bot_token: str, **env: str) -> Run:
             "CLAUDE_SESSION_TOKEN": _session_token(STARTUP_SESSION_SECRET),
             "ALLOWED_USER_IDS": "1",
             "DATA_DIR": str(tmp_path),
-            "LOG_FILE": str(log_file),
             "HOME": str(tmp_path),
             "PYTHONUTF8": "1",
             **env,
@@ -182,7 +194,7 @@ def _run_bot(tmp_path: Path, bot_token: str, **env: str) -> Run:
         process.returncode,
         process.stdout,
         process.stderr,
-        log_file.read_text(encoding="utf-8"),
+        log_file.read_text(encoding="utf-8") if log_file.exists() else "",
     )
 
 
@@ -192,14 +204,19 @@ def _assert_no_secrets(run: Run) -> None:
             assert secret not in output
 
 
-@pytest.fixture(scope="module")
-def normal_run(tmp_path_factory: pytest.TempPathFactory) -> Run:
+def _normal_run(data_dir: Path) -> Run:
     return _run_bot(
-        tmp_path_factory.mktemp("normal"),
+        data_dir,
         BOT_TOKEN,
         TOKEN_SERVER_PORT=str(_free_port()),
         TOKEN_UPDATE_SECRET=UPDATE_SECRET,
+        YOUTUBE_PROXY_URL=PROXY_URL,
     )
+
+
+@pytest.fixture(scope="module")
+def normal_run(tmp_path_factory: pytest.TempPathFactory) -> Run:
+    return _normal_run(tmp_path_factory.mktemp("normal"))
 
 
 def test_bot_runs_and_stops_cleanly(normal_run: Run) -> None:
@@ -212,11 +229,22 @@ def test_bot_runs_and_stops_cleanly(normal_run: Run) -> None:
         "/bot<redacted>/sendMessage",
         "token: <redacted>",
         "RuntimeError: failed with <redacted>",
+        "proxy url: <redacted>",
+        "proxy password: <redacted>",
         '"POST /update-token?token=<redacted> HTTP/1.1"',
         'referer-case?key=<redacted>"',
         'ZZ{"secret":"<redacted>","token":"<redacted>"}',
     ],
-    ids=["request-url", "message", "traceback", "query-string", "referer", "malformed-body"],
+    ids=[
+        "request-url",
+        "message",
+        "traceback",
+        "proxy-url",
+        "proxy-password",
+        "query-string",
+        "referer",
+        "malformed-body",
+    ],
 )
 def test_line_is_logged_redacted(normal_run: Run, redacted_text: str) -> None:
     assert redacted_text in normal_run.stdout
@@ -237,15 +265,31 @@ def test_polling_requests_are_not_logged(normal_run: Run) -> None:
         assert "getUpdates" not in output
 
 
-def test_deploy_finds_the_started_line(normal_run: Run) -> None:
-    # deploy.sh waits for this text in `docker logs`. It is not read from the script here:
-    # CI also runs the suite inside the image, which has no deploy.sh.
-    started = r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d.* INFO .*Application started"
-    assert re.search(started, normal_run.stdout, re.MULTILINE), normal_run.stdout
+def test_shutdown_is_in_the_log_file(normal_run: Run) -> None:
+    assert "Shutdown signal received" in normal_run.log_file
+
+
+def test_next_run_adds_to_the_same_log_file(tmp_path: Path) -> None:
+    _normal_run(tmp_path)
+    second = _normal_run(tmp_path)
+
+    assert second.log_file.count("Starting knowledger bot") == 2
+    assert [path.name for path in (tmp_path / "logs").iterdir()] == ["knowledger.log"]
+
+
+def test_bot_runs_without_a_log_file_if_it_cannot_write_one(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir(mode=0o555)
+
+    run = _normal_run(data_dir)
+
+    assert run.returncode == 0, run.stderr
+    assert "Can't write the log file" in run.stdout
+    assert "Shutdown signal received" in run.stdout
 
 
 def test_rejected_token_does_not_reach_the_uncaught_traceback(tmp_path: Path) -> None:
-    run = _run_bot(tmp_path, REJECTED_TOKEN)
+    run = _run_bot(tmp_path, REJECTED_TOKEN, LOG_FILE=str(tmp_path / "elsewhere.log"))
 
     assert run.returncode == 1
     _assert_no_secrets(run)
