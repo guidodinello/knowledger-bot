@@ -29,6 +29,7 @@ from .config import Config
 from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
+from .queue_processor import QueueProcessor
 from .telegram_format import esc, fmt_days, subject
 from .transcript import (
     EXPLANATIONS,
@@ -176,18 +177,17 @@ def _resolve_doc_name(entry: PendingTranscript, config: Config) -> str:
     return resolved
 
 
-def _enqueue_auth_fallback(
+def _move_to_retry_queue(
     queue: Queue,
     entry: PendingTranscript,
     transcript: str,
     file_name: str,
 ) -> QueueEntry | None:
-    """The retried fetch succeeded but the upload itself is now auth-blocked — hand
-    the now-in-hand transcript to the existing petition_queue mechanism (same
-    fallback the poller already uses) rather than losing it. Returns the persisted
-    entry, or None if this project_id+video_id was already queued (e.g. by an
-    earlier, still-unresolved auth failure for the same video) — the caller uses
-    this to tell the user whether this is newly queued or was already pending."""
+    """The retried fetch succeeded, so hand the now-in-hand transcript to the existing
+    petition_queue mechanism (same fallback the poller already uses) rather than losing it.
+    Returns the persisted entry, or None if this project_id+video_id was already queued
+    (e.g. by an earlier, still-unresolved auth failure for the same video) — the caller
+    uses this to tell the user whether this is newly queued or was already pending."""
     queue_entry = build_auth_fallback_entry(
         project_id=entry.project_id,
         video_id=entry.video_id,
@@ -243,8 +243,9 @@ def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
 async def _drain_one(
     app: BotApp,
     config: Config,
-    service: TranscriptUploadService,
+    client: ClaudeClient,
     queue: Queue,
+    processor: QueueProcessor,
     store: PendingTranscriptStore,
     entry: PendingTranscript,
     reported: ReportedFailures,
@@ -285,14 +286,27 @@ async def _drain_one(
 
     file_name = await asyncio.to_thread(_resolve_doc_name, entry, config)
 
-    outcome = await asyncio.to_thread(
-        service.upload,
-        entry.project_id,
-        transcript,
-        file_name,
-        overwrite_doc_uuid=entry.overwrite_doc_uuid,
-        video=Video(entry.video_id, entry.video_title, entry.channel_name),
-    )
+    queued: QueueEntry | None = None
+    if entry.overwrite_doc_uuid is None:
+        outcome = await asyncio.to_thread(
+            TranscriptUploadService(client, config.storage.data_dir).upload,
+            entry.project_id,
+            transcript,
+            file_name,
+            video=Video(entry.video_id, entry.video_title, entry.channel_name),
+        )
+    else:
+        # This deletes the old copy before uploading the new one, so the transcript has to
+        # be on disk first. YouTube may not give it again.
+        queued = _move_to_retry_queue(queue, entry, transcript, file_name)
+        leave_list()
+        outcome = await processor.process_now(
+            app,
+            config,
+            client,
+            project_id=entry.project_id,
+            video_id=entry.video_id,
+        )
     match outcome:
         case Uploaded():
             leave_list()
@@ -311,7 +325,7 @@ async def _drain_one(
             leave_list()
         case DeferredForAuth():
             # In this order: if the second write fails, the request is in both files, not in none.
-            added = _enqueue_auth_fallback(queue, entry, transcript, file_name)
+            added = queued or _move_to_retry_queue(queue, entry, transcript, file_name)
             leave_list()
             await notify_chat(
                 app,
@@ -337,10 +351,10 @@ async def drain_pending_transcripts(
     config: Config,
     client: ClaudeClient,
     queue: Queue,
+    processor: QueueProcessor,
     store: PendingTranscriptStore,
     reported: ReportedFailures,
 ) -> None:
-    service = TranscriptUploadService(client, config.storage.data_dir)
     new_failures: dict[int, list[NewFailure]] = defaultdict(list)  # by chat
     for entry in store.load():
         # One entry's failure must not reach the next one, whatever it is.
@@ -348,8 +362,9 @@ async def drain_pending_transcripts(
             error = await _drain_one(
                 app,
                 config,
-                service,
+                client,
                 queue,
+                processor,
                 store,
                 entry,
                 reported,
@@ -381,6 +396,7 @@ async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:
     feature, so it must not depend on AUTO_TRANSCRIPT_PROJECT being configured."""
     client: ClaudeClient = app.bot_data["claude_client"]
     queue: Queue = app.bot_data["queue"]
+    processor: QueueProcessor = app.bot_data["queue_processor"]
     store: PendingTranscriptStore = app.bot_data["pending_transcripts"]
     reported: ReportedFailures = app.bot_data["reported_failures"]
     logger.info(
@@ -389,7 +405,15 @@ async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:
     )
     while True:
         try:
-            await drain_pending_transcripts(app, config, client, queue, store, reported)
+            await drain_pending_transcripts(
+                app,
+                config,
+                client,
+                queue,
+                processor,
+                store,
+                reported,
+            )
         except asyncio.CancelledError:
             raise
         except PersistenceError:

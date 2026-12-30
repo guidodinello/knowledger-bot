@@ -26,6 +26,7 @@ from knowledger.pending_transcripts import (
 )
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
+from knowledger.queue_processor import QueueProcessor
 from knowledger.telegram_format import NO_PREVIEW
 from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
 from knowledger.youtube import VideoMetadata, build_doc_name
@@ -117,6 +118,7 @@ async def _drain(app, config, client, queue, store) -> None:
         config,
         cast(ClaudeClient, client),
         queue,
+        QueueProcessor(queue),
         store,
         ReportedFailures(),
     )

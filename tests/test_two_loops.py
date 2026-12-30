@@ -7,9 +7,13 @@ import asyncio
 import threading
 from collections.abc import Callable
 from itertools import permutations
+from typing import cast
 
 import pytest
+from telegram.ext import Application
 
+from knowledger.claude_client import ClaudeClient
+from knowledger.upload_service import AlreadyExists, UploadOutcome
 from tests.test_one_bad_video import BlockedListLoop, PollerLoop, QueueLoop, World
 from tests.test_one_bad_video import world as world  # a fixture
 
@@ -113,4 +117,34 @@ def test_video_saved_by_another_loop_during_a_long_run_is_not_saved_again(
     loop.check()
 
     assert world.client.saved == ["text of a", "saved by another loop"]
+    assert loop.waiting == []
+
+
+def test_overwrite_button_and_queue_run_replace_the_copy_once(world: World) -> None:
+    world.client.doc_names["p"] = ["old copy"]
+    loop = QueueLoop(world)
+    loop.put(VIDEO, overwrite_doc_uuid="old copy")
+    upload = PausedUpload(world)
+
+    async def overlap() -> UploadOutcome:
+        async with asyncio.timeout(2 * WAIT_SECONDS), asyncio.TaskGroup() as tasks:
+            try:
+                tasks.create_task(loop.run_once())
+                await upload.reached()
+                button = tasks.create_task(
+                    world.processor.process_now(
+                        cast(Application, world.app),
+                        world.config,
+                        cast(ClaudeClient, world.client),
+                        project_id="p",
+                        video_id=VIDEO,
+                    ),
+                )
+                await asyncio.wait({button}, timeout=GRACE_SECONDS)
+            finally:
+                upload.resume()
+        return button.result()
+
+    assert asyncio.run(overlap()) == AlreadyExists()
+    assert world.client.saved == [f"text of {VIDEO}"]
     assert loop.waiting == []

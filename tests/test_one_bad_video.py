@@ -6,6 +6,7 @@ Both retry loops run for real here, against a fake claude.ai and a fake Telegram
 
 import asyncio
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -96,6 +97,10 @@ class FakeClaudeClient:
         self.saved.append(content)
         self.doc_names.setdefault(project_id, []).append(file_name)
 
+    def delete_doc(self, project_id: str, doc_uuid: str) -> None:
+        self._check_token()
+        self.doc_names[project_id].remove(doc_uuid)
+
     def _check_token(self) -> None:
         if self.token_is_dead:
             raise AuthError("expired")
@@ -109,6 +114,10 @@ class World:
     reported: ReportedFailures = field(default_factory=ReportedFailures)
     # What fetching each video raises; a video that isn't here has a transcript.
     errors: dict[str, Exception] = field(default_factory=dict)
+    processor: QueueProcessor = field(init=False)  # one for every loop, as in the bot
+
+    def __post_init__(self) -> None:
+        self.processor = QueueProcessor(self.queue)
 
     @property
     def config(self) -> Config:
@@ -186,6 +195,7 @@ class BlockedListLoop:
         chat_id: int = 1,
         project_id: str = "p",
         file_name: str | None = None,
+        overwrite_doc_uuid: str | None = None,
     ) -> None:
         for v in video_ids:
             self.store.add(
@@ -197,6 +207,7 @@ class BlockedListLoop:
                     video_title=f"Title {v}",
                     queued_at=waiting_since or _ago(hours=30),
                     channel_name="Ch",
+                    overwrite_doc_uuid=overwrite_doc_uuid,
                 ),
             )
 
@@ -210,6 +221,7 @@ class BlockedListLoop:
             self.world.config,
             cast(ClaudeClient, self.world.client),
             self.world.queue,
+            self.world.processor,
             self.store,
             self.world.reported,
         )
@@ -225,7 +237,6 @@ class BlockedListLoop:
 class QueueLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.processor = QueueProcessor(world.queue)
 
     def put(
         self,
@@ -248,7 +259,7 @@ class QueueLoop:
             )
 
     async def run_once(self) -> None:
-        await self.processor.drain(
+        await self.world.processor.drain(
             cast(Application, self.world.app),
             self.world.config,
             cast(ClaudeClient, self.world.client),
@@ -604,6 +615,47 @@ def test_each_chat_hears_about_its_own_videos(
     blocked_list.check()
 
     assert sorted(chat_id for chat_id, _ in world.app.bot.sent) == [1, 2]
+
+
+class Killed(BaseException):
+    """The process is gone. Not an Exception, so nothing in the bot gets to react to it."""
+
+
+@pytest.mark.parametrize("failure", [RequestException("claude.ai is down"), Killed()], ids=repr)
+def test_overwrite_that_deleted_the_old_copy_does_not_need_youtube_again(
+    world: World,
+    blocked_list: BlockedListLoop,
+    failure: BaseException,
+) -> None:
+    """The video can be gone by then, and the old copy already is."""
+    world.client.doc_names["p"] = ["old copy"]
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+    with (
+        patch.object(world.client, "upload_content", side_effect=failure),
+        suppress(Killed),
+    ):
+        blocked_list.check()
+    assert world.client.doc_names["p"] == []
+    world.errors["v"] = TranscriptUnavailable("v", FailureReason.VIDEO_GONE)
+
+    blocked_list.check()
+    QueueLoop(world).check()
+
+    assert world.client.saved == ["text of v"]
+    assert not any("nothing to save" in text for text in world.app.bot.texts)
+
+
+def test_blocked_overwrite_is_confirmed_once(world: World, blocked_list: BlockedListLoop) -> None:
+    world.client.doc_names["p"] = ["old copy"]
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+
+    blocked_list.check()
+    QueueLoop(world).check()
+
+    assert world.client.doc_names["p"] == ["Doc Title v"]
+    assert blocked_list.waiting == []
+    [text] = world.app.bot.texts
+    assert "Saved — the transcript came through" in text
 
 
 # --- The two loops together ----------------------------------------------------------

@@ -29,7 +29,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.queue import Queue
+from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
@@ -349,6 +349,27 @@ def test_overwrite_whose_result_cannot_be_shown_is_not_reported_as_failed(
 
     assert _uploaded_names(claude_http) == [DOC_NAME]
     assert not any("couldn't finish" in m.text for m in chat.telegram.messages.values())
+
+
+def test_overwrite_that_another_run_finishes_first_is_shown_as_done(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ask_to_overwrite(chat, claude_http)
+    enqueue = Queue.enqueue
+
+    def finished_at_once(queue: Queue, entry: QueueEntry) -> QueueEntry | None:
+        added = enqueue(queue, entry)
+        assert added is not None
+        queue.ack(added.id)
+        return added
+
+    monkeypatch.setattr(Queue, "enqueue", finished_at_once)
+
+    assert "✅ Already replaced in <b>Reviews</b>" in chat.tap("Overwrite")
+    assert claude_http.calls("DELETE") == []
+    assert _uploaded_names(claude_http) == []
 
 
 # --- Projects and answers that aren't as expected ------------------------------------
