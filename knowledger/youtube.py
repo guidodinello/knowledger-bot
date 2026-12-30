@@ -53,8 +53,26 @@ class VideoMetadata:
     channel_url: str | None = None
 
 
+# The links the bot accepts. Both the parser and YOUTUBE_URL_PATTERN are built from these.
+_SHORT_HOST = "youtu.be"
 _YOUTUBE_HOSTS = ("www.youtube.com", "youtube.com", "m.youtube.com", "music.youtube.com")
+_WATCH_PATH = "/watch"
 _ID_PATH_PREFIXES = ("/shorts/", "/live/")
+
+
+def _any_of(texts: tuple[str, ...]) -> str:
+    return "|".join(map(re.escape, texts))
+
+
+# A video link as typed in a message, with or without "https://". The scheme and host match in
+# any case and the paths don't, as in extract_video_id. Without a scheme, the lookbehind leaves
+# out hosts that only end like YouTube's, e-mail addresses and paths on other sites.
+YOUTUBE_URL_PATTERN = (
+    r"(?:(?i:https?://)|(?<![\w.@/-]))"
+    rf"(?:(?i:{_any_of(_YOUTUBE_HOSTS)})(?:{_any_of((_WATCH_PATH, *_ID_PATH_PREFIXES))})"
+    rf"|(?i:{re.escape(_SHORT_HOST)})/)\S+"
+)
+
 # A link's id ends at the first other character, such as a comma or bracket typed after it.
 _VIDEO_ID = re.compile(r"[A-Za-z0-9_-]+")
 
@@ -71,10 +89,10 @@ def extract_video_id(url: str) -> str | None:
         return None
 
     candidate = ""
-    if parsed.hostname == "youtu.be":
+    if parsed.hostname == _SHORT_HOST:
         candidate = parsed.path.removeprefix("/")
     elif parsed.hostname in _YOUTUBE_HOSTS:
-        if parsed.path == "/watch":
+        if parsed.path == _WATCH_PATH:
             candidate = parse_qs(parsed.query).get("v", [""])[0]
         for prefix in _ID_PATH_PREFIXES:
             if parsed.path.startswith(prefix):

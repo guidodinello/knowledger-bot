@@ -5,7 +5,6 @@ from pathlib import Path
 import pytest
 from curl_cffi.requests.exceptions import RequestException
 
-from knowledger.bot import YOUTUBE_URL_PATTERN
 from knowledger.poller import Channel, PendingVideo, load_channels
 from knowledger.subscriptions import (
     ResolvedChannel,
@@ -14,7 +13,12 @@ from knowledger.subscriptions import (
     find_subscription,
     resolve_subscription,
 )
-from knowledger.youtube import VideoMetadata, extract_channel_handle, extract_video_id
+from knowledger.youtube import (
+    YOUTUBE_URL_PATTERN,
+    VideoMetadata,
+    extract_channel_handle,
+    extract_video_id,
+)
 
 
 @pytest.mark.parametrize(
@@ -91,6 +95,12 @@ def _first_link_id(message: str) -> str | None:
         "www.youtube.com/live/abc123",
         "m.youtube.com/shorts/abc123",
         "youtu.be/abc123",
+        # As a phone keyboard capitalises them. The parser reads a host in any case.
+        "Youtube.com/watch?v=abc123",
+        "WWW.youtube.com/watch?v=abc123",
+        "Youtu.be/abc123",
+        "HTTPS://Music.YouTube.com/shorts/abc123",
+        "Https://youtu.be/abc123",
     ],
 )
 @pytest.mark.parametrize(
@@ -115,6 +125,8 @@ def test_a_video_link_is_found_in_a_message(message: str, link: str) -> None:
         "youtube.com/@Foo/live",
         "https://www.youtube.com/playlist?list=PLabc123",
         "youtube.com",
+        "NotYoutube.com/watch?v=abc123",
+        "youtube.com/WATCH?v=abc123",  # only the scheme and host are read in any case
         "@Foo[",
     ],
 )

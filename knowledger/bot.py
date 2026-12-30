@@ -84,6 +84,7 @@ from .upload_service import (
     Uploaded,
 )
 from .youtube import (
+    YOUTUBE_URL_PATTERN,
     VideoMetadata,
     build_doc_name,
     extract_video_id,
@@ -121,13 +122,6 @@ BotApp = Application[
     BotData,
     JobQueue[Any],
 ]
-
-# A video link, with or without "https://". Without it, the lookbehind leaves out hosts that only
-# end like YouTube's, e-mail addresses and paths on other sites.
-YOUTUBE_URL_PATTERN = (
-    r"(?:https?://|(?<![\w.@/-]))"
-    r"(?:(?:(?:www|m|music)\.)?youtube\.com/(?:watch|shorts/|live/)|youtu\.be/)\S+"
-)
 
 
 def _keyboard_for(

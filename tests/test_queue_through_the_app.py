@@ -400,6 +400,8 @@ def test_odd_entries_are_each_saved_once_after_a_restart(
         "youtube.com/live/abc123",
         "https://music.youtube.com/watch?v=abc123&si=made-up",
         "(youtu.be/abc123)",
+        "Youtube.com/watch?v=abc123",
+        "WWW.youtube.com/watch?v=abc123",
     ],
 )
 def test_a_video_link_is_offered_for_saving(chat: Chat, text: str) -> None:
