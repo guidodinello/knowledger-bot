@@ -155,7 +155,7 @@ def test_dead_token_while_listing_keeps_the_entry_until_the_token_works(tmp_path
 
     asyncio.run(_drain(app, _config(tmp_path), client, queue))
 
-    assert [d["file_name"] for d in client.docs["p"]] == ["f1"]
+    assert [d["file_name"] for d in client.docs.get("p", [])] == ["f1"]
 
 
 def test_alert_fires_once_at_threshold_then_recovers(tmp_path: Path) -> None:
