@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 from curl_cffi import requests
-from curl_cffi.requests.exceptions import CookieConflict, RequestException
+from curl_cffi.requests.exceptions import RequestException
 
 from .logger import get_logger
 from .persistence import PersistenceIOError, atomic_write_json
@@ -88,8 +88,7 @@ class ClaudeClient:
         data: str | None = None,
     ) -> requests.Response:
         """The single choke point for every claude.ai call: attaches the auth headers and
-        browser impersonation, adopts a renewed session cookie if the response carries one,
-        then raises AuthError on a 401/403.
+        browser impersonation, then raises AuthError on a 401/403.
 
         `data` is accepted for any verb, not confined to POST. A GET with content is
         discouraged (RFC 9110 §9.3.1 SHOULD NOT, and RFC 7231 gave it no defined semantics)
@@ -107,53 +106,8 @@ class ClaudeClient:
             impersonate="chrome110",
             data=data,
         )
-        self._adopt_renewed_token(response)
         self._check_auth(response)
         return response
-
-    def _adopt_renewed_token(self, response: requests.Response) -> None:
-        """Keep the session cookie current if claude.ai ever rotates it.
-
-        No rotation has ever been observed: a DevTools session, the bot's own continuous
-        watch, and a direct probe of 13 endpoints (2026-08-02) all showed responses
-        carrying only Cloudflare's `__cf_bm` cookie. The dedicated session therefore
-        likely has a fixed lifetime until hard expiry or revocation. This is kept as a
-        cheap, inert safety net: if claude.ai ever does renew (time-based rotation, or an
-        endpoint we haven't probed), the bot captures the fresh value instead of riding
-        the original cookie to its death — with the extension as the fallback that
-        replaces the token once it actually stops working.
-
-        Deliberately does NOT route through update_token(): a renewal is the same session on
-        the same account, so the org and project caches stay valid and only the cookie
-        changes. update_token()'s cache invalidation exists for the *different account*
-        case, and firing it here would pointlessly re-fetch the project list.
-
-        Only 2xx responses are trusted. Adoption runs before _check_auth, so without this
-        gate a 401/403/5xx that happened to carry a Set-Cookie would durably replace the live
-        token — fail-open in a feature that is fail-closed everywhere else, and check_token()
-        could adopt a cookie off the very response it classifies as INVALID.
-
-        Never raises. Cookie parsing is best-effort, and on a persist failure the current
-        cookie stays active (the server honours it for a grace period after renewal) rather
-        than activating a token a restart would silently revert."""
-        if not HTTPStatus.OK <= response.status_code < HTTPStatus.MULTIPLE_CHOICES:
-            return
-        try:
-            renewed = response.cookies.get(SESSION_COOKIE_NAME)
-        except CookieConflict:
-            logger.debug("Could not read cookies off a Claude response", exc_info=True)
-            return
-        if not renewed or renewed == self._session_token:
-            return
-        if self._persist_path is not None:
-            try:
-                self._persist_token(self._persist_path, renewed)
-            except OSError:
-                logger.exception("Failed to persist renewed session token; keeping current one")
-                return
-        self._session_token = renewed
-        self._cookie = f"{SESSION_COOKIE_NAME}={renewed}"
-        logger.info("Adopted a renewed Claude session cookie")
 
     def check_token(self) -> TokenStatus:
         """Probe whether claude.ai still accepts the *current* cookie.

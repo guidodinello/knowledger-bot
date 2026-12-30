@@ -25,19 +25,10 @@ from knowledger.telegram_format import subject
 from knowledger.youtube import VideoMetadata
 
 
-class FakeCookies:
-    """ClaudeClient reads `sessionKey` off every response in case of a renewal;
-    these fixtures carry none, so the client keeps the token it was constructed with."""
-
-    def get(self, _name: str) -> str | None:
-        return None
-
-
 class FakeResponse:
     def __init__(self, status_code: int, payload: object) -> None:
         self.status_code = status_code
         self._payload = payload
-        self.cookies = FakeCookies()
 
     def json(self) -> object:
         return self._payload
