@@ -267,7 +267,7 @@ def _help_text() -> str:
     """Bulleted because entries wrap at phone width, and an unbulleted wrap is
     indistinguishable from the next command — the bullet is what marks where one entry
     ends. Descriptions stay verb phrases: the same strings are Telegram's native command
-    menu (see _register_commands), where a bare noun reads as a label, not an action."""
+    menu (see register_commands), where a bare noun reads as a label, not an action."""
     lines = ["Send me a YouTube URL and I'll save its transcript to a Claude project.", ""]
     for name, usage, description in _COMMANDS:
         command = f"/{name} {usage}".rstrip()
@@ -1475,7 +1475,7 @@ async def handle_error(update: object, context: CustomContext) -> None:
         logger.warning("Could not report the error to the user", exc_info=True)
 
 
-async def _register_commands(app: BotApp) -> None:
+async def register_commands(app: BotApp) -> None:
     """Populate Telegram's native command menu, so the commands are discoverable and
     autocompleted in the client instead of only existing in the /help text.
 
@@ -1493,7 +1493,6 @@ def build_application(config: Config) -> BotApp:
         Application.builder()
         .token(config.telegram.bot_token)
         .context_types(ContextTypes(bot_data=BotData))
-        .post_init(_register_commands)
         .build()
     )
     app.bot_data["config"] = config
