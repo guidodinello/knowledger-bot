@@ -35,7 +35,7 @@ from .notify import (
     notify,
     report_failures,
 )
-from .pending_transcripts import UPDATE_TOKEN
+from .pending_transcripts import HOW_TO_RESUME
 from .persistence import (
     CorruptDataError,
     PersistenceError,
@@ -740,7 +740,7 @@ class TranscriptPoller:
                     self._app,
                     self._config,
                     f"⏳ Waiting on a valid token\n{_video_subject(video)}\n\n"
-                    f"The transcript is queued. {UPDATE_TOKEN}",
+                    f"The transcript is queued. {HOW_TO_RESUME}",
                 )
                 return video  # keep pending until we confirm the upload landed
             case RetryPending(step=step, error=error):

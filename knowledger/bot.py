@@ -32,7 +32,7 @@ from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .notify import ReportedFailures
 from .pending_transcripts import (
-    UPDATE_TOKEN,
+    HOW_TO_RESUME,
     PendingTranscript,
     PendingTranscriptStore,
     token_expired_message,
@@ -1357,7 +1357,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth():
                 headline = "⏳ Waiting on a valid token"
-                next_steps = f"The replacement is queued. {UPDATE_TOKEN}"
+                next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
             case RetryPending():
                 headline = "⏳ Couldn't replace it just now"
                 next_steps = "It's queued and will retry automatically."

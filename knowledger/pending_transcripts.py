@@ -229,14 +229,14 @@ def _final_words(error: TranscriptError, entry: PendingTranscript) -> str | None
 
 
 # What to do about a queued video when the token is dead, and what happens then.
-UPDATE_TOKEN = (
+HOW_TO_RESUME = (
     "Update your Claude session token and I'll save it by myself. /refresh does it right away."
 )
 
 
 def token_expired_message(subject_line: str, *, newly_queued: bool) -> str:
     """The shared copy for every auth-blocked transcript that made it into Queue."""
-    tail = UPDATE_TOKEN if newly_queued else f"It was already queued. {UPDATE_TOKEN}"
+    tail = HOW_TO_RESUME if newly_queued else f"It was already queued. {HOW_TO_RESUME}"
     return f"⏳ Waiting on a valid token\n{subject_line}\n\n{tail}"
 
 
