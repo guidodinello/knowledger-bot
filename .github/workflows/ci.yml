@@ -382,6 +382,11 @@ jobs:
           fi
           echo "runtime image is free of dev dependencies"
 
+      # The deploy itself only runs against the production server, so this is the one place
+      # where a deploy that should fail is seen failing.
+      - name: Rehearse the deploy
+        run: scripts/rehearse_deploy.sh
+
   # ── Summary gate (the single required status check for branch rules) ───────
   # Requiring this one context instead of enumerating jobs means adding a job
   # never needs a matching ruleset edit. `if: always()` is mandatory: without it

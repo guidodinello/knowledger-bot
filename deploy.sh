@@ -20,7 +20,8 @@ usage() {
     echo "  cookies  — sync cookies.txt to server and restart container (same image)"
     echo "  channels — seed server's data/channels.json (refuses if it already exists; no restart)"
     echo "  update   — deploy the image CI built for origin/main"
-    echo "  logs     — tail container logs"
+    echo "  logs     — follow the running container's logs"
+    echo "  history  — print the end of the log file, which survives deploys"
     echo "  restart  — restart container"
     echo "  inspect  — print the retry queue, channel/video poller state, and watch list"
 }
@@ -98,23 +99,8 @@ recreate() {
     local image="${1:-$(resolve_image)}"
     echo "Image: $image"
 
-    # Order matters here, in both directions.
-    #
-    # The old container is removed *first* because it runs as root (any pre-non-root
-    # image): its atomic-replace writes create fresh uid-0 state files, so chowning while
-    # it is still live re-roots whatever it touches — the exact race that putting the
-    # chown in the deploy is meant to avoid.
-    #
-    # mkdir precedes chown because chown exits 1 on a missing path, and `set -euo
-    # pipefail` (line 2) would abort the whole deploy on a host that has never been
-    # provisioned — the case mkdir -p is here for.
-    $SSH "docker pull $image"
-    $SSH "docker rm -f knowledger 2>/dev/null || true"
-    $SSH "mkdir -p \$HOME/knowledger-bot/data && sudo chown -R 1001:1001 \$HOME/knowledger-bot/data"
-    $SSH "cd $REMOTE_DIR && docker run -d --name knowledger --restart unless-stopped --network=host --env-file .env -v \$HOME/knowledger-bot/cookies.txt:/app/cookies.txt:ro -v \$HOME/knowledger-bot/data:/app/data -v \$HOME/knowledger-bot/tls:/app/tls:ro --log-opt max-size=10m --log-opt max-file=3 $image"
-    echo "Waiting for bot to start..."
-    $SSH "docker logs -f knowledger 2>&1 | grep -m1 'Application started'"
-    echo "Bot is up."
+    # Fails, and puts the previous bot back, if the new one doesn't stay up.
+    $SSH "IMAGE=$image sh -s" < scripts/remote_deploy.sh
 }
 
 case "${1:-}" in
@@ -151,6 +137,14 @@ case "${1:-}" in
         ;;
     logs)
         $SSH "docker logs -f knowledger"
+        ;;
+    history)
+        # The value stays on the server: nothing from .env is printed.
+        if $SSH "grep -Eq '^[[:space:]]*LOG_FILE=.' $REMOTE_DIR/.env"; then
+            echo "error: the server's .env sets LOG_FILE, so the log is there and not in data/logs." >&2
+            exit 1
+        fi
+        $SSH "tail -n 200 $REMOTE_DIR/data/logs/knowledger.log"
         ;;
     restart)
         recreate
