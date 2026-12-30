@@ -115,6 +115,22 @@ def test_finishing_an_entry_whose_id_was_missing_or_repeated_keeps_the_others(
     assert [e.video_id for e in queue.peek()] == ["b", "c", "d"]
 
 
+def test_the_queue_file_keeps_its_format_through_a_claim(tmp_path: Path) -> None:
+    path = tmp_path / "q.json"
+    entry = _saved_entry("a", "1") | {"upload_attempts": 0, "overwrite_doc_uuid": None}
+    pending = {name: value for name, value in entry.items() if name not in ("id", "state")}
+    pending |= {"id": "1", "state": "pending", "claimed_at": None}  # in the order it's saved
+    path.write_text(json.dumps({"version": 2, "entries": [pending]}, indent=2))
+    before = path.read_bytes()
+    queue = Queue(path=path)
+
+    assert queue.claim() is not None
+    assert json.loads(path.read_text())["entries"][0]["state"] == "in_flight"
+    queue.release("1")
+
+    assert path.read_bytes() == before
+
+
 def test_recovering_a_normal_queue_leaves_the_file_as_it_was(tmp_path: Path) -> None:
     path = tmp_path / "q.json"
     entries = [_saved_entry("a", "1"), _saved_entry("b", "2")]

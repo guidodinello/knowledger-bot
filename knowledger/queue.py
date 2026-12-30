@@ -1,15 +1,19 @@
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 from pathlib import Path
-from typing import Final, Literal
 from uuid import uuid4
 
 from .persistence import CorruptDataError, atomic_write_json, load_json
 
 SCHEMA_VERSION = 2
 
-PENDING: Final = "pending"
-IN_FLIGHT: Final = "in_flight"
+
+class QueueState(StrEnum):
+    """Durable claim state of an entry."""
+
+    PENDING = "pending"
+    IN_FLIGHT = "in_flight"
 
 
 class OldQueueSchemaError(CorruptDataError):
@@ -30,9 +34,8 @@ class QueueEntry:
     upload_attempts: int = 0  # consecutive non-auth retry failures, for the stuck-entry alert
     overwrite_doc_uuid: str | None = None  # set for an overwrite retry: delete this doc first
     id: str = ""  # assigned by Queue.enqueue(); empty only before first persistence
-    # Durable claim state. The type binds our own code only: a file can hold anything, which
-    # is why recover_abandoned() repairs it.
-    state: Literal["pending", "in_flight"] = PENDING
+    # Plain text when read from a file, which can hold anything: see recover_abandoned().
+    state: QueueState = QueueState.PENDING
     claimed_at: str | None = None  # ISO-8601 UTC, set while in_flight
 
 
@@ -53,7 +56,7 @@ class Queue:
         entries = self._load()
         if any(e.project_id == entry.project_id and e.video_id == entry.video_id for e in entries):
             return None
-        persisted = replace(entry, id=str(uuid4()), state=PENDING, claimed_at=None)
+        persisted = replace(entry, id=str(uuid4()), state=QueueState.PENDING, claimed_at=None)
         self._save(entries + [persisted])
         return persisted
 
@@ -87,8 +90,8 @@ class Queue:
         recovered: list[QueueEntry] = []
         for entry in entries:
             fixed = entry
-            if entry.state != PENDING:
-                fixed = replace(fixed, state=PENDING, claimed_at=None)
+            if entry.state != QueueState.PENDING:
+                fixed = replace(fixed, state=QueueState.PENDING, claimed_at=None)
             if not isinstance(entry.id, str) or not entry.id or entry.id in used_ids:
                 fixed = replace(fixed, id=str(uuid4()))
             used_ids.add(fixed.id)
@@ -107,10 +110,17 @@ class Queue:
         process's crash is recover_abandoned()'s job, called once at startup. Returns
         None if there is nothing eligible to claim."""
         entries = self._load()
-        target = next((e for e in entries if e.state == PENDING and e.id not in exclude), None)
+        target = next(
+            (e for e in entries if e.state == QueueState.PENDING and e.id not in exclude),
+            None,
+        )
         if target is None:
             return None
-        claimed = replace(target, state=IN_FLIGHT, claimed_at=datetime.now(UTC).isoformat())
+        claimed = replace(
+            target,
+            state=QueueState.IN_FLIGHT,
+            claimed_at=datetime.now(UTC).isoformat(),
+        )
         self._save([claimed if e.id == claimed.id else e for e in entries])
         return claimed
 
@@ -119,10 +129,17 @@ class Queue:
         synchronous processing. Returns None if it is missing or already claimed
         (e.g. a concurrent drain got to it first) — the caller should not retry."""
         entries = self._load()
-        target = next((e for e in entries if e.id == entry_id and e.state == PENDING), None)
+        target = next(
+            (e for e in entries if e.id == entry_id and e.state == QueueState.PENDING),
+            None,
+        )
         if target is None:
             return None
-        claimed = replace(target, state=IN_FLIGHT, claimed_at=datetime.now(UTC).isoformat())
+        claimed = replace(
+            target,
+            state=QueueState.IN_FLIGHT,
+            claimed_at=datetime.now(UTC).isoformat(),
+        )
         self._save([claimed if e.id == claimed.id else e for e in entries])
         return claimed
 
@@ -144,7 +161,7 @@ class Queue:
         for e in entries:
             if e.id == entry_id:
                 attempts = e.upload_attempts + 1 if increment_attempts else e.upload_attempts
-                e = replace(e, state=PENDING, claimed_at=None, upload_attempts=attempts)
+                e = replace(e, state=QueueState.PENDING, claimed_at=None, upload_attempts=attempts)
             updated.append(e)
         self._save(updated)
 
