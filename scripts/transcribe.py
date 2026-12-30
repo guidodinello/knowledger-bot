@@ -19,10 +19,14 @@ the Nyra Health Non-Commercial Research License (free for research and other non
 use, commercial use needs a licence from Nyra). Fine for personal use; don't use this script
 for commercial work.
 
-Setup (one-time). Linux x86_64 only, Python 3.14 or older: the ctranslate2-crisperwhisper fork
+Setup (one-time). Linux x86_64 only, Python 3.14 only: the ctranslate2-crisperwhisper fork
 it needs ships wheels only for Linux x86_64, and none yet for Python 3.15.
-    uv venv --python 3.13 .venv-transcribe
+    uv venv --python 3.14 .venv-transcribe
     uv pip install --python .venv-transcribe/bin/python 'crisperwhisper[ct2,convert]' yt-dlp
+
+Python 3.13 fails at import with NameError, because annotations name the TYPE_CHECKING-only
+CrisperWhisperModel unquoted and only 3.14 evaluates them lazily: recreate an older
+.venv-transcribe with `uv venv --clear --python 3.14 .venv-transcribe`, then the install line above.
 
 The [convert] extra (torch + transformers) is only needed the first time a model size and
 compute type is used: the Hugging Face checkpoint is converted once into
@@ -136,7 +140,7 @@ def _pick_device() -> str:
     return "cpu"
 
 
-def _supported_languages(model: "CrisperWhisperModel") -> dict[str, int]:
+def _supported_languages(model: CrisperWhisperModel) -> dict[str, int]:
     """Language code -> its Whisper language token id, e.g. {"es": 50262, ...}."""
     # _engine is private: CrisperWhisperModel exposes no language list or detection API.
     # backend="ct2" in _load_model guarantees it is a CT2Engine.
@@ -156,7 +160,7 @@ def most_likely_language(logits: Sequence[float], lang_ids: dict[str, int]) -> t
     return best, weights[best] / sum(weights.values())
 
 
-def _detect_language(model: "CrisperWhisperModel", audio_path: Path) -> str:
+def _detect_language(model: CrisperWhisperModel, audio_path: Path) -> str:
     """Detect the spoken language from the first 30 s, like faster-whisper does.
 
     CrisperWhisperModel.transcribe() defaults to English and has no auto-detection.
@@ -181,7 +185,7 @@ def _detect_language(model: "CrisperWhisperModel", audio_path: Path) -> str:
     return language
 
 
-def _load_model(model_size: str, device: str) -> "CrisperWhisperModel":
+def _load_model(model_size: str, device: str) -> CrisperWhisperModel:
     from crisperwhisper import CrisperWhisperModel
 
     compute_type = compute_type_for(device)

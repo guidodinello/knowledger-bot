@@ -44,7 +44,7 @@ class FakeMessage:
         parse_mode: str | None = None,
         reply_markup: InlineKeyboardMarkup | None = None,
         **kwargs: Any,
-    ) -> "FakeMessage":
+    ) -> FakeMessage:
         self.replies.append(text)
         self.markups.append(reply_markup)
         # Handlers now send one status message and edit it in place, so reply_text must

@@ -60,7 +60,7 @@ UPLOAD_DELAY = timedelta(hours=24)  # wait for YouTube's polished captions to re
 GIVE_UP_AFTER = timedelta(hours=72)  # measured from first detection, not publish time
 
 
-def _video_subject(video: "PendingVideo") -> str:
+def _video_subject(video: PendingVideo) -> str:
     """Every notification about a pending video names it the same way."""
     return subject(video.title, video.channel_name, video.video_id)
 
@@ -113,7 +113,7 @@ class PollerState:
     auth_error_notified: bool = False  # in-memory only; not persisted to disk
 
     @classmethod
-    def load(cls, path: Path) -> "PollerState":
+    def load(cls, path: Path) -> PollerState:
         """Load state. A missing file is a valid first-run/empty state. A corrupt or
         unreadable existing file fails closed (raises) instead of silently resetting —
         that would re-run baseline seeding for every channel and re-detect every

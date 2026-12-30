@@ -495,7 +495,7 @@ async def _project_names(context: CustomContext) -> dict[str, str]:
     projects: list[Project] | None
     try:
         projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-    except (AuthError, RequestException):
+    except AuthError, RequestException:
         logger.warning("Could not load the live project list for display", exc_info=True)
         try:
             projects = load_persisted_projects(context.bot_data["config"].storage.data_dir)
@@ -894,7 +894,7 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
             url,
             context.bot_data["config"].transcript.proxy,
         )
-    except (RequestException, ValueError):
+    except RequestException, ValueError:
         logger.exception("Failed to fetch metadata for %s", url)
         await status.edit_text(
             "Couldn't read that video's details. It may be private, deleted or "
