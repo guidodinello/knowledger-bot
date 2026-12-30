@@ -25,6 +25,7 @@ petition_queue.json
 upload_history.json
 channels.json
 /data/
+/running
 *.tmp
 
 *.png

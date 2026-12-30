@@ -112,13 +112,13 @@ class World:
 
     @property
     def queue(self) -> Queue:
-        return Queue(path=self.tmp_path / "queue.json")
+        return Queue(path=self.config.storage.queue_file)
 
 
 class PollerLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.state = PollerState(path=world.tmp_path / "state.json")
+        self.state = PollerState(path=world.config.storage.poller_state_file)
         self.poller = TranscriptPoller(
             app=cast(Application, world.app),
             config=world.config,
@@ -159,7 +159,7 @@ class PollerLoop:
 class BlockedListLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.store = PendingTranscriptStore(path=world.tmp_path / "pending.json")
+        self.store = PendingTranscriptStore(path=world.config.storage.pending_transcripts_file)
 
     def put(
         self,

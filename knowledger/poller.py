@@ -812,7 +812,7 @@ async def run_poller(app: Application, config: Config) -> None:
     reported: ReportedFailures = app.bot_data["reported_failures"]
 
     config.storage.data_dir.mkdir(parents=True, exist_ok=True)
-    state_path = config.storage.data_dir / "poller_state.json"
+    state_path = config.storage.poller_state_file
     state = PollerState.load(state_path)
 
     # Startup stays fail-closed on a corrupt watch list — that's a configuration error,

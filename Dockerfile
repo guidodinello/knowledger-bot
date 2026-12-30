@@ -45,9 +45,8 @@ ENV DATA_DIR=/app/data
 # The account the runtime stage drops to. Nothing here needs root: the HTTP token endpoint
 # binds 8080, above the privileged range.
 #
-# Writes are not confined to DATA_DIR: logs/knowledger_<date>.log and its rotations
-# (config.py) are CWD-relative and land in /app itself. That is why the chown below covers
-# all of /app rather than DATA_DIR alone.
+# The bot writes only to DATA_DIR, logs included, unless LOG_FILE points somewhere else. The
+# chown below covers all of /app so that a relative LOG_FILE keeps working.
 #
 # The uid/gid is pinned to 1001 to match the `ubuntu` account on the deployment host,
 # because DATA_DIR is bind-mounted out of that user's home. The match is not cosmetic:

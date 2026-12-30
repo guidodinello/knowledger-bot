@@ -89,9 +89,9 @@ class Chatting:
         self.handler = handler
         self.query = FakeQuery(data)
         self.config = _config(tmp_path)
-        self.store = PendingTranscriptStore(path=tmp_path / "pending_transcripts.json")
+        self.store = PendingTranscriptStore(path=self.config.storage.pending_transcripts_file)
         self.reported = ReportedFailures()
-        self.queue = Queue(path=tmp_path / "petition_queue.json")
+        self.queue = Queue(path=self.config.storage.queue_file)
         self.context = SimpleNamespace(
             bot_data={
                 "config": self.config,
@@ -314,11 +314,12 @@ def test_inqueue_with_a_corrupt_queue_file_is_logged_and_answered(
     sent: list[tuple[int, str]],
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    app = build_application(_config(tmp_path))
+    config = _config(tmp_path)
+    app = build_application(config)
     # What Application.initialize() would set, minus its request to Telegram.
     app._initialized = True
     app.bot._bot_user = User(id=9, first_name="Bot", is_bot=True, username="bot")
-    (tmp_path / "petition_queue.json").write_text("not json")
+    config.storage.queue_file.write_text("not json")
 
     asyncio.run(app.process_update(_inqueue_update(app, 1)))
 
