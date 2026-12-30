@@ -125,6 +125,9 @@ class PollerState:
     pending: list[PendingVideo] = field(default_factory=list)
     baseline_seeded: set[str] = field(default_factory=set)  # channel_ids already baseline-seeded
     auth_error_notified: bool = False  # in-memory only; not persisted to disk
+    # Channel ids that channels.json may still have although the loaded list doesn't show
+    # them: the file was refused, and they haven't been in a usable one since. In memory only.
+    in_doubt: set[str] = field(default_factory=set)
 
     @classmethod
     def load(cls, path: Path) -> PollerState:
@@ -433,20 +436,12 @@ class SyncedChannels:
     is_from_file: bool  # False if the file is missing or refused, so the old list was kept
     refused: RefusedList | None = None
 
-    @property
-    def is_complete(self) -> bool:
-        """Whether a channel id that isn't here is really not watched any more. A channel
-        whose id is still being looked up could be the one it belongs to."""
-        return self.is_from_file and all(ch.channel_id for ch in self.channels)
-
 
 async def sync_channels(
     path: Path,
     state: PollerState,
     proxy: ProxyConfig | None,
     current: list[Channel],
-    *,
-    in_doubt: bool = False,
 ) -> SyncedChannels:
     """Load the watch list, backfill any missing `channel_id`, and baseline-seed channels
     that have never been seeded. This is the poller's startup sequence, re-run at the top
@@ -457,10 +452,7 @@ async def sync_channels(
     An unusable watch list (missing file, corrupt JSON, a bad row) keeps `current` instead
     of clearing it: losing the file is a reason to keep watching what we already loaded, not
     to silently stop watching everything. A file that legitimately parses to an empty
-    list *does* clear the watch list — that's an edit, not a failure.
-
-    `in_doubt` means that the file was refused and no complete list has been read since, so
-    a channel that isn't in the list may still be watched."""
+    list *does* clear the watch list — that's an edit, not a failure."""
     if not path.exists():
         if current:
             logger.warning("Channels file %s disappeared; keeping the loaded channels", path)
@@ -474,7 +466,6 @@ async def sync_channels(
         refused = RefusedList(e.rows if isinstance(e, BadRowsError) else ())
 
     await asyncio.to_thread(_resolve_missing_ids, channels, path, proxy)
-    synced = SyncedChannels(channels, is_from_file=refused is None, refused=refused)
 
     # Drop seeded-markers for channels no longer watched. Removing a channel by hand and
     # re-adding it later is the documented flow (there is no /unsubscribe), and a stale
@@ -482,11 +473,17 @@ async def sync_channels(
     # The marker of a channel left out by a bad row has to stay: seeding it again once the
     # row is fixed would mark what it posted meanwhile as seen.
     watched = {ch.channel_id for ch in channels if ch.channel_id}
-    keeps_markers = in_doubt and not synced.is_complete
-    pruned = set() if keeps_markers else state.baseline_seeded - watched
+    if refused is not None:
+        # The markers are the channels of the last usable list: any other lost its marker.
+        state.in_doubt |= state.baseline_seeded
+    elif all(ch.channel_id for ch in channels):
+        state.in_doubt.clear()
+    else:  # a channel whose id is still being looked up could be one of those in doubt
+        state.in_doubt -= watched
+    pruned = state.baseline_seeded - watched - state.in_doubt
     if pruned:
         logger.info("Dropping baseline markers for %d unwatched channels", len(pruned))
-        state.baseline_seeded &= watched
+        state.baseline_seeded -= pruned
 
     unseeded = [
         ch for ch in channels if ch.channel_id and ch.channel_id not in state.baseline_seeded
@@ -496,7 +493,7 @@ async def sync_channels(
     # A prune alone changes state without producing anything to seed — still persist it.
     if unseeded or pruned:
         state.save()
-    return synced
+    return SyncedChannels(channels, is_from_file=refused is None, refused=refused)
 
 
 def _resolve_project(client: ClaudeClient, name_or_uuid: str) -> Project | None:
@@ -610,8 +607,6 @@ class TranscriptPoller:
         self._new_failures: list[NewFailure] = []  # to report at the end of this check
         # The bot started without the bad rows of channels.json, and the file still has some.
         self._rows_left_out = rows_left_out
-        # See sync_channels().
-        self._list_in_doubt = rows_left_out
         self._refused_list: RefusedList | None = None  # as of the last check
         # When YouTube last refused to play each pending video. In memory only.
         self._last_unplayable: dict[str, datetime] = {}
@@ -788,10 +783,6 @@ class TranscriptPoller:
         if synced.is_from_file:
             self._rows_left_out = False
             self._reported.discard_check_problem(CheckProblem.LIST_REFUSED)
-        if synced.refused is not None:
-            self._list_in_doubt = True
-        elif synced.is_complete:
-            self._list_in_doubt = False
 
     async def _report_check_problem(
         self,
@@ -836,7 +827,6 @@ class TranscriptPoller:
             self._state,
             self._config.transcript.proxy,
             self._channels,
-            in_doubt=self._list_in_doubt,
         )
         self._use_channels(synced)
 
@@ -920,10 +910,18 @@ class TranscriptPoller:
                 if now - datetime.fromisoformat(video.published) < UPLOAD_DELAY:
                     settled.append(video)
                     continue
-                if self._list_in_doubt and video.channel_id not in channel_project_setting:
-                    # Its channel may only be missing because of a bad row, and the default
-                    # project may not be the one it uses.
-                    logger.info("%s waits until channels.json is fixed", video.video_id)
+                if (
+                    video.channel_id in self._state.in_doubt
+                    and video.channel_id not in channel_project_setting
+                ):
+                    # The default project may not be the one its channel uses.
+                    logger.info(
+                        "%s waits, its channel isn't in the list and may still be watched: %s",
+                        video.video_id,
+                        "a channel's id hasn't been found yet"
+                        if self._refused_list is None
+                        else "channels.json can't be used as it is",
+                    )
                     settled.append(video)
                     continue
                 # A pending video whose channel has since been removed from channels.json
@@ -938,7 +936,7 @@ class TranscriptPoller:
                     continue
                 result = await self._process_video(project, video, now)
             except PersistenceError:
-                raise  # fatal: see run()
+                raise  # fatal: see _check()
             except Exception:
                 logger.exception("Could not process %s; will retry", video.video_id)
                 reason = FailureReason.PROCESSING_CRASHED
@@ -1003,7 +1001,6 @@ async def run_poller(app: Application, config: Config) -> None:
         state,
         config.transcript.proxy,
         channels,
-        in_doubt=bool(bad_rows),
     )
     if not synced.channels:
         # Not fatal any more: every tick re-reads the file, so a watch list that is

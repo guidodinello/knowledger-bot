@@ -346,8 +346,12 @@ def test_nothing_is_lost_from_the_channel_left_out_once_its_row_is_fixed(world: 
     }
 
 
-def test_nothing_is_lost_when_the_fix_leaves_the_id_to_be_looked_up(world: World) -> None:
+def test_nothing_is_lost_when_the_fix_leaves_the_id_to_be_looked_up(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """The easy fix for a wrong channel_id is to remove it, and looking it up can fail."""
+    caplog.set_level("INFO")
     world.write_channels(GOOD, OTHER | {"channel_id": 5})
     _leave_a_video_waiting(world)
 
@@ -364,6 +368,9 @@ def test_nothing_is_lost_when_the_fix_leaves_the_id_to_be_looked_up(world: World
         "default-id": ["from-good"],
         "reviews-id": ["waiting", "meanwhile"],
     }
+    waits = [r.getMessage() for r in caplog.records if "waiting waits" in r.getMessage()]
+    assert "channels.json can't be used" in waits[0]
+    assert "a channel's id hasn't been found yet" in waits[-1]
 
 
 def test_nothing_is_lost_when_a_running_bot_gets_the_same_fix(world: World) -> None:
@@ -393,6 +400,122 @@ def test_a_deleted_file_does_not_count_as_fixed(world: World) -> None:
     world.run(world.channels_file.unlink, lambda: world.write_channels(GOOD, OTHER))
 
     assert world.claude.saved == {"default-id": ["from-good"], "reviews-id": ["waiting"]}
+
+
+@pytest.mark.parametrize(
+    "restored",
+    [json.dumps([GOOD, WRONG_PROJECT]), "[oops"],
+    ids=["bad-row", "not-json"],
+)
+def test_nothing_is_lost_when_a_file_missing_at_startup_comes_back_unusable(
+    world: World,
+    restored: str,
+) -> None:
+    world.already_watching("UC-good", "UC-other")
+
+    def fix() -> None:
+        world.published = {"UC-good": ["from-good"], "UC-other": ["from-other"]}
+        world.write_channels(GOOD, OTHER)
+
+    world.run(lambda: world.channels_file.write_text(restored), fix)
+
+    assert world.claude.saved == {"default-id": ["from-good"], "reviews-id": ["from-other"]}
+
+
+UNKNOWN_HANDLE = {"handle": "@typo", "name": "Typo"}  # its id is never found
+
+
+def test_unsubscribing_works_as_usual_while_another_id_is_never_found(world: World) -> None:
+    world.write_channels(GOOD, WRONG_PROJECT, UNKNOWN_HANDLE)
+    world.already_watching("UC-good", "UC-other")
+    world.published = {"UC-other": []}
+
+    def unsubscribe() -> None:
+        state = PollerState.load(world.config.storage.poller_state_file)
+        assert state.baseline_seeded == {"UC-good", "UC-other"}
+        remove_subscription(world.channels_file, "UC-other")
+
+    def subscribe_again() -> None:
+        world.published["UC-other"].append("while-unwatched")
+        add_subscription(world.channels_file, ResolvedChannel("@other", "Other", "UC-other"), None)
+
+    def publish() -> None:
+        world.published["UC-other"].append("after")
+
+    world.run(
+        lambda: world.write_channels(GOOD, OTHER, UNKNOWN_HANDLE),
+        unsubscribe,
+        subscribe_again,
+        publish,
+    )
+
+    assert world.claude.saved == {"default-id": ["after"], "reviews-id": []}
+
+
+def test_a_waiting_video_of_an_unsubscribed_channel_is_saved_while_another_id_is_never_found(
+    world: World,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level("INFO")
+    world.write_channels(GOOD, WRONG_PROJECT, UNKNOWN_HANDLE)
+    _leave_a_video_waiting(world)
+    # A project that can't be found, so that the video is still waiting after the fix.
+    fixed = OTHER | {"project": "No such project"}
+
+    world.run(
+        lambda: world.write_channels(GOOD, fixed, UNKNOWN_HANDLE),
+        lambda: remove_subscription(world.channels_file, "UC-other"),
+    )
+
+    assert world.claude.saved == {"default-id": ["from-good", "waiting"], "reviews-id": []}
+    [reason] = [r.getMessage() for r in caplog.records if "waiting waits" in r.getMessage()]
+    assert "channels.json can't be used" in reason
+
+
+def test_unsubscribing_one_channel_loses_nothing_from_another_still_in_doubt(
+    world: World,
+) -> None:
+    world.write_channels(GOOD, OTHER | {"channel_id": 5})
+    _leave_a_video_waiting(world)
+
+    def youtube_answers() -> None:
+        world.published["UC-other"].append("meanwhile")
+        world.channel_ids = {"@other": "UC-other"}
+
+    world.run(
+        lambda: world.write_channels(GOOD, OTHER | {"channel_id": None}),
+        lambda: remove_subscription(world.channels_file, "UC-good"),
+        youtube_answers,
+    )
+
+    assert world.claude.saved == {
+        "default-id": ["from-good"],
+        "reviews-id": ["waiting", "meanwhile"],
+    }
+
+
+def test_a_video_already_left_by_an_unsubscribed_channel_ignores_a_later_bad_edit(
+    world: World,
+) -> None:
+    world.write_channels(GOOD, OTHER)
+    _leave_a_video_waiting(world)
+    world.claude.listing_error = RuntimeError("claude.ai is down")
+
+    def bad_edit() -> None:
+        world.claude.listing_error = None
+        world.write_channels(GOOD, WRONG_PROJECT)
+
+    world.run(lambda: remove_subscription(world.channels_file, "UC-other"), bad_edit)
+
+    assert world.claude.saved == {"default-id": ["waiting", "from-good"], "reviews-id": []}
+
+
+def test_a_deleted_file_that_comes_back_the_same_is_not_reported_again(world: World) -> None:
+    world.write_channels(GOOD, WRONG_PROJECT)
+
+    world.run(world.channels_file.unlink, lambda: world.write_channels(GOOD, WRONG_PROJECT))
+
+    assert len(world.messages("channels.json")) == 1
 
 
 def test_a_second_bad_edit_after_such_a_start_still_says_channels_are_missing(
