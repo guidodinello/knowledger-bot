@@ -110,9 +110,16 @@ class PendingUpload(TypedDict):
     video_title: str  # the real title; file_name is the derived doc name, not user-facing
 
 
-CustomContext = CallbackContext[Any, dict, dict, BotData]
+CustomContext = CallbackContext[Any, dict[Any, Any], dict[Any, Any], BotData]
 # What build_application() returns. With a bare Application, bot_data accepts any key.
-BotApp = Application[ExtBot[None], CustomContext, dict, dict, BotData, JobQueue[Any]]
+BotApp = Application[
+    ExtBot[None],
+    CustomContext,
+    dict[Any, Any],
+    dict[Any, Any],
+    BotData,
+    JobQueue[Any],
+]
 
 YOUTUBE_URL_PATTERN = r"https?://(?:(?:www|m)\.)?(?:youtube\.com/(?:watch|shorts/)|youtu\.be/)\S+"
 

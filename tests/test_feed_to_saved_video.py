@@ -1,7 +1,8 @@
 """From a channel's feed to a saved document, as the deployed bot does it.
 
 Each test reads the config from environment variables with `load_config()` and runs the real
-`main_async()`. Only the network is faked: claude.ai, YouTube and Telegram. The channels,
+`main_async()`. claude.ai, YouTube and Telegram are faked at the HTTP level. Also replaced:
+`load_dotenv`, the weekly recap's schedule and the wait between feed retries. The channels,
 feeds and captions are made up.
 """
 
@@ -157,7 +158,8 @@ def network(monkeypatch: pytest.MonkeyPatch, claude_http: FakeClaudeHttp) -> Net
             "POST", _docs_path(project["uuid"]), http_response(HTTPStatus.CREATED, {})
         )
 
-    # claude.ai and YouTube are both reached through curl_cffi.
+    # claude.ai, the feeds and the channel pages go through curl_cffi, transcripts through
+    # requests.
     claude_request = Session.request
 
     def curl_request(session: Session, method: str, url: str, **options: object) -> Response:
@@ -252,11 +254,12 @@ _ERROR_500 = (HTTPStatus.INTERNAL_SERVER_ERROR, "")
 
 # The bot reads a feed once when it starts and then at each check, on separate code paths.
 @pytest.mark.parametrize(
-    "broken_feed",
+    ("broken_feed", "startup_reads"),
     [
-        [_feed(), _ERROR_500],
-        [_feed(), (HTTPStatus.OK, "<html>not a feed")],
-        [_ERROR_500],
+        ([_feed(), _ERROR_500], 1),
+        ([_feed(), (HTTPStatus.OK, "<html>not a feed")], 1),
+        # A 500 is asked again before the bot gives up on it.
+        ([_ERROR_500], poller.DIRECT_FETCH_ATTEMPTS),
     ],
     ids=["error-500", "not-xml", "down-since-startup"],
 )
@@ -265,6 +268,7 @@ def test_failing_first_channel_does_not_stop_the_second(
     network: Network,
     monkeypatch: pytest.MonkeyPatch,
     broken_feed: list[tuple[HTTPStatus, str]],
+    startup_reads: int,
 ) -> None:
     monkeypatch.setattr(poller, "RETRY_DELAY_SECONDS", 0)
     new = Video.made_up("new-video", "A made-up video", timedelta(days=2))
@@ -278,7 +282,7 @@ def test_failing_first_channel_does_not_stop_the_second(
 
     _run_bot(tmp_path, network, network.saved, AUTO_TRANSCRIPT_PROJECT="Reviews")
 
-    assert network.youtube.feed_reads.count(OTHER_CHANNEL_ID) > 1
+    assert network.youtube.feed_reads.count(OTHER_CHANNEL_ID) > startup_reads
     [(_url, doc)] = network.uploads()
     assert doc == {
         "file_name": f"Youtube - Made Up Channel - A made-up video - {new.published[:10]}",
