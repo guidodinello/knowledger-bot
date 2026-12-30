@@ -58,8 +58,8 @@ class FailureReason(Enum):
     UNEXPECTED = auto()
     BAD_COOKIES = auto()
     BAD_PROXY = auto()
-    # Never raised here: the transcript arrived, and a caller's next step crashed.
-    SAVE_CRASHED = auto()
+    # Never raised here: a retry loop's catch-all, for a crash before or after the fetch.
+    PROCESSING_CRASHED = auto()
 
 
 # Reasons that stop every video, not just the one being fetched.
@@ -78,7 +78,7 @@ EXPLANATIONS = {
         "I can't fetch any transcript: my YouTube cookies file is missing or can't be read"
     ),
     FailureReason.BAD_PROXY: "I can't fetch any transcript: my proxy address can't be used",
-    FailureReason.SAVE_CRASHED: "Something unexpected went wrong while saving the transcript",
+    FailureReason.PROCESSING_CRASHED: "Something unexpected went wrong with this video",
 }
 
 

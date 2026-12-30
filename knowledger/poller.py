@@ -482,7 +482,8 @@ class TranscriptPoller:
 
     def _note_failure(self, video: PendingVideo, reason: FailureReason, explanation: str) -> None:
         """Queue the failure for this check's message, unless the user already knows."""
-        # Marked before anything is awaited, so the blocked list can't report it as well.
+        # A setup reason is shared with the blocked list, which could report it too if the
+        # mark waited until the message is sent.
         if self._reported.add(_listed(video), reason):
             self._new_failures.append(
                 NewFailure(_listed(video), _video_subject(video), reason, explanation),
@@ -642,7 +643,7 @@ class TranscriptPoller:
                         "It stays queued and keeps retrying; check the logs if it "
                         "doesn't clear.",
                     )
-                self._reported.discard(_listed(video), FailureReason.SAVE_CRASHED)
+                self._reported.discard(_listed(video), FailureReason.PROCESSING_CRASHED)
                 return replace(video, upload_attempts=attempts)
 
     async def _tick(self) -> None:
@@ -751,7 +752,7 @@ class TranscriptPoller:
                 raise  # fatal: see run()
             except Exception:
                 logger.exception("Could not process %s; will retry", video.video_id)
-                reason = FailureReason.SAVE_CRASHED
+                reason = FailureReason.PROCESSING_CRASHED
                 self._note_failure(video, reason, EXPLANATIONS[reason])
                 result = video
             if result is not None:

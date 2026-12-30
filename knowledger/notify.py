@@ -97,13 +97,13 @@ class ReportedFailures:
         self._marks = {mark for mark in self._marks if mark[1] not in SETUP_REASONS}
 
     def fetch_works(self, video: ListedVideo) -> None:
-        """Keeps SAVE_CRASHED: a save that crashes at every check has a fetch that works
-        at every check."""
+        """Keeps PROCESSING_CRASHED: when the step after the fetch crashes at every check,
+        the fetch works at every check."""
         self.setup_works()
         self._marks = {
             mark
             for mark in self._marks
-            if mark[0] != video or mark[1] is FailureReason.SAVE_CRASHED
+            if mark[0] != video or mark[1] is FailureReason.PROCESSING_CRASHED
         }
 
     def forget(self, video: ListedVideo) -> None:

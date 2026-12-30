@@ -86,7 +86,7 @@ class FakeClaudeClient:
         self.saved.append(content)
 
 
-@dataclass
+@dataclass(slots=True)
 class World:
     tmp_path: Path
     app: FakeApp = field(default_factory=FakeApp)
@@ -304,7 +304,7 @@ def test_crash_while_saving_is_reported_once_and_skips_nobody(world: World, loop
 
     assert world.client.saved == ["text of good"]
     assert loop.waiting == ["bad"]
-    assert len([t for t in world.app.bot.texts if "while saving" in t]) == 1
+    assert len([t for t in world.app.bot.texts if "went wrong with this video" in t]) == 1
 
 
 def test_report_that_never_arrived_is_sent_again(world: World, loop: Loop) -> None:
@@ -470,7 +470,10 @@ def test_unreadable_publish_date_does_not_stop_the_others(
 
     assert world.client.saved == ["text of good"]
     assert poller.waiting == ["bad"]
-    assert len([t for t in world.app.bot.texts if "Title bad" in t]) == 1
+    about_the_bad_one = [t for t in world.app.bot.texts if "Title bad" in t]
+    assert len(about_the_bad_one) == 1
+    # Its transcript was never fetched, so the message can't say that saving it failed.
+    assert "went wrong with this video" in about_the_bad_one[0]
 
 
 # --- The blocked list ----------------------------------------------------------------

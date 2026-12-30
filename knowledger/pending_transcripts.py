@@ -394,7 +394,7 @@ async def _drain_one(
                 step,
                 error,
             )
-            reported.discard(entry.listed, FailureReason.SAVE_CRASHED)
+            reported.discard(entry.listed, FailureReason.PROCESSING_CRASHED)
     return None
 
 
@@ -427,13 +427,14 @@ async def drain_pending_transcripts(
             raise  # fatal: see run_pending_transcript_retrier
         except Exception:
             logger.exception("Could not process pending transcript %s; will retry", entry.video_id)
-            reason = FailureReason.SAVE_CRASHED
+            reason = FailureReason.PROCESSING_CRASHED
             explanation = EXPLANATIONS[reason]
         else:
             if error is None:
                 continue
             reason, explanation = error.reason, error.explanation
-        # Marked before anything is awaited, so the poller can't report it as well.
+        # A setup reason is shared with the poller, which could report it too if the mark
+        # waited until the message is sent.
         if reported.add(entry.listed, reason):
             new_failures[entry.chat_id].append(
                 NewFailure(entry.listed, entry.subject_line, reason, explanation),

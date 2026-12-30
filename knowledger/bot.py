@@ -66,6 +66,7 @@ from .telegram_format import (
     video_link,
 )
 from .transcript import (
+    SETUP_REASONS,
     UNPLAYABLE_GIVE_UP_AFTER,
     TranscriptError,
     TranscriptUnavailable,
@@ -945,12 +946,12 @@ async def _queue_for_retry(
     context: CustomContext,
     entry: PendingTranscript,
     error: TranscriptError,
-    headline: str,
+    project_name: str,
 ) -> None:
     """Put a video whose transcript can't be fetched now in the blocked list, and say why."""
     explanation = esc(error.explanation)
     try:
-        context.bot_data["pending_transcripts"].add(entry)
+        is_new = context.bot_data["pending_transcripts"].add(entry)
     except PersistenceError:
         logger.exception("Failed to persist pending transcript for %s", entry.file_name)
         await query.edit_message_text(
@@ -959,23 +960,33 @@ async def _queue_for_retry(
             parse_mode=PARSE_MODE,
         )
         return
-    how_long = (
-        f" for up to {fmt_days(UNPLAYABLE_GIVE_UP_AFTER)}"
-        if isinstance(error, TranscriptUnplayable)
-        else ""
-    )
-    # This message is the report, so the retrier doesn't need to send its own.
+    queued = "queued" if is_new else "already queued"
+    headline = queued.capitalize() if entry.overwrite_doc_uuid is None else f"Overwrite {queued}"
+    if not is_new:
+        # The waiting entry keeps its date, so its time limit isn't a full one from now.
+        next_steps = "I'm still trying."
+    elif isinstance(error, TranscriptUnplayable):
+        limit = fmt_days(UNPLAYABLE_GIVE_UP_AFTER)
+        next_steps = f"I'll keep trying for up to {limit} and tell you how it ends."
+    else:
+        next_steps = "I'll keep retrying and confirm when it lands."
+
+    # This message is the report, so the retrier doesn't need to send its own. That isn't so
+    # when others have to hear it too: everyone for a setup problem, and maybe another chat
+    # for an entry that was already waiting.
     reported = context.bot_data["reported_failures"]
-    is_news = reported.add(entry.listed, error.reason)
+    is_the_report = is_new and error.reason not in SETUP_REASONS
+    if is_the_report:
+        reported.add(entry.listed, error.reason)
     try:
         await query.edit_message_text(
-            f"⏳ {headline}\n{entry.subject_line}\n\n{explanation}. "
-            f"I'll keep retrying{how_long} and confirm when it lands.",
+            f"⏳ {headline} for {bold(project_name)}\n{entry.subject_line}\n\n"
+            f"{explanation}. {next_steps}",
             parse_mode=PARSE_MODE,
             link_preview_options=NO_PREVIEW,
         )
     except Exception:
-        if is_news:
+        if is_the_report:
             reported.discard(entry.listed, error.reason)
         raise
 
@@ -1131,7 +1142,7 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             queued_at=datetime.now(UTC).isoformat(),
             channel_name=metadata.channel_name,
         )
-        await _queue_for_retry(query, context, entry, e, f"Queued for {bold(project_name)}")
+        await _queue_for_retry(query, context, entry, e, project_name)
         return
 
     logger.info("Uploading %s to project %s", file_name, project_id)
@@ -1282,7 +1293,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             context,
             entry,
             e,
-            f"Overwrite queued for {bold(project_name)}",
+            project_name,
         )
         return
 

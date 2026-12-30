@@ -76,7 +76,7 @@ class FakeClaudeClient:
 def _config(tmp_path: Path) -> Config:
     return Config(
         logger=LoggerConfig(),
-        telegram=TelegramSettings(bot_token="1:x", allowed_user_ids=frozenset({1})),
+        telegram=TelegramSettings(bot_token="1:x", allowed_user_ids=frozenset({1, 2})),
         claude=ClaudeSettings(session_token="x"),
         storage=StorageSettings(data_dir=tmp_path),
     )
@@ -117,12 +117,12 @@ class Chatting:
             },
         )
 
-    def ask(self) -> str:
+    def ask(self, chat_id: int = 1) -> str:
         update = SimpleNamespace(
             message=None,
             callback_query=self.query,
             effective_user=SimpleNamespace(id=1),
-            effective_chat=SimpleNamespace(id=1),
+            effective_chat=SimpleNamespace(id=chat_id),
         )
         asyncio.run(self.handler(cast(Update, update), cast(CustomContext, self.context)))
         return self.query.edits[-1]
@@ -187,10 +187,9 @@ def test_final_answer_is_explained_and_not_queued(
     [
         (TranscriptTransportError("v1"), "YouTube blocked the transcript request"),
         (TranscriptUnexpectedError("v1"), "Something unexpected went wrong"),
-        (TranscriptSetupError("v1", FailureReason.BAD_COOKIES), "my YouTube cookies file"),
         (TranscriptUnplayable("v1", "Only in <there>"), "Only in &lt;there&gt;"),
     ],
-    ids=["temporary", "unexpected", "setup", "unplayable"],
+    ids=["temporary", "unexpected", "unplayable"],
 )
 def test_retryable_failure_is_queued_explained_and_not_repeated(
     chatting: Chatting,
@@ -204,10 +203,54 @@ def test_retryable_failure_is_queued_explained_and_not_repeated(
 
     assert "ueued for <b>Investments</b>" in answer
     assert expected in answer
-    assert "I'll keep retrying" in answer
-    assert ("for up to 14 days" in answer) == isinstance(error, TranscriptUnplayable)
+    if isinstance(error, TranscriptUnplayable):
+        # It may never become available, so no promise that it will land.
+        assert "I'll keep trying for up to 14 days and tell you how it ends." in answer
+    else:
+        assert "I'll keep retrying and confirm when it lands." in answer
     assert [e.video_id for e in chatting.store.load()] == ["v1"]
     assert chatting.retry() == []
+
+
+def test_setup_problem_found_in_a_chat_is_still_announced_to_everyone(
+    chatting: Chatting,
+    fetch_fails,
+) -> None:
+    """It stops every video, and only the chat that asked has heard about it."""
+    fetch_fails(TranscriptSetupError("v1", FailureReason.BAD_COOKIES))
+
+    assert "my YouTube cookies file" in chatting.ask()
+
+    assert [chat_id for chat_id, _ in chatting.retry()] == [1, 2]
+    assert chatting.retry() == []
+
+
+def test_request_already_waiting_says_so_and_promises_no_new_time_limit(
+    chatting: Chatting,
+    fetch_fails,
+) -> None:
+    fetch_fails(TranscriptUnplayable("v1", "This video is private"))
+    chatting.ask()
+    before = chatting.store.load()
+
+    answer = chatting.ask()
+
+    assert "lready queued for <b>Investments</b>" in answer  # "Already" or "Overwrite already"
+    assert "This video is private" in answer
+    assert "14 days" not in answer
+    assert chatting.store.load() == before
+
+
+def test_answer_in_one_chat_does_not_hide_the_failure_from_the_chat_that_is_waiting(
+    chatting: Chatting,
+    fetch_fails,
+) -> None:
+    fetch_fails(TranscriptTransportError("v1"))
+    chatting.ask(chat_id=1)
+    fetch_fails(TranscriptUnplayable("v1", "This video is private"))
+    chatting.ask(chat_id=2)
+
+    assert [chat_id for chat_id, _ in chatting.retry()] == [1]
 
 
 def test_explanation_that_never_arrived_is_left_to_the_retrier(
