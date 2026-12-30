@@ -156,8 +156,9 @@ def test_check_token_reports_a_dead_token_only_when_claude_refuses_it(
 
 
 def test_check_token_lets_programming_errors_surface(claude_http: FakeClaudeHttp) -> None:
-    """Only transport failures mean UNKNOWN. A defect in the request path must propagate
-    rather than be laundered into a 503 that reads as "Claude was unreachable"."""
+    """UNKNOWN is for a Cloudflare block, a failed request or a body that isn't JSON (any
+    ValueError). Any other exception is a defect, and must propagate rather than become a
+    503 that reads as "Claude was unreachable"."""
     claude_http.reply("GET", "/organizations", AttributeError("typo in the request path"))
 
     with pytest.raises(AttributeError, match="typo in the request path"):

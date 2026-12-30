@@ -174,8 +174,9 @@ class ClaudeClient:
             with self._api(org_id) as api:
                 api.docs.create(project_id, content, file_name)
         except UploadError as e:
-            # claude.ai accepted the request but the answer was odd, so the doc is probably
-            # there. Failing here would make the queue upload it a second time.
+            # A 2xx, so the doc is probably there. No caller handles UploadError: raised, it
+            # would leave the queue entry in_flight until a restart. The trade-off is that a
+            # 2xx that didn't create the doc is reported as saved.
             logger.warning("Counting the upload as done: %s", e)
         except HTTPError as e:
             body = e.response.text if e.response is not None else ""
