@@ -1,10 +1,41 @@
 import asyncio
+import logging
+import re
 import signal
+import sys
+
+from logger import TELEGRAM_BOT_TOKEN, get_logger, init_logging
 
 from knowledger.bot import build_application
 from knowledger.config import Config, load_config
-from knowledger.logger import get_logger, init_logging
 from knowledger.pending_transcripts import run_pending_transcript_retrier
+
+# By shape, not by value: /update-token replaces the token while the bot runs.
+_CLAUDE_SESSION_TOKEN = re.compile(r"sk-ant-[A-Za-z0-9_-]+")
+
+
+def _log_uncaught(exc_type, exc, traceback) -> None:
+    get_logger(__name__).critical("Uncaught exception", exc_info=(exc_type, exc, traceback))
+
+
+def _setup_logging(config: Config) -> None:
+    redact = [TELEGRAM_BOT_TOKEN, _CLAUDE_SESSION_TOKEN]
+    # An empty pattern would match everywhere, and init_logging rejects it.
+    if config.token_server.secret:
+        redact.append(re.compile(re.escape(config.token_server.secret)))
+    init_logging(
+        log_file=config.logger.file,
+        level=config.logger.level,
+        console_time=True,
+        redact=redact,
+    )
+    # The bot polls with getUpdates, so drop those request lines.
+    logging.getLogger("httpx").addFilter(
+        lambda r: r.levelno != logging.INFO or "getUpdates" not in r.getMessage(),
+    )
+    # Python prints an uncaught exception itself, unredacted, and PTB puts the token in
+    # the message of the InvalidToken it raises for a rejected one.
+    sys.excepthook = _log_uncaught
 
 
 async def _run_polling(app) -> None:
@@ -76,7 +107,7 @@ async def main_async(config: Config) -> None:
 
 def main() -> None:
     config = load_config()
-    init_logging(file=config.logger.file, level=config.logger.level)
+    _setup_logging(config)
     asyncio.run(main_async(config))
 
 

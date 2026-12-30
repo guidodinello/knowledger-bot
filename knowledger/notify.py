@@ -1,7 +1,7 @@
+from logger import get_logger
 from telegram.ext import Application
 
 from .config import Config
-from .logger import get_logger
 from .telegram_format import NO_PREVIEW, PARSE_MODE, cap_message, cap_plain_message
 
 logger = get_logger(__name__)

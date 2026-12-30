@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import requests
+from logger import get_logger
 from youtube_transcript_api import (
     NoTranscriptFound,
     Transcript,
@@ -15,7 +16,6 @@ from youtube_transcript_api._errors import RequestBlocked
 from youtube_transcript_api.proxies import GenericProxyConfig
 
 from .config import ProxyConfig
-from .logger import get_logger
 
 logger = get_logger(__name__)
 

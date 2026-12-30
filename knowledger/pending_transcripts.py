@@ -19,12 +19,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
+from logger import get_logger
 from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
 from .history import UploadRecord, record_upload
-from .logger import get_logger
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
 from .telegram_format import NO_PREVIEW, PARSE_MODE, subject

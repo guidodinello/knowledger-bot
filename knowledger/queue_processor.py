@@ -9,12 +9,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 
 from curl_cffi.requests.exceptions import RequestException
+from logger import get_logger
 from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
 from .history import UploadRecord, record_upload
-from .logger import get_logger
 from .notify import notify
 from .queue import Queue, QueueEntry
 from .telegram_format import NO_PREVIEW, PARSE_MODE, cap_message, subject

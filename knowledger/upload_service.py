@@ -15,10 +15,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
+from logger import get_logger
 
 from .claude_client import AuthError, ClaudeClient, Doc
 from .history import find_upload
-from .logger import get_logger
 
 logger = get_logger(__name__)
 

@@ -5,9 +5,9 @@ from pathlib import Path
 from typing import cast
 
 from dotenv import load_dotenv
+from logger import LogLevel, get_logger
 
 from .claude_client import Project
-from .logger import get_logger
 from .persistence import CorruptDataError, load_json
 
 logger = get_logger(__name__)
@@ -60,7 +60,7 @@ class ProxyConfig:
 
 @dataclass(frozen=True, slots=True)
 class LoggerConfig:
-    level: str = "INFO"
+    level: LogLevel = "INFO"
     file: Path = field(default_factory=lambda: Path(f"logs/knowledger_{date.today()}.log"))
 
 
@@ -219,7 +219,7 @@ def load_config() -> Config:
     raw_log_level = os.getenv("LOG_LEVEL")
     logger_defaults = LoggerConfig()
     logger_config = LoggerConfig(
-        level=raw_log_level.upper() if raw_log_level else logger_defaults.level,
+        level=cast(LogLevel, raw_log_level.upper()) if raw_log_level else logger_defaults.level,
         file=Path(raw_log_file) if raw_log_file else logger_defaults.file,
     )
 

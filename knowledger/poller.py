@@ -21,12 +21,12 @@ from pathlib import Path
 from curl_cffi import requests
 from curl_cffi.requests.exceptions import RequestException
 from defusedxml import ElementTree as ET
+from logger import get_logger
 from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
 from .history import UploadRecord, record_upload
-from .logger import get_logger
 from .notify import notify
 from .persistence import (
     CorruptDataError,

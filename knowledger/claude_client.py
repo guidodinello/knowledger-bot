@@ -13,8 +13,8 @@ from typing import TypedDict, cast
 from claude_client import AuthError, CloudflareChallengeError, UploadError
 from claude_client import ClaudeClient as PackageClient
 from curl_cffi.requests.exceptions import HTTPError, RequestException
+from logger import get_logger
 
-from .logger import get_logger
 from .persistence import PersistenceIOError, atomic_write_json
 
 logger = get_logger(__name__)
