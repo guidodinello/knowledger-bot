@@ -26,6 +26,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The whole history, for the list of latest changes. The default is one commit.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Compute short SHA
@@ -33,6 +35,12 @@ jobs:
         run: |
           echo "short_sha=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
           echo "commit_date=$(git log -1 --format=%cI)" >> "$GITHUB_OUTPUT"
+
+      # The Dockerfile copies this file into the image, and /version lists the latest features
+      # and fixes from it. A file, not a build argument, so that a commit title never passes
+      # through a shell or an expression.
+      - name: List commit titles
+        run: git log --format=%s > changes.txt
 
       - name: Log in to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550  # v4.8.0

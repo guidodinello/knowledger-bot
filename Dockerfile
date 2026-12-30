@@ -71,6 +71,11 @@ RUN addgroup -g 1001 appuser \
 # left HOME as / and made /.cache/uv unwritable.
 ENV PATH="/app/.venv/bin:$PATH"
 
+# The commit titles that /version lists, written by deploy.yml. The bracket makes the file
+# optional: CI's test image and local builds don't have it. Down here, so that a new list
+# reuses every layer above, the dependencies first of all.
+COPY changes.tx[t] ./
+
 ARG GIT_SHA=
 ARG GIT_COMMIT_DATE=
 ENV GIT_SHA=${GIT_SHA}

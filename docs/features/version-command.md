@@ -87,9 +87,9 @@ Extend the same step to also emit the commit date, and pass both into the build 
 ```
 
 `%cI` is strict ISO 8601 (`2026-07-24T21:36:16-03:00`) — display code can truncate it
-later; `%cs` (date-only) can't be widened back if we ever want the time. Worth noting
-that `actions/checkout@v7`'s default shallow clone is sufficient for `git log -1` —
-nobody needs to add `fetch-depth: 0` for this.
+later; `%cs` (date-only) can't be widened back if we ever want the time. `git log -1`
+works in the default shallow checkout; the build job has `fetch-depth: 0` for the list
+in [Latest changes](#latest-changes-149).
 
 ### 3. The second build path — `deploy.sh`
 
@@ -183,6 +183,21 @@ Local/unbaked run:
 ```
 Running unknown, committed unknown.
 ```
+
+## Latest changes (#149)
+
+Under the commit, `/version` lists the last 5 `feat` and `fix` commits on `main`, each
+with a link to its pull request. `fix(deps)` and `fix(deps-dev)` are left out.
+
+- The `build` job in `deploy.yml` runs `git log --format=%s > changes.txt`, and the
+  `Dockerfile` copies that file into the image. The list therefore matches the running
+  version, also after going back to an older one.
+- A file rather than a build argument, so that a commit title never passes through a
+  shell or a workflow expression.
+- `load_config()` reads the file and picks the 5 (`parse_changes` in `config.py`).
+- A build without the file has no list. A file that can't be read gives a warning and no
+  list; it never stops the bot. A failing `git log` does fail the build.
+- CI's `build-image` job checks that the runtime image has the file.
 
 ## Out of scope
 
