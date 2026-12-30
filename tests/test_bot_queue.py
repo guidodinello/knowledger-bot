@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
@@ -13,12 +15,18 @@ from knowledger.config import (
     ClaudeSettings,
     Config,
     LoggerConfig,
+    PollerSettings,
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.persistence import PersistenceIOError
+from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
-from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS, DrainResult, QueueProcessor
+from knowledger.queue_processor import (
+    MAX_UPLOAD_ATTEMPTS,
+    DrainResult,
+    QueueProcessor,
+    run_queue_processor,
+)
 
 
 class FakeBot:
@@ -35,6 +43,7 @@ class FakeBot:
 class FakeTelegramApp:
     def __init__(self) -> None:
         self.bot = FakeBot()
+        self.bot_data: dict[str, object] = {}
 
 
 class FakeClaudeClient:
@@ -401,6 +410,63 @@ def test_unexpected_error_does_not_stop_the_queue_or_lose_the_entry(tmp_path: Pa
     asyncio.run(_drain(app, _config(tmp_path), client, queue))
     assert [d["file_name"] for d in client.docs["p"]] == ["f2", "f1"]
     assert queue.peek() == []
+
+
+async def _run_timer_until(
+    done: Callable[[], bool],
+    tmp_path: Path,
+    client: FakeClaudeClient,
+    processor: QueueProcessor,
+) -> None:
+    app = FakeTelegramApp()
+    app.bot_data = {"queue_processor": processor, "claude_client": client}
+    config = replace(_config(tmp_path), poller=PollerSettings(poll_interval=0))
+    timer = asyncio.create_task(run_queue_processor(cast(Application, app), config))
+    try:
+        async with asyncio.timeout(5):
+            while not done():
+                await asyncio.sleep(0)
+                if timer.done():
+                    await timer
+    finally:
+        timer.cancel()
+
+
+def test_timer_keeps_going_after_a_failed_upload_and_a_failed_run(tmp_path: Path) -> None:
+    class CrashesOnce(QueueProcessor):
+        crashes = 1
+
+        async def drain(
+            self,
+            telegram_app: Application,
+            config: Config,
+            client: ClaudeClient,
+        ) -> DrainResult:
+            if self.crashes:
+                self.crashes -= 1
+                raise RuntimeError("a bug nobody expected")
+            return await super().drain(telegram_app, config, client)
+
+    queue = Queue(path=tmp_path / "q.json")
+    queue.enqueue(_entry("v1", "f1"))
+    client = FakeClaudeClient()
+    client.fail_upload_times = 1
+
+    asyncio.run(
+        _run_timer_until(lambda: queue.peek() == [], tmp_path, client, CrashesOnce(queue)),
+    )
+
+    assert [d["file_name"] for d in client.docs["p"]] == ["f1"]
+
+
+def test_timer_stops_the_bot_when_the_queue_file_cannot_be_used(tmp_path: Path) -> None:
+    queue = Queue(path=tmp_path / "q.json")
+    queue.path.write_text("not json")
+
+    with pytest.raises(CorruptDataError):
+        asyncio.run(
+            _run_timer_until(lambda: False, tmp_path, FakeClaudeClient(), QueueProcessor(queue)),
+        )
 
 
 def test_dead_token_stops_the_run_and_every_entry_counts_as_waiting(tmp_path: Path) -> None:

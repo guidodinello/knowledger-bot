@@ -93,7 +93,10 @@ class FakeTelegram:
                 self.messages[int(params["message_id"])] = edited
             case "editMessageReplyMarkup":
                 self.messages[int(params["message_id"])].buttons = _buttons(params)
-            case "answerCallbackQuery":
+            case "getUpdates":
+                await asyncio.sleep(0.01)
+                result = []
+            case "answerCallbackQuery" | "deleteWebhook":
                 pass
             case method:
                 raise AssertionError(f"Unexpected Telegram call: {method}")

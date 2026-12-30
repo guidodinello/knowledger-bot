@@ -116,7 +116,7 @@ def test_inqueue_shows_counts_stuck_marker_and_caps_long_lists(tmp_path: Path) -
     assert "RETRY QUEUE — 2 queued" in text
     assert "🛑" in text  # stuck marker; same emoji as the stuck alert
     assert "4 failed attempts" in text
-    assert "run /refresh to retry" in text
+    assert "retrying by itself, /refresh tries now" in text
     assert "POLLER — 12 waiting to upload" in text
     assert "+2 more" in text
     # Entries sit inside their section's quote, which is what subordinates them to its

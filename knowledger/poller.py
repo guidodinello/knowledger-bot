@@ -35,6 +35,7 @@ from .notify import (
     notify,
     report_failures,
 )
+from .pending_transcripts import UPDATE_TOKEN
 from .persistence import (
     CorruptDataError,
     PersistenceError,
@@ -529,7 +530,7 @@ def _enqueue_auth_fallback(
     file_name: str,
     config: Config,
 ) -> None:
-    """On token expiry, park the transcript in petition_queue.json so /refresh uploads it."""
+    """On token expiry, park the transcript in petition_queue.json so the retry queue uploads it."""
     entry = build_auth_fallback_entry(
         project_id=project_id,
         video_id=video.video_id,
@@ -739,8 +740,7 @@ class TranscriptPoller:
                     self._app,
                     self._config,
                     f"⏳ Waiting on a valid token\n{_video_subject(video)}\n\n"
-                    "The transcript is queued. Update your Claude session token, "
-                    "then run /refresh.",
+                    f"The transcript is queued. {UPDATE_TOKEN}",
                 )
                 return video  # keep pending until we confirm the upload landed
             case RetryPending(step=step, error=error):

@@ -1,6 +1,6 @@
 """The one owner of the retry queue's entries: only this module claims, finishes or releases
-them. /refresh, an adopted token and the overwrite button all go through the same
-QueueProcessor, so an entry is never uploaded twice at once or left claimed.
+them. Its own timer, /refresh, an adopted token and the overwrite button all go through the
+same QueueProcessor, so an entry is never uploaded twice at once or left claimed.
 
 Everybody else only adds entries, with Queue.enqueue()."""
 
@@ -14,6 +14,7 @@ from logger import get_logger
 from .claude_client import ClaudeClient
 from .config import Config
 from .notify import notify, notify_chat
+from .persistence import PersistenceError
 from .queue import Queue, QueueEntry
 from .telegram_format import cap_message, subject
 from .upload_service import (
@@ -179,7 +180,7 @@ def _subject(entry: QueueEntry) -> str:
 
 
 async def _confirm(telegram_app: BotApp, entry: QueueEntry) -> None:
-    text = f"✅ Saved, after waiting on your token\n{_subject(entry)}"
+    text = f"✅ Saved, after waiting in the queue\n{_subject(entry)}"
     await notify_chat(telegram_app, entry.chat_id, text)
 
 
@@ -194,3 +195,24 @@ async def _alert_if_stuck(telegram_app: BotApp, config: Config, entry: QueueEntr
         "It stays queued and keeps retrying; check the logs if it doesn't clear."
     )
     await notify(telegram_app, config, cap_message(text))
+
+
+async def run_queue_processor(app: BotApp, config: Config) -> None:
+    """Run the retry queue at startup and then at every check. Started unconditionally, like
+    the blocked-transcript retrier: the chat's uploads and overwrites end up here too, and a
+    restart in the middle of an overwrite can leave a project without its copy."""
+    processor: QueueProcessor = app.bot_data["queue_processor"]
+    client: ClaudeClient = app.bot_data["claude_client"]
+    logger.info("Retry queue started: interval %ds", config.poller.poll_interval)
+    while True:
+        try:
+            result = await processor.drain(app, config, client)
+            if result != DrainResult():
+                logger.info("Retry queue run: %s", result)
+        except PersistenceError:
+            # Fatal: the queue file can no longer be trusted. Propagate so main.py's
+            # structured supervision terminates the process visibly, as the poller does.
+            raise
+        except Exception:
+            logger.exception("Retry queue run failed; continuing")
+        await asyncio.sleep(config.poller.poll_interval)

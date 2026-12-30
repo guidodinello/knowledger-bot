@@ -32,6 +32,7 @@ from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .notify import ReportedFailures
 from .pending_transcripts import (
+    UPDATE_TOKEN,
     PendingTranscript,
     PendingTranscriptStore,
     token_expired_message,
@@ -412,7 +413,8 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
     footers: list[str] = []  # standing facts that are true even when nothing is queued
     problems: list[str] = []  # subsystems whose state we couldn't read at all
 
-    # 🔁 Retry queue — QueueEntry: has upload_attempts and is the only section /refresh drains.
+    # 🔁 Retry queue — QueueEntry: has upload_attempts and is the only section /refresh also
+    # drains, apart from its own timer.
     queue: Queue = context.bot_data["queue"]
     retry_entries = queue.peek()
     if retry_entries:
@@ -424,7 +426,7 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
             attempts = f" — {e.upload_attempts} failed attempts" if e.upload_attempts else ""
             detail = f"queued {fmt_ts(e.queued_at)}"
             if e.upload_attempts:
-                detail += " — run /refresh to retry"
+                detail += " — retrying by itself, /refresh tries now"
             entry_lines.append([f"• {marker}{title}{attempts}", f"  {italic(detail)}"])
         block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
         sections.append(block)
@@ -1355,10 +1357,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth():
                 headline = "⏳ Waiting on a valid token"
-                next_steps = (
-                    "The replacement is queued. Update your Claude session token, "
-                    "then run /refresh."
-                )
+                next_steps = f"The replacement is queued. {UPDATE_TOKEN}"
             case RetryPending():
                 headline = "⏳ Couldn't replace it just now"
                 next_steps = "It's queued and will retry automatically."

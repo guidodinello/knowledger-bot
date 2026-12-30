@@ -646,7 +646,8 @@ def test_cookies_file_breaking_a_second_time_is_reported_again(
 
 
 def _everything_the_bot_does_by_itself(poller: PollerLoop, blocked_list: BlockedListLoop) -> None:
-    """With no command from the owner. A timer for the retry queue (#139) belongs here."""
+    """With no command from the owner."""
+    QueueLoop(poller.world).check()
     poller.check()
     blocked_list.check()
 

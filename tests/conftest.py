@@ -4,7 +4,7 @@ It replaces `curl_cffi.requests.Session.request`, which every curl_cffi call goe
 the claude-client package runs for real and nothing here depends on its internals."""
 
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
 
@@ -43,6 +43,9 @@ def http_response(
     return response
 
 
+# What a request gets: always the same, or worked out from the body that was sent.
+type Answer = Response | Exception | Callable[[str | None], Response]
+
 ONE_ORG = http_response(body=[{"uuid": ORG_ID, "capabilities": ["chat"]}])
 
 
@@ -57,9 +60,9 @@ class SentRequest:
 @dataclass(slots=True)
 class FakeClaudeHttp:
     sent: list[SentRequest] = field(default_factory=list)
-    _routes: dict[tuple[str, str], list[Response | Exception]] = field(default_factory=dict)
+    _routes: dict[tuple[str, str], list[Answer]] = field(default_factory=dict)
 
-    def reply(self, method: str, path: str, *answers: Response | Exception) -> None:
+    def reply(self, method: str, path: str, *answers: Answer) -> None:
         """Answer `method path` with each of `answers` in turn, then keep giving the last."""
         self._routes[method, f"{API}{path}"] = list(answers)
 
@@ -72,7 +75,7 @@ class FakeClaudeHttp:
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
         if isinstance(answer, Exception):
             raise answer
-        return answer
+        return answer if isinstance(answer, Response) else answer(data)
 
     def calls(self, method: str) -> list[str]:
         return [request.url for request in self.sent if request.method == method]

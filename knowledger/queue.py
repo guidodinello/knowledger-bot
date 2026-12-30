@@ -211,8 +211,8 @@ def build_auth_fallback_entry(
     overwrite_doc_uuid: str | None = None,
 ) -> QueueEntry:
     """Build a QueueEntry for the auth-fallback path: upload hit AuthError but a
-    transcript is already in hand, so it gets parked in petition_queue.json for
-    /refresh to retry instead of being lost. Shared by the poller and the
+    transcript is already in hand, so it gets parked in petition_queue.json to be
+    retried instead of being lost. Shared by the poller and the
     interactive-flow transcript retrier, which both hit this same fallback."""
     return QueueEntry(
         project_id=project_id,

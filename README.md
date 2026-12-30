@@ -51,7 +51,7 @@ Send the bot a YouTube URL. It will show your Claude projects as buttons — tap
 | `/subscribed` | List the channels watched for auto-upload |
 | `/subscribe <link>` | Watch a channel — send a link to any of its videos (or its `@handle`), then pick a project |
 | `/unsubscribe` | Stop watching a channel — pick it from a list; videos already detected still upload |
-| `/refresh` | Reload Claude project list |
+| `/refresh` | Reload Claude project list and retry the queue right away |
 | `/version` | Show the running build (commit SHA and date) and the latest features and fixes |
 
 ## Token management
@@ -64,7 +64,7 @@ curl -X POST http://localhost:8080/update-token \
   -d '{"token": "sk-ant-sid01-...", "secret": "your-secret"}'
 ```
 
-Any queued uploads are retried automatically after a successful token update.
+Any queued uploads are retried right after a successful token update.
 
 **A posted token is only adopted when the bot's current one has stopped working.** The endpoint probes the live token first and answers `{"outcome": "ignored", "reason": "current token still valid"}` if it's still good, leaving it untouched; a token that is taken up answers `{"outcome": "adopted"}`. Add `"force": true` to replace a working token deliberately. If the current token can't be verified at all (Claude unreachable, or Cloudflare blocking the request), the endpoint fails closed with `503` rather than risk replacing a token that may be fine.
 
@@ -94,7 +94,7 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 - A video with no captions, or one that no longer exists, is reported and dropped (in a watched channel, after 3 days). A blocked or failed transcript request is retried for as long as it takes, and is never treated as "no captions".
 - A video YouTube won't play (private, removed, or a stream that hasn't started) is retried for 14 days, then dropped with a message. In a watched channel, the first warning comes after 3 days.
 - One failing video never stops the others. Each problem is reported once, and again after a restart if it is still there.
-- Failed uploads (e.g. due to an expired token) are queued and retried automatically after a successful token update.
+- Failed uploads (e.g. due to an expired token) are queued and retried when the bot starts, every `POLL_INTERVAL_SECONDS`, and right after a successful token update or `/refresh`. An overwrite deletes the old copy first, so if the bot stops halfway, it uploads the new one when it starts again.
 
 ### Upgrading to the durable queue (breaking change)
 

@@ -122,6 +122,7 @@ def _bot(data_dir: Path) -> Iterator[Bot]:
     with (
         mock.patch.object(httpx.AsyncHTTPTransport, "handle_async_request", handle),
         mock.patch.object(Session, "request", _refuse_request),
+        mock.patch.object(main, "run_queue_processor", _wait_forever),
     ):
         yield Bot(config, telegram)
 
