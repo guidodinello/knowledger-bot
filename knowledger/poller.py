@@ -18,12 +18,12 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 from curl_cffi import requests
 from curl_cffi.requests.exceptions import RequestException
 from defusedxml import ElementTree as ET
 from logger import get_logger
-from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
@@ -58,6 +58,9 @@ from .upload_service import (
     Uploaded,
 )
 from .youtube import build_doc_name
+
+if TYPE_CHECKING:
+    from .bot import BotApp
 
 logger = get_logger(__name__)
 
@@ -456,7 +459,7 @@ class TranscriptPoller:
 
     def __init__(
         self,
-        app: Application,
+        app: BotApp,
         config: Config,
         client: ClaudeClient,
         queue: Queue,
@@ -801,7 +804,7 @@ class TranscriptPoller:
             await asyncio.sleep(self._config.poller.poll_interval)
 
 
-async def run_poller(app: Application, config: Config) -> None:
+async def run_poller(app: BotApp, config: Config) -> None:
     default_project = config.poller.auto_transcript_project
     if not default_project:
         logger.info("AUTO_TRANSCRIPT_PROJECT not set; poller disabled")

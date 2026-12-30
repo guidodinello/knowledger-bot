@@ -1,10 +1,10 @@
 from collections import defaultdict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from logger import get_logger
 from telegram import Bot
-from telegram.ext import Application
 
 from .config import Config
 from .telegram_format import (
@@ -18,6 +18,9 @@ from .telegram_format import (
 )
 from .transcript import SETUP_REASONS, UNPLAYABLE_GIVE_UP_AFTER, FailureReason
 
+if TYPE_CHECKING:
+    from .bot import BotApp
+
 logger = get_logger(__name__)
 
 # Per explanation, so one long group can't push the others out of a Telegram message.
@@ -25,7 +28,7 @@ _MAX_VIDEOS_PER_EXPLANATION = 5
 
 
 async def notify(
-    app: Application,
+    app: BotApp,
     config: Config,
     text: str,
     *,
@@ -154,7 +157,7 @@ def _videos_message(failures: list[NewFailure]) -> str:
 
 
 async def report_failures(
-    app: Application,
+    app: BotApp,
     config: Config,
     reported: ReportedFailures,
     failures: list[NewFailure],

@@ -11,15 +11,18 @@ mid-week still lands on the right slot instead of drifting.
 import asyncio
 from collections import defaultdict
 from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING
 
 from logger import get_logger
-from telegram.ext import Application
 
 from .claude_client import ClaudeClient
 from .config import DAY_CODES, Config
 from .history import UploadRecord, load_history
 from .notify import notify
 from .telegram_format import bold, cap_entries, cap_message, subject
+
+if TYPE_CHECKING:
+    from .bot import BotApp
 
 logger = get_logger(__name__)
 
@@ -72,7 +75,7 @@ def _format_recap(records: list[UploadRecord], project_names: dict[str, str]) ->
     return "\n".join(lines).strip()
 
 
-async def _send_recap(app: Application, config: Config, client: ClaudeClient) -> None:
+async def _send_recap(app: BotApp, config: Config, client: ClaudeClient) -> None:
     now = datetime.now(UTC)
     all_records = load_history(config.storage.data_dir)
     cutoff = (now - RECAP_WINDOW).isoformat()
@@ -90,7 +93,7 @@ async def _send_recap(app: Application, config: Config, client: ClaudeClient) ->
     await notify(app, config, cap_message(header + _format_recap(recent, project_names)))
 
 
-async def run_weekly_recap(app: Application, config: Config) -> None:
+async def run_weekly_recap(app: BotApp, config: Config) -> None:
     client: ClaudeClient = app.bot_data["claude_client"]
     logger.info(
         "Weekly recap started: %s %02d:00 UTC",

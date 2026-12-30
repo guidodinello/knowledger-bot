@@ -7,10 +7,10 @@ calls stay atomic on their own (see queue.py)."""
 import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
-from telegram.ext import Application
 
 from .claude_client import AuthError, ClaudeClient, Doc
 from .config import Config
@@ -25,6 +25,9 @@ from .upload_service import (
     TranscriptUploadService,
     Uploaded,
 )
+
+if TYPE_CHECKING:
+    from .bot import BotApp
 
 logger = get_logger(__name__)
 
@@ -46,7 +49,7 @@ class QueueProcessor:
 
     async def drain(
         self,
-        telegram_app: Application,
+        telegram_app: BotApp,
         config: Config,
         client: ClaudeClient,
     ) -> DrainResult:
@@ -58,7 +61,7 @@ class QueueProcessor:
 
     async def _drain_locked(
         self,
-        telegram_app: Application,
+        telegram_app: BotApp,
         config: Config,
         client: ClaudeClient,
     ) -> DrainResult:
@@ -85,7 +88,7 @@ class QueueProcessor:
     async def _process_entry(
         self,
         entry: QueueEntry,
-        telegram_app: Application,
+        telegram_app: BotApp,
         config: Config,
         client: ClaudeClient,
         service: TranscriptUploadService,
@@ -181,7 +184,7 @@ class QueueProcessor:
 
     async def _release_with_alert(
         self,
-        telegram_app: Application,
+        telegram_app: BotApp,
         config: Config,
         entry: QueueEntry,
         result: DrainResult,
