@@ -35,10 +35,15 @@ revokes only the session that logs out. Multiple simultaneous logins on separate
 have been confirmed to work; the logout-independence half is what the verification below
 pins down.
 
-Nothing about that requires code. Two things in the codebase have to change to make the
-resulting session actually last, though.
+Nothing about that requires code. One thing in the codebase has to change to make the
+resulting session actually last, though (section 2). Section 1 was built too, and later
+removed.
 
-### 1. Adopt renewed session cookies
+### 1. Adopt renewed session cookies (removed)
+
+**Removed on 2026-12-30.** Verification step 4 never saw claude.ai renew `sessionKey`, so
+this code never had anything to adopt. The dedicated session has a fixed lifetime, and the
+extension is what replaces the token once it dies. What follows is how it worked.
 
 `ClaudeClient` built its `Cookie` header from a stored string and never looked at
 responses, so a `Set-Cookie` carrying a renewed `sessionKey` was discarded. claude.ai
@@ -49,12 +54,12 @@ That was invisible while the extension replaced the token on every login. For a 
 session that nothing else refreshes, it's the difference between a session that renews
 itself indefinitely and one that dies on a fixed deadline.
 
-Every claude.ai call now goes through one `ClaudeClient._request()` choke point, which
-adopts a renewed cookie when a response carries one. Adoption deliberately does *not* go
+Every claude.ai call went through one `ClaudeClient._request()` choke point, which
+adopted a renewed cookie when a response carried one. Adoption deliberately did *not* go
 through `update_token()`: a renewal is the same session on the same account, so the org
-and project caches stay valid and only the cookie changes. It persists before activating
-(same rule as `update_token()`) and never raises — a failure to adopt leaves the current
-cookie in place, and the next renewal gets another chance.
+and project caches stay valid and only the cookie changes. It persisted before activating
+(same rule as `update_token()`) and never raised — a failure to adopt left the current
+cookie in place, and the next renewal got another chance.
 
 ### 2. Stop `/update-token` from overwriting a working token
 
@@ -68,7 +73,7 @@ one if the current one has stopped working. The extension degrades into a fallba
 fires only when the bot is genuinely broken — which is what you'd want it to be anyway.
 
 The probe is three-valued, and the distinction matters: `UNKNOWN` (Claude unreachable,
-5xx, network error) is not `INVALID`. Treating "couldn't tell" as "dead" would mean a
+5xx, network error, a Cloudflare block) is not `INVALID`. Treating "couldn't tell" as "dead" would mean a
 transient Claude outage during any login is enough to replace a perfectly good token.
 `UNKNOWN` therefore fails closed and returns `503`, which is self-healing — the next login
 POSTs again.
@@ -129,7 +134,8 @@ be checked at leisure.
    ✅ Still holding 2026-08-02: three more `Ignored token update — the current token
    still works` lines (02:20:36, 02:22:02, 18:26:41), all from the extension's Firefox UA
    (`Mozilla/5.0 ... Firefox/154.0`) after browser logins. No clobbering since adoption.
-4. **Renewal actually happens** — watch for `Adopted a renewed Claude session cookie` in
+4. **Renewal actually happens** (closed: it was never observed, and the adoption code was
+   removed on 2026-12-30) — watch for `Adopted a renewed Claude session cookie` in
    the logs over the following days. Its *absence* is also a result: it means claude.ai
    doesn't renew `sessionKey` on these endpoints, so the dedicated session has a fixed
    lifetime and will eventually need a manual refresh (which the extension will handle

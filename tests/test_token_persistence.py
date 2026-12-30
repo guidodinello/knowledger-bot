@@ -6,6 +6,7 @@ import pytest
 from knowledger.claude_client import ClaudeClient
 from knowledger.config import _load_persisted_token, load_config
 from knowledger.persistence import CorruptDataError, PersistenceIOError
+from tests.conftest import FakeClaudeHttp
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +77,9 @@ def test_persisted_token_file_is_owner_only_readable(tmp_path: Path) -> None:
     assert (persist_path.stat().st_mode & 0o777) == 0o600
 
 
-def test_update_token_persist_failure_leaves_old_token_active(tmp_path: Path) -> None:
+def test_update_token_persist_failure_leaves_old_token_active(
+    tmp_path: Path, claude_http: FakeClaudeHttp
+) -> None:
     """Persist-before-activate: if durable storage can't be written, the old cookie and
     caches must remain in effect — a caller must not end up running on a token that
     only exists in memory and would be silently reverted by a restart."""
@@ -86,10 +89,12 @@ def test_update_token_persist_failure_leaves_old_token_active(tmp_path: Path) ->
     with pytest.raises(OSError):
         client.update_token("new-token")
 
-    assert client._cookie == "sessionKey=initial"
+    assert claude_http.token_used_by(client) == "initial"
 
 
-def test_update_token_persists_before_swapping_cookie(tmp_path: Path) -> None:
+def test_update_token_persists_before_swapping_cookie(
+    tmp_path: Path, claude_http: FakeClaudeHttp
+) -> None:
     """A successful persist must happen before the in-memory cookie changes — verified
     by checking the file is already durable by the time update_token returns."""
     persist_path = tmp_path / "session_token.json"
@@ -97,7 +102,7 @@ def test_update_token_persists_before_swapping_cookie(tmp_path: Path) -> None:
 
     client.update_token("new-token")
 
-    assert client._cookie == "sessionKey=new-token"
+    assert claude_http.token_used_by(client) == "new-token"
     assert json.loads(persist_path.read_text())["token"] == "new-token"
 
 

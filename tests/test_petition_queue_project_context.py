@@ -9,7 +9,7 @@ from curl_cffi.requests.exceptions import RequestException
 from telegram import Update
 
 from knowledger.bot import CustomContext, handle_project_selection, handle_youtube_url
-from knowledger.claude_client import ApiMethod, AuthError, ClaudeClient
+from knowledger.claude_client import AuthError, ClaudeClient
 from knowledger.config import (
     ClaudeSettings,
     Config,
@@ -23,27 +23,7 @@ from knowledger.persistence import CorruptDataError
 from knowledger.queue import Queue
 from knowledger.telegram_format import subject
 from knowledger.youtube import VideoMetadata
-
-
-class FakeCookies:
-    """ClaudeClient reads `sessionKey` off every response in case of a renewal;
-    these fixtures carry none, so the client keeps the token it was constructed with."""
-
-    def get(self, _name: str) -> str | None:
-        return None
-
-
-class FakeResponse:
-    def __init__(self, status_code: int, payload: object) -> None:
-        self.status_code = status_code
-        self._payload = payload
-        self.cookies = FakeCookies()
-
-    def json(self) -> object:
-        return self._payload
-
-    def raise_for_status(self) -> None:
-        pass
+from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
 
 class FakeMessage:
@@ -179,26 +159,15 @@ def test_load_persisted_projects_reads_written_value(tmp_path: Path) -> None:
 # --- ClaudeClient.list_projects persistence ---------------------------------------
 
 
-def _patch_projects_endpoint(monkeypatch: pytest.MonkeyPatch, projects: list[dict]) -> None:
-    def fake_request(
-        _method: ApiMethod,
-        url: str,
-        headers=None,
-        impersonate=None,
-        **_kw,
-    ) -> FakeResponse:
-        if url.endswith("/organizations"):
-            return FakeResponse(200, [{"uuid": "org1", "capabilities": ["chat"]}])
-        return FakeResponse(200, projects)
-
-    monkeypatch.setattr("knowledger.claude_client.requests.request", fake_request)
-
-
 def test_list_projects_persists_cache_on_success(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
 ) -> None:
-    _patch_projects_endpoint(monkeypatch, [{"uuid": "p1", "name": "Proj"}])
+    claude_http.reply(
+        "GET",
+        f"/organizations/{ORG_ID}/projects",
+        http_response(body=[{"uuid": "p1", "name": "Proj"}]),
+    )
     cache_path = tmp_path / "projects_cache.json"
     client = ClaudeClient("token", projects_persist_path=cache_path)
 
@@ -210,9 +179,13 @@ def test_list_projects_persists_cache_on_success(
 
 def test_list_projects_persist_failure_does_not_break_the_fetch(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
 ) -> None:
-    _patch_projects_endpoint(monkeypatch, [{"uuid": "p1", "name": "Proj"}])
+    claude_http.reply(
+        "GET",
+        f"/organizations/{ORG_ID}/projects",
+        http_response(body=[{"uuid": "p1", "name": "Proj"}]),
+    )
     unwritable = tmp_path / "missing-parent-dir" / "projects_cache.json"
     client = ClaudeClient("token", projects_persist_path=unwritable)
 

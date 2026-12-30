@@ -6,10 +6,12 @@ the exact payload and status codes the extension relies on. The extension is upd
 lockstep when this contract changes — both repos are ours, so the endpoint gets the shape
 it should have rather than one carrying compatibility shims.
 
-Every test stubs ClaudeClient.check_token: the endpoint now probes the live token before
-adopting a posted one, and these tests must never reach the real claude.ai."""
+Most tests stub ClaudeClient.check_token: the endpoint probes the live token before adopting
+a posted one, and these tests must never reach the real claude.ai. The ones that need the
+real probe answer it through the claude_http fixture."""
 
 import asyncio
+from http import HTTPStatus
 from typing import cast
 
 import pytest
@@ -27,6 +29,7 @@ from knowledger.config import (
 from knowledger.http_server import build_aiohttp_app
 from knowledger.queue import Queue
 from knowledger.queue_processor import QueueProcessor
+from tests.conftest import ONE_ORG, FakeClaudeHttp, http_response
 
 
 def _config(**token_server_overrides) -> Config:
@@ -36,6 +39,10 @@ def _config(**token_server_overrides) -> Config:
         claude=ClaudeSettings(session_token="x"),
         token_server=TokenServerSettings(port=8080, secret="s3cr3t", **token_server_overrides),
     )
+
+
+# Kept before _stub_token_check replaces it, for the tests that need the real probe.
+_REAL_CHECK_TOKEN = ClaudeClient.check_token
 
 
 class FakeTelegramApp:
@@ -84,7 +91,7 @@ def test_empty_token_is_rejected() -> None:
     assert body == {"error": "'token' must be a non-empty string"}
 
 
-def test_valid_secret_and_token_updates() -> None:
+def test_valid_secret_and_token_updates(claude_http: FakeClaudeHttp) -> None:
     client = ClaudeClient("initial-token")
 
     status, body = asyncio.run(
@@ -93,10 +100,13 @@ def test_valid_secret_and_token_updates() -> None:
 
     assert status == 200
     assert body == {"outcome": "adopted"}
-    assert client._cookie == "sessionKey=new-token"
+    assert claude_http.token_used_by(client) == "new-token"
 
 
-def test_live_token_is_not_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_live_token_is_not_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
     """The whole point of the dedicated-session setup: logging into Claude anywhere must
     not clobber a token that still works with a browser cookie that dies on logout."""
     monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.VALID)
@@ -108,10 +118,13 @@ def test_live_token_is_not_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert status == 200
     assert body == {"outcome": "ignored", "reason": "current token still valid"}
-    assert client._cookie == "sessionKey=dedicated-token"
+    assert claude_http.token_used_by(client) == "dedicated-token"
 
 
-def test_unverifiable_token_is_not_replaced(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_unverifiable_token_is_not_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
     """Fail closed: Claude being unreachable is not evidence the current token is dead."""
     monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.UNKNOWN)
     client = ClaudeClient("dedicated-token")
@@ -122,10 +135,55 @@ def test_unverifiable_token_is_not_replaced(monkeypatch: pytest.MonkeyPatch) -> 
 
     assert status == 503
     assert body == {"error": "could not verify current token"}
-    assert client._cookie == "sessionKey=dedicated-token"
+    assert claude_http.token_used_by(client) == "dedicated-token"
 
 
-def test_force_replaces_a_live_token(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_token_claude_calls_invalid_is_replaced(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    """The real answer to a dead session is a 403, not a 401. If it stopped counting as
+    dead, the extension could never bring the bot back."""
+    monkeypatch.setattr(ClaudeClient, "check_token", _REAL_CHECK_TOKEN)
+    dead = {"error": {"details": {"error_code": "account_session_invalid"}}}
+    claude_http.reply("GET", "/organizations", http_response(HTTPStatus.FORBIDDEN, dead))
+    client = ClaudeClient("dead-token")
+
+    status, body = asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "browser-token"}, client),
+    )
+
+    assert status == 200
+    assert body == {"outcome": "adopted"}
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    assert claude_http.token_used_by(client) == "browser-token"
+
+
+def test_a_cloudflare_block_does_not_replace_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    """A block never reached claude.ai, so it's no evidence that the token is dead. The
+    extension only reads `outcome: adopted` as success, so the answer must not carry one."""
+    monkeypatch.setattr(ClaudeClient, "check_token", _REAL_CHECK_TOKEN)
+    challenge = http_response(HTTPStatus.FORBIDDEN, "<title>Just a moment...</title>")
+    claude_http.reply("GET", "/organizations", challenge)
+    client = ClaudeClient("dedicated-token")
+
+    status, body = asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "browser-token"}, client),
+    )
+
+    assert status == 503
+    assert body == {"error": "could not verify current token"}
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    assert claude_http.token_used_by(client) == "dedicated-token"
+
+
+def test_force_replaces_a_live_token(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
     """The manual escape hatch — without it, a working-but-unwanted token could never be
     rotated by hand."""
     monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.VALID)
@@ -137,7 +195,7 @@ def test_force_replaces_a_live_token(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert status == 200
     assert body == {"outcome": "adopted"}
-    assert client._cookie == "sessionKey=chosen-token"
+    assert claude_http.token_used_by(client) == "chosen-token"
 
 
 def test_live_token_short_circuits_before_org_validation(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -162,7 +220,10 @@ def test_live_token_short_circuits_before_org_validation(monkeypatch: pytest.Mon
     assert calls == []
 
 
-def test_force_does_not_skip_the_secret_check(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_force_does_not_skip_the_secret_check(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
     monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.VALID)
     client = ClaudeClient("dedicated-token")
 
@@ -171,4 +232,4 @@ def test_force_does_not_skip_the_secret_check(monkeypatch: pytest.MonkeyPatch) -
     )
 
     assert status == 403
-    assert client._cookie == "sessionKey=dedicated-token"
+    assert claude_http.token_used_by(client) == "dedicated-token"

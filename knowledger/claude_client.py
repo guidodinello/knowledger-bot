@@ -1,11 +1,18 @@
-import json
+"""The bot's adapter over the claude-client package, which owns everything about talking to
+claude.ai: HTTP calls, headers, org listing and error rules. A fix for a claude.ai change
+goes there. This module adds only what the bot needs on top: the token on disk, the project
+cache and its file, and TokenStatus."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
 from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import TypedDict, cast
 
-from curl_cffi import requests
-from curl_cffi.requests.exceptions import CookieConflict, RequestException
+from claude_client import AuthError, CloudflareChallengeError, UploadError
+from claude_client import ClaudeClient as PackageClient
+from curl_cffi.requests.exceptions import HTTPError, RequestException
 
 from .logger import get_logger
 from .persistence import PersistenceIOError, atomic_write_json
@@ -23,27 +30,15 @@ class Doc(TypedDict):
     file_name: str
 
 
-# Narrower than curl_cffi's own HttpMethod (nine verbs): only the three the Claude API
-# client actually issues, so an unsupported verb is a type error rather than a runtime 405.
-ApiMethod = Literal["GET", "POST", "DELETE"]
-
-SESSION_COOKIE_NAME = "sessionKey"
-
-BASE_URL = "https://claude.ai/api"
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/127.0.0.0 Safari/537.36"
-)
-
-
-class AuthError(Exception):
-    pass
+# A Cloudflare block with one of these is temporary, so the caller should retry. The package
+# raises it as an AuthError, which would ask for a new token instead.
+_TEMPORARY_BLOCK_STATUSES = (HTTPStatus.TOO_MANY_REQUESTS, HTTPStatus.SERVICE_UNAVAILABLE)
 
 
 class TokenStatus(StrEnum):
     """Outcome of probing the live session cookie. UNKNOWN is deliberately distinct from
     INVALID: callers deciding whether to *replace* a token must not treat "Claude was
-    unreachable" as "this token is dead"."""
+    unreachable", or "Cloudflare blocked the request", as "this token is dead"."""
 
     VALID = "valid"
     INVALID = "invalid"
@@ -58,102 +53,31 @@ class ClaudeClient:
         projects_persist_path: Path | None = None,
     ) -> None:
         self._session_token = session_token
-        self._cookie = f"{SESSION_COOKIE_NAME}={session_token}"
         self._persist_path = persist_path
         self._projects_persist_path = projects_persist_path
         self._org_id_cache: str | None = None
         self._projects_cache: list[Project] | None = None
 
-    def _get_headers(self) -> dict[str, str]:
-        return {
-            "User-Agent": USER_AGENT,
-            "Accept": "*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Accept-Encoding": "gzip, deflate, br",
-            "Referer": "https://claude.ai/chats",
-            "Content-Type": "application/json",
-            "Origin": "https://claude.ai",
-            "Connection": "keep-alive",
-            "Sec-Fetch-Dest": "empty",
-            "Sec-Fetch-Mode": "cors",
-            "Sec-Fetch-Site": "same-origin",
-            "Cookie": self._cookie,
-        }
+    @contextmanager
+    def _api(self, org_id: str | None = None) -> Iterator[PackageClient]:
+        """The one way to reach the package: a client on the current token, with its errors
+        translated to the ones the bot's callers handle.
 
-    def _request(
-        self,
-        method: ApiMethod,
-        url: str,
-        *,
-        data: str | None = None,
-    ) -> requests.Response:
-        """The single choke point for every claude.ai call: attaches the auth headers and
-        browser impersonation, adopts a renewed session cookie if the response carries one,
-        then raises AuthError on a 401/403.
+        The client is built per call because update_token() can run while a worker thread is
+        mid-call; a stored one could keep using the old token. Pass `org_id` for anything
+        inside an org: on an account with several, an unpinned client raises
+        AmbiguousOrgError.
 
-        `data` is accepted for any verb, not confined to POST. A GET with content is
-        discouraged (RFC 9110 §9.3.1 SHOULD NOT, and RFC 7231 gave it no defined semantics)
-        but it isn't a protocol violation, and curl_cffi permitted it here already — `get()`
-        takes **kwargs: Unpack[SessionRequestParams], where `data` is declared. Enforcing
-        the split in the type system isn't worth the machinery for three fixed calls to one
-        origin server, none of which sends a GET body.
-
-        Callers decide whether to raise_for_status() — check_token() deliberately doesn't,
-        because it reports a non-auth failure as UNKNOWN instead of raising."""
-        response = requests.request(
-            method,
-            url,
-            headers=self._get_headers(),
-            impersonate="chrome110",
-            data=data,
-        )
-        self._adopt_renewed_token(response)
-        self._check_auth(response)
-        return response
-
-    def _adopt_renewed_token(self, response: requests.Response) -> None:
-        """Keep the session cookie current if claude.ai ever rotates it.
-
-        No rotation has ever been observed: a DevTools session, the bot's own continuous
-        watch, and a direct probe of 13 endpoints (2026-08-02) all showed responses
-        carrying only Cloudflare's `__cf_bm` cookie. The dedicated session therefore
-        likely has a fixed lifetime until hard expiry or revocation. This is kept as a
-        cheap, inert safety net: if claude.ai ever does renew (time-based rotation, or an
-        endpoint we haven't probed), the bot captures the fresh value instead of riding
-        the original cookie to its death — with the extension as the fallback that
-        replaces the token once it actually stops working.
-
-        Deliberately does NOT route through update_token(): a renewal is the same session on
-        the same account, so the org and project caches stay valid and only the cookie
-        changes. update_token()'s cache invalidation exists for the *different account*
-        case, and firing it here would pointlessly re-fetch the project list.
-
-        Only 2xx responses are trusted. Adoption runs before _check_auth, so without this
-        gate a 401/403/5xx that happened to carry a Set-Cookie would durably replace the live
-        token — fail-open in a feature that is fail-closed everywhere else, and check_token()
-        could adopt a cookie off the very response it classifies as INVALID.
-
-        Never raises. Cookie parsing is best-effort, and on a persist failure the current
-        cookie stays active (the server honours it for a grace period after renewal) rather
-        than activating a token a restart would silently revert."""
-        if not HTTPStatus.OK <= response.status_code < HTTPStatus.MULTIPLE_CHOICES:
-            return
+        An empty token is rejected here because the package would fall back to the
+        CLAUDE_SESSION_TOKEN environment variable, and silently use a different token."""
+        if not self._session_token:
+            raise AuthError("The Claude session token is empty.")
         try:
-            renewed = response.cookies.get(SESSION_COOKIE_NAME)
-        except CookieConflict:
-            logger.debug("Could not read cookies off a Claude response", exc_info=True)
-            return
-        if not renewed or renewed == self._session_token:
-            return
-        if self._persist_path is not None:
-            try:
-                self._persist_token(self._persist_path, renewed)
-            except OSError:
-                logger.exception("Failed to persist renewed session token; keeping current one")
-                return
-        self._session_token = renewed
-        self._cookie = f"{SESSION_COOKIE_NAME}={renewed}"
-        logger.info("Adopted a renewed Claude session cookie")
+            yield PackageClient(self._session_token, org_id=org_id)
+        except CloudflareChallengeError as e:
+            if e.status_code in _TEMPORARY_BLOCK_STATUSES:
+                raise HTTPError(f"HTTP Error {e.status_code}: blocked by Cloudflare") from e
+            raise
 
     def check_token(self) -> TokenStatus:
         """Probe whether claude.ai still accepts the *current* cookie.
@@ -161,51 +85,39 @@ class ClaudeClient:
         Bypasses the org-id cache on purpose: get_org_id() answers from memory after its
         first success, so it would happily report a long-since-revoked token as fine."""
         try:
-            response = self._request("GET", f"{BASE_URL}/organizations")
-        except AuthError:
-            return TokenStatus.INVALID
-        except RequestException:
+            with self._api() as api:
+                api.orgs.list()
+        except (CloudflareChallengeError, RequestException, ValueError):
+            # None of these is claude.ai's verdict on the token: a block in front of it, a
+            # failed request, or a 200 whose body isn't JSON (ValueError). The first is an
+            # AuthError too, so this has to come before the clause below.
             logger.warning("Could not verify the current session token", exc_info=True)
             return TokenStatus.UNKNOWN
-        if response.status_code != HTTPStatus.OK:
-            logger.warning(
-                "Unexpected status %d verifying the current session token",
-                response.status_code,
-            )
-            return TokenStatus.UNKNOWN
+        except AuthError:
+            return TokenStatus.INVALID
         return TokenStatus.VALID
 
     def get_org_id(self) -> str:
+        """The account's first org with chats. An account can have several, and the bot has
+        always used the first."""
         org_id = self._org_id_cache
         if org_id is None:
-            response = self._request("GET", f"{BASE_URL}/organizations")
-            response.raise_for_status()
-
-            for org in response.json():
-                if "chat" in org["capabilities"] or "claude_pro" in org["capabilities"]:
-                    org_id = str(org["uuid"])
-                    break
-            else:
+            with self._api() as api:
+                org_ids = api.orgs.chat_capable_ids()
+            if not org_ids:
                 raise ValueError("No organization found with 'chat' or 'claude_pro' capabilities")
+            org_id = org_ids[0]
             self._org_id_cache = org_id
         return org_id
-
-    def _check_auth(self, response: requests.Response) -> None:
-        if response.status_code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
-            raise AuthError(
-                "Claude session token is invalid or expired. "
-                "Update CLAUDE_SESSION_TOKEN with a fresh sessionKey cookie from claude.ai.",
-            )
 
     def list_projects(self) -> list[Project]:
         projects = self._projects_cache
         if projects is None:
-            response = self._request(
-                "GET",
-                f"{BASE_URL}/organizations/{self.get_org_id()}/projects",
-            )
-            response.raise_for_status()
-            projects = response.json()
+            org_id = self.get_org_id()
+            with self._api(org_id) as api:
+                # Without org_id this would list the projects of every org on the account.
+                listed = api.projects.list(org_id=org_id)
+            projects = [cast(Project, project) for _org_id, project in listed]
             self._projects_cache = projects
             if self._projects_persist_path is not None:
                 self._persist_projects(self._projects_persist_path, projects)
@@ -226,13 +138,12 @@ class ClaudeClient:
 
     def update_token(self, session_token: str) -> None:
         """Persist-before-activate: a fresh token is written to durable storage FIRST.
-        Only once that succeeds do the in-memory cookie and caches change — so a
+        Only once that succeeds do the in-memory token and caches change — so a
         persistence failure (raised to the caller) leaves the old token fully active
         instead of running live on a token that a restart would silently revert."""
         if self._persist_path is not None:
             self._persist_token(self._persist_path, session_token)
         self._session_token = session_token
-        self._cookie = f"{SESSION_COOKIE_NAME}={session_token}"
         self._org_id_cache = None
         self._projects_cache = None
 
@@ -248,29 +159,29 @@ class ClaudeClient:
             raise OSError(str(e)) from e
 
     def list_docs(self, project_id: str) -> list[Doc]:
-        response = self._request(
-            "GET",
-            f"{BASE_URL}/organizations/{self.get_org_id()}/projects/{project_id}/docs",
-        )
-        response.raise_for_status()
-        return response.json()
+        with self._api(self.get_org_id()) as api:
+            return cast(list[Doc], api.docs.list(project_id))
 
     def delete_doc(self, project_id: str, doc_uuid: str) -> None:
-        response = self._request(
-            "DELETE",
-            f"{BASE_URL}/organizations/{self.get_org_id()}/projects/{project_id}/docs/{doc_uuid}",
-        )
-        response.raise_for_status()
+        with self._api(self.get_org_id()) as api:
+            api.docs.rm(project_id, doc_uuid)
 
     def upload_content(self, project_id: str, content: str, file_name: str) -> None:
-        url = f"{BASE_URL}/organizations/{self.get_org_id()}/projects/{project_id}/docs"
-        payload = {"file_name": file_name, "content": content}
-
-        response = self._request("POST", url, data=json.dumps(payload))
-
-        if response.status_code != HTTPStatus.CREATED:
-            logger.error("Upload failed: %d %s", response.status_code, response.text)
-            response.raise_for_status()
+        """Create the doc. Never replaces or deletes one with the same name: the bot has its
+        own duplicate rules (see upload_service.py)."""
+        org_id = self.get_org_id()
+        try:
+            with self._api(org_id) as api:
+                api.docs.create(project_id, content, file_name)
+        except UploadError as e:
+            # A 2xx, so the doc is probably there. No caller handles UploadError: raised, it
+            # would leave the queue entry in_flight until a restart. The trade-off is that a
+            # 2xx that didn't create the doc is reported as saved.
+            logger.warning("Counting the upload as done: %s", e)
+        except HTTPError as e:
+            body = e.response.text if e.response is not None else ""
+            logger.error("Upload failed: %s %s", e, body)
+            raise
 
 
 def get_org_id_for_token(token: str) -> str:

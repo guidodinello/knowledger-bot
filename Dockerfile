@@ -19,9 +19,21 @@ WORKDIR /app
 # the build. Dependabot cannot track a COPY --from reference, so this is bumped by hand.
 COPY --from=ghcr.io/astral-sh/uv:0.11.29 /uv /usr/local/bin/uv
 
-COPY pyproject.toml uv.lock README.md ./
+# Dependencies go first and on their own, so a code change reuses this layer and only a
+# dependency change clones again.
+#
+# uv needs the git program to fetch claude-client and logger, whose sources are GitHub
+# repos. It's added and removed inside one RUN, so it never reaches the image. --no-cache
+# keeps the clones out too. git is unpinned on purpose: pinned apk revisions are what used
+# to break on every Alpine bump (see above), and this one only runs at build time.
+COPY pyproject.toml uv.lock ./
+# hadolint ignore=DL3018
+RUN apk add --no-cache --virtual .build-deps git \
+    && uv sync --frozen --no-dev --no-install-project --no-cache \
+    && apk del .build-deps
+
+COPY README.md main.py ./
 COPY knowledger/ knowledger/
-COPY main.py .
 
 # Persistent state (poller_state.json, petition_queue.json, channels.json) lives here,
 # bind-mounted to a host dir at runtime (see deploy.sh). Set as an image ENV rather than in
