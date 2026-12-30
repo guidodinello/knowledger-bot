@@ -5,6 +5,7 @@ import os
 import sys
 from pathlib import Path
 
+from curl_cffi.requests.exceptions import RequestException
 from dotenv import load_dotenv
 
 from knowledger.claude_client import AuthError, ClaudeClient
@@ -22,9 +23,7 @@ from knowledger.youtube import build_doc_name, extract_video_id, fetch_video_met
 def _pick_project(client: ClaudeClient, name: str | None) -> tuple[str, str]:
     try:
         projects = client.list_projects()
-    except AuthError:
-        raise
-    except Exception as e:
+    except RequestException as e:
         print(f"Error fetching projects: {e}", file=sys.stderr)
         sys.exit(1)
     if not projects:
@@ -96,7 +95,7 @@ def main() -> None:
     print("Fetching video metadata...")
     try:
         metadata = fetch_video_metadata(args.url)
-    except Exception as e:
+    except (RequestException, ValueError) as e:
         print(f"Error fetching video info: {e}", file=sys.stderr)
         sys.exit(1)
 
