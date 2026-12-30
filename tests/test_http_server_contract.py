@@ -345,7 +345,7 @@ def test_another_accounts_token_is_refused_and_changes_nothing(
         ),
     )
 
-    assert status == 403
+    assert status == HTTPStatus.FORBIDDEN
     assert body == {"error": "token belongs to wrong account"}
     assert [request.token for request in claude_http.sent] == ["other-token"]
     assert saved.read_bytes() == before
@@ -363,7 +363,7 @@ def test_the_configured_accounts_token_is_adopted(
         _post(one_account_config, {"secret": "s3cr3t", "token": "new-token"}, client),
     )
 
-    assert status == 200
+    assert status == HTTPStatus.OK
     assert body == {"outcome": "adopted"}
     assert json.loads(saved.read_text()) == {"token": "new-token"}
     assert claude_http.token_used_by(client) == "new-token"
@@ -382,7 +382,7 @@ def test_a_token_that_cannot_be_saved_is_not_used(
         _post(_config(), {"secret": "s3cr3t", "token": "new-token"}, client),
     )
 
-    assert status == 500
+    assert status == HTTPStatus.INTERNAL_SERVER_ERROR
     assert body == {"error": "failed to persist token"}
     assert _uploads(claude_http) == []
     assert claude_http.token_used_by(client) == "initial-token"

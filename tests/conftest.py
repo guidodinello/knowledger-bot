@@ -1,7 +1,8 @@
-"""What every test gets: no internet, and a fake claude.ai at the HTTP boundary.
+"""No internet for any test, and a fake claude.ai at the HTTP boundary for those that ask.
 
-The fake replaces `curl_cffi.requests.Session.request`, which every curl_cffi call goes through,
-so the claude-client package runs for real and nothing here depends on its internals."""
+The fake, `claude_http`, replaces `curl_cffi.requests.Session.request`, which every curl_cffi
+call goes through, so the claude-client package runs for real and nothing here depends on its
+internals."""
 
 import ipaddress
 import json
@@ -72,7 +73,7 @@ def _guard_socket(event: str, args: tuple[Any, ...]) -> None:
     if address is None or sock.family == socket.AF_UNIX:
         return
     if not _is_local(address[0]):
-        _block(f"socket to {address!r}")
+        _block(f"{event} to {address!r}")
 
 
 _real_setopt = Curl.setopt

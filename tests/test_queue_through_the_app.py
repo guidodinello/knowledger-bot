@@ -2,7 +2,7 @@
 gets from the same messages and buttons.
 
 Messages and button taps go through the bot's real application, with Telegram and claude.ai
-faked at the HTTP level. Only the two calls to YouTube are replaced. A video counts as
+faked at the HTTP level. Only the calls to YouTube are replaced. A video counts as
 "still waiting" when a later /refresh saves it.
 """
 

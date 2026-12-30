@@ -55,6 +55,29 @@ def test_socket_in_a_worker_thread():
     worker.join()
 
 
+# connect(), sendto() and sendmsg() on an address look no name up first, unlike
+# create_connection() above, so nothing but their own check can stop them.
+def on_a_raw_socket(kind, send):
+    with socket.socket(socket.AF_INET, kind) as sock:
+        sock.settimeout(1)
+        send(sock)
+
+
+def test_raw_connect():
+    swallowed(lambda: on_a_raw_socket(socket.SOCK_STREAM, lambda s: s.connect((OUTSIDE, 80))))
+
+
+def test_raw_sendto():
+    swallowed(lambda: on_a_raw_socket(socket.SOCK_DGRAM, lambda s: s.sendto(b"x", (OUTSIDE, 9))))
+
+
+def test_raw_sendmsg():
+    def send(sock):
+        sock.sendmsg([b"x"], [], 0, (OUTSIDE, 9))
+
+    swallowed(lambda: on_a_raw_socket(socket.SOCK_DGRAM, send))
+
+
 def test_curl_in_the_body():
     swallowed(use_curl)
 
@@ -131,6 +154,11 @@ BLOCKED_IN_THE_BODY = (
     "test_curl_streamed",
     "test_curl_async",
 )
+RAW_SENDS = {
+    "test_raw_connect": "socket.connect to ('192.0.2.1', 80)",
+    "test_raw_sendto": "socket.sendto to ('192.0.2.1', 9)",
+    "test_raw_sendmsg": "socket.sendmsg to ('192.0.2.1', 9)",
+}
 BLOCKED_IN_CLEANUP = ("test_socket_in_cleanup", "test_curl_in_cleanup")
 ALLOWED = (
     "test_local_socket[127.0.0.1]",
@@ -177,6 +205,17 @@ def test_reaching_out_fails_the_test(results: dict[str, list[tuple[str, str]]], 
     [(kind, message)] = results[name]
     assert kind == "failure"
     assert "tried to reach the internet" in message
+
+
+@pytest.mark.parametrize(("name", "blocked"), RAW_SENDS.items())
+def test_a_raw_send_is_blocked_by_its_own_check(
+    results: dict[str, list[tuple[str, str]]],
+    name: str,
+    blocked: str,
+) -> None:
+    [(kind, message)] = results[name]
+    assert kind == "failure"
+    assert blocked in message
 
 
 @pytest.mark.parametrize("name", BLOCKED_IN_CLEANUP)
