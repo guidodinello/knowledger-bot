@@ -1,0 +1,344 @@
+"""What the bot's adapter promises its callers, with claude.ai faked at the HTTP boundary (see
+conftest.py) and the real claude-client package in between."""
+
+import json
+import logging
+from collections.abc import Callable
+from http import HTTPStatus
+
+import pytest
+from curl_cffi.requests import Response
+from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError
+from curl_cffi.requests.exceptions import HTTPError, RequestException, Timeout
+
+from knowledger.claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
+from knowledger.upload_service import AlreadyExists, RetryPending, TranscriptUploadService
+from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
+
+TOKEN = "sk-ant-sid01-synthetic"
+PROJECT = f"/organizations/{ORG_ID}/projects/p1"
+
+INVALID_SESSION = http_response(
+    HTTPStatus.FORBIDDEN,
+    {
+        "type": "error",
+        "error": {
+            "type": "permission_error",
+            "details": {"error_code": "account_session_invalid"},
+        },
+    },
+)
+FORBIDDEN = http_response(
+    HTTPStatus.FORBIDDEN,
+    {"type": "error", "error": {"type": "permission_error"}},
+)
+CHALLENGE_HTML = "<title>Just a moment...</title>"
+UNRECOGNISED_403 = http_response(HTTPStatus.FORBIDDEN, "<h1>Blocked</h1>", {"server": "proxy"})
+
+ASKS_FOR_A_NEW_TOKEN = [
+    pytest.param(http_response(HTTPStatus.UNAUTHORIZED, {}), id="401"),
+    pytest.param(INVALID_SESSION, id="403-invalid-session"),
+    pytest.param(FORBIDDEN, id="403-other"),
+    pytest.param(http_response(HTTPStatus.FORBIDDEN, CHALLENGE_HTML), id="403-cloudflare"),
+    pytest.param(UNRECOGNISED_403, id="403-unrecognised"),
+]
+IS_RETRIED = [
+    pytest.param(http_response(HTTPStatus.NOT_FOUND, {}), HTTPError, id="404"),
+    pytest.param(http_response(HTTPStatus.CONTENT_TOO_LARGE, {}), HTTPError, id="413"),
+    pytest.param(http_response(HTTPStatus.TOO_MANY_REQUESTS, {}), HTTPError, id="429"),
+    pytest.param(http_response(HTTPStatus.INTERNAL_SERVER_ERROR, {}), HTTPError, id="500"),
+    pytest.param(http_response(HTTPStatus.SERVICE_UNAVAILABLE, {}), HTTPError, id="503"),
+    pytest.param(
+        http_response(HTTPStatus.TOO_MANY_REQUESTS, CHALLENGE_HTML),
+        HTTPError,
+        id="429-cloudflare",
+    ),
+    pytest.param(
+        http_response(HTTPStatus.SERVICE_UNAVAILABLE, CHALLENGE_HTML),
+        HTTPError,
+        id="503-cloudflare",
+    ),
+    pytest.param(Timeout("timed out"), Timeout, id="timeout"),
+    pytest.param(CurlConnectionError("reset"), RequestException, id="network"),
+]
+
+OPERATIONS = [
+    pytest.param("GET", "/organizations", ClaudeClient.get_org_id, id="get_org_id"),
+    pytest.param(
+        "GET",
+        f"/organizations/{ORG_ID}/projects",
+        ClaudeClient.list_projects,
+        id="list_projects",
+    ),
+    pytest.param("GET", f"{PROJECT}/docs", lambda c: c.list_docs("p1"), id="list_docs"),
+    pytest.param("DELETE", f"{PROJECT}/docs/d1", lambda c: c.delete_doc("p1", "d1"), id="delete"),
+    pytest.param(
+        "POST", f"{PROJECT}/docs", lambda c: c.upload_content("p1", "x", "n"), id="upload"
+    ),
+]
+
+type Operation = Callable[[ClaudeClient], object]
+
+
+# --- which errors the callers see --------------------------------------------------
+
+
+@pytest.mark.parametrize(("method", "path", "operation"), OPERATIONS)
+@pytest.mark.parametrize("answer", ASKS_FOR_A_NEW_TOKEN)
+def test_a_refused_request_raises_auth_error(
+    claude_http: FakeClaudeHttp,
+    method: str,
+    path: str,
+    operation: Operation,
+    answer: Response,
+) -> None:
+    claude_http.reply(method, path, answer)
+
+    with pytest.raises(AuthError):
+        operation(ClaudeClient(TOKEN))
+
+
+@pytest.mark.parametrize(("method", "path", "operation"), OPERATIONS)
+@pytest.mark.parametrize(("answer", "error"), IS_RETRIED)
+def test_any_other_failure_raises_the_request_exception_that_callers_retry(
+    claude_http: FakeClaudeHttp,
+    method: str,
+    path: str,
+    operation: Operation,
+    answer: Response | Exception,
+    error: type[RequestException],
+) -> None:
+    claude_http.reply(method, path, answer)
+
+    with pytest.raises(error):
+        operation(ClaudeClient(TOKEN))
+
+
+# --- check_token -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        pytest.param(http_response(body=[]), TokenStatus.VALID, id="200"),
+        pytest.param(http_response(HTTPStatus.UNAUTHORIZED, {}), TokenStatus.INVALID, id="401"),
+        pytest.param(INVALID_SESSION, TokenStatus.INVALID, id="403-invalid-session"),
+        pytest.param(FORBIDDEN, TokenStatus.INVALID, id="403-other"),
+        pytest.param(
+            http_response(HTTPStatus.FORBIDDEN, CHALLENGE_HTML),
+            TokenStatus.INVALID,
+            id="403-cloudflare",
+        ),
+        pytest.param(UNRECOGNISED_403, TokenStatus.INVALID, id="403-unrecognised"),
+        pytest.param(
+            http_response(HTTPStatus.SERVICE_UNAVAILABLE, CHALLENGE_HTML),
+            TokenStatus.UNKNOWN,
+            id="503-cloudflare",
+        ),
+        pytest.param(
+            http_response(HTTPStatus.INTERNAL_SERVER_ERROR, {}),
+            TokenStatus.UNKNOWN,
+            id="500",
+        ),
+        pytest.param(http_response(body="<html>"), TokenStatus.UNKNOWN, id="200-not-json"),
+        pytest.param(Timeout("timed out"), TokenStatus.UNKNOWN, id="timeout"),
+        pytest.param(CurlConnectionError("reset"), TokenStatus.UNKNOWN, id="network"),
+    ],
+)
+def test_check_token_reports_a_dead_token_only_when_claude_refuses_it(
+    claude_http: FakeClaudeHttp,
+    answer: Response | Exception,
+    status: TokenStatus,
+) -> None:
+    claude_http.reply("GET", "/organizations", answer)
+
+    assert ClaudeClient(TOKEN).check_token() is status
+
+
+def test_check_token_lets_programming_errors_surface(claude_http: FakeClaudeHttp) -> None:
+    """Only transport failures mean UNKNOWN. A defect in the request path must propagate
+    rather than be laundered into a 503 that reads as "Claude was unreachable"."""
+    claude_http.reply("GET", "/organizations", AttributeError("typo in the request path"))
+
+    with pytest.raises(AttributeError, match="typo in the request path"):
+        ClaudeClient(TOKEN).check_token()
+
+
+def test_check_token_asks_claude_even_when_the_org_is_cached(claude_http: FakeClaudeHttp) -> None:
+    """Answering from the org cache would report a revoked token as VALID forever, because
+    get_org_id() never touches the network again after its first success."""
+    client = ClaudeClient(TOKEN)
+    client.get_org_id()
+    claude_http.reply("GET", "/organizations", INVALID_SESSION)
+
+    assert client.check_token() is TokenStatus.INVALID
+
+
+# --- orgs --------------------------------------------------------------------------
+
+
+def test_an_account_with_several_orgs_always_uses_the_first_one_with_chats(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    claude_http.reply(
+        "GET",
+        "/organizations",
+        http_response(
+            body=[
+                {"uuid": "api-only", "capabilities": ["api"]},
+                {"uuid": ORG_ID, "capabilities": ["claude_pro"]},
+                {"uuid": "org-2", "capabilities": ["chat"]},
+            ],
+        ),
+    )
+    projects = [{"uuid": "p1", "name": "Investments"}]
+    claude_http.reply("GET", f"/organizations/{ORG_ID}/projects", http_response(body=projects))
+    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[]))
+    claude_http.reply("DELETE", f"{PROJECT}/docs/d1", http_response(HTTPStatus.NO_CONTENT))
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
+    client = ClaudeClient(TOKEN)
+
+    # A request to any other org has no answer registered, so it would fail.
+    assert client.list_projects() == projects
+    assert client.list_docs("p1") == []
+    client.delete_doc("p1", "d1")
+    client.upload_content("p1", "text", "name")
+
+    assert claude_http.calls("POST") == [f"{API}{PROJECT}/docs"]
+
+
+def test_an_account_without_chats_is_reported(claude_http: FakeClaudeHttp) -> None:
+    claude_http.reply(
+        "GET",
+        "/organizations",
+        http_response(body=[{"uuid": "api-only", "capabilities": ["api"]}]),
+    )
+
+    with pytest.raises(ValueError, match="No organization found"):
+        ClaudeClient(TOKEN).get_org_id()
+
+
+# --- uploads -----------------------------------------------------------------------
+
+
+def test_an_upload_is_a_single_post_that_replaces_nothing(claude_http: FakeClaudeHttp) -> None:
+    """Listing or deleting has no answer registered, so either would fail the test."""
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
+
+    ClaudeClient(TOKEN).upload_content("p1", "the transcript", "Youtube - A - B")
+
+    org_lookup, post = claude_http.sent
+    assert org_lookup.url == f"{API}/organizations"
+    assert (post.method, post.url) == ("POST", f"{API}{PROJECT}/docs")
+    assert json.loads(post.body or "") == {
+        "file_name": "Youtube - A - B",
+        "content": "the transcript",
+    }
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(http_response(HTTPStatus.OK, {}), id="200"),
+        pytest.param(http_response(HTTPStatus.CREATED, "<html>"), id="201-unreadable"),
+    ],
+)
+def test_an_accepted_upload_with_an_odd_answer_counts_as_done(
+    claude_http: FakeClaudeHttp,
+    caplog: pytest.LogCaptureFixture,
+    answer: Response,
+) -> None:
+    claude_http.reply("POST", f"{PROJECT}/docs", answer)
+
+    ClaudeClient(TOKEN).upload_content("p1", "x", "name")
+
+    assert [record.levelno for record in caplog.records] == [logging.WARNING]
+    assert "Counting the upload as done" in caplog.text
+
+
+def test_an_upload_that_landed_but_timed_out_is_not_uploaded_again(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    claude_http.reply(
+        "GET",
+        f"{PROJECT}/docs",
+        http_response(body=[]),
+        http_response(body=[{"uuid": "d1", "file_name": "name"}]),
+    )
+    claude_http.reply("POST", f"{PROJECT}/docs", Timeout("timed out"))
+    service = TranscriptUploadService(ClaudeClient(TOKEN))
+
+    assert isinstance(service.upload("p1", "x", "name"), RetryPending)
+    assert service.upload("p1", "x", "name") == AlreadyExists()
+
+    assert len(claude_http.calls("POST")) == 1
+
+
+# --- the token ---------------------------------------------------------------------
+
+
+def test_a_new_token_is_used_by_the_next_call_and_looks_up_its_own_org(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    client = ClaudeClient("old-token")
+    client.get_org_id()
+    claude_http.reply(
+        "GET",
+        "/organizations",
+        http_response(body=[{"uuid": "other-org", "capabilities": ["chat"]}]),
+    )
+
+    client.update_token("new-token")
+
+    assert client.get_org_id() == "other-org"
+    assert claude_http.sent[-1].token == "new-token"
+
+
+def test_a_pasted_token_is_validated_with_that_token(claude_http: FakeClaudeHttp) -> None:
+    assert get_org_id_for_token("pasted") == ORG_ID
+    assert [request.token for request in claude_http.sent] == ["pasted"]
+
+
+def test_an_empty_token_never_falls_back_to_the_environment(
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The package reads CLAUDE_SESSION_TOKEN when it gets no token, which would validate
+    the bot's token in place of the pasted one."""
+    monkeypatch.setenv("CLAUDE_SESSION_TOKEN", "token-from-env")
+
+    with pytest.raises(AuthError, match="empty"):
+        get_org_id_for_token("")
+
+    assert claude_http.sent == []
+
+
+@pytest.mark.parametrize(("method", "path", "operation"), OPERATIONS)
+@pytest.mark.parametrize(
+    "answer",
+    [*ASKS_FOR_A_NEW_TOKEN, *(pytest.param(p.values[0], id=p.id) for p in IS_RETRIED)],
+)
+def test_a_failure_never_shows_the_token(
+    claude_http: FakeClaudeHttp,
+    caplog: pytest.LogCaptureFixture,
+    method: str,
+    path: str,
+    operation: Operation,
+    answer: Response | Exception,
+) -> None:
+    caplog.set_level(logging.DEBUG)
+    claude_http.reply(method, path, answer)
+    client = ClaudeClient(TOKEN)
+
+    with pytest.raises((AuthError, RequestException)) as raised:
+        operation(client)
+    client.check_token()
+    logging.getLogger(__name__).error("call failed", exc_info=raised.value)
+
+    assert claude_http.sent[-1].token == TOKEN
+    assert "call failed" in caplog.text
+    assert TOKEN not in caplog.text
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
