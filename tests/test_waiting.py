@@ -476,21 +476,53 @@ def test_two_copies_are_reported_even_if_the_version_before_reported_the_overwri
     assert any("the project has two copies" in text for text in world.app.bot.texts)
 
 
-def test_a_sent_copy_that_cannot_be_checked_is_not_an_upload_that_fails(world: World) -> None:
+CANNOT_LIST = pytest.mark.parametrize(
+    "error",
+    [RequestException("no"), ForbiddenError("no"), BLOCK],
+    ids=["fails", "forbidden", "blocked"],
+)
+OLD_COPY = {"uuid": "old copy", "file_name": "Queued Title v"}
+
+
+@CANNOT_LIST
+def test_a_sent_copy_that_cannot_be_checked_is_not_an_upload_that_fails(
+    world: World,
+    error: Exception,
+) -> None:
     queue = QueueLoop(world)
     queue.put("v", overwrite_doc_uuid="old copy")
-    old_copy = {"uuid": "old copy", "file_name": "Queued Title v"}
-    no = RequestException("no")
-    with patch.object(world.client, "list_docs", side_effect=[[old_copy], no, no, no]):
+    with patch.object(world.client, "list_docs", side_effect=[[OLD_COPY], *[error] * 4]):
         _check(queue)
-        world.clock.wait(hours=6)
+        world.clock.wait(hours=5, minutes=55)
         _check(queue)
-        world.clock.wait(hours=24)
+        assert world.app.bot.texts == []
+        world.clock.ahead += A_MOMENT
+        _check(queue)
+        world.clock.wait(days=2)
         _check(queue)
 
     [text] = world.app.bot.texts
     assert "I sent the new copy, but I can't read the project to check it" in text
+    assert "couldn't save" not in text
     assert world.client.saved == ["text of v"]
+
+
+@CANNOT_LIST
+def test_a_project_that_is_gone_after_the_copy_was_sent_is_reported(
+    world: World,
+    error: Exception,
+) -> None:
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    elsewhere = [{"uuid": "another", "name": "Another"}]
+    with (
+        patch.object(world.client, "list_docs", side_effect=[[OLD_COPY], error]),
+        patch.object(world.client, "fetch_projects", return_value=elsewhere),
+    ):
+        _check(queue)
+
+    [text] = world.app.bot.texts
+    assert "Its project isn't in your Claude account" in text
 
 
 def test_two_copies_are_reported_after_another_problem_of_the_same_overwrite(

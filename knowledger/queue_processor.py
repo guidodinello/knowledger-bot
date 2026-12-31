@@ -181,7 +181,10 @@ class QueueProcessor:
         # Whether claude.ai answers 403 or 404 for a project that is gone isn't known, so the
         # project list decides. One request for all the entries, and only after a failure.
         projects: set[str] | None = None
-        if any(reason not in _SAY_NOTHING_OF_THE_PROJECT for _, reason, _ in failed):
+        if any(
+            step is Step.CHECKING or reason not in _SAY_NOTHING_OF_THE_PROJECT
+            for _, reason, step in failed
+        ):
             projects = await _fresh_project_ids(client)
             if projects is not None:
                 self._reported.listing_works()
@@ -352,7 +355,7 @@ async def _confirm(telegram_app: BotApp, entry: QueueEntry) -> None:
 
 def _reason(outcome: DeferredForAuth | RetryPending) -> WaitReason:
     match outcome:
-        case DeferredForAuth(step=step, refusal=refusal) if step is not Step.DELETING:
+        case DeferredForAuth(step=step, refusal=refusal) if step not in UNFINISHED_EXPLANATIONS:
             return refusal_reason(refusal)
         case _ if outcome.step in UNFINISHED_EXPLANATIONS:
             return WaitReason.OVERWRITE_UNFINISHED
