@@ -117,6 +117,24 @@ Some things don't go back with the old bot: state files that the new version alr
 and the server's `.env` and `cookies.txt` after a bad `./deploy.sh env` or `cookies`. The old bot
 runs with its old settings, but it reads the new `cookies.txt`, and the next deploy reads both.
 
+### Old images
+
+Once the new bot is confirmed, the deploy removes the bot's images that no container on the
+server uses, so that they don't fill the disk. The images of the containers above stay. An image
+is the bot's only if its repository is the one being deployed, `ghcr.io/<owner>/knowledger`.
+Everything else on the server is left alone, and so is any image in doubt. The deploy says how
+many it removes and how many stay. If it can't remove them, it says so and still passes.
+
+The deploy never removes an image without a tag, because it can't be sure whose it is. The bot's
+own can be left behind that way, for example when the same commit is built again. To see them
+and remove one, on the server:
+
+```bash
+docker images --filter dangling=true \
+  --filter label=org.opencontainers.image.source=https://github.com/guidodinello/knowledger-bot
+docker rmi <IMAGE ID>
+```
+
 ### Going back by hand
 
 For a deploy that passed but misbehaves later. On the server, with no deploy running:

@@ -5,12 +5,15 @@
 #   DOCKER_CONTEXT=desktop-linux scripts/rehearse_deploy.sh [script to rehearse]
 #
 # Every container and image it creates has a name of its own and is removed at the end, also
-# after a failure. They can't use --rm: Docker refuses it together with --restart, and
+# after a failure. It never removes anyone else's: the images it builds carry a label of their
+# own, and the stand-in for docker refuses to let the deploy remove any other image.
+# The containers can't use --rm: Docker refuses it together with --restart, and
 # restarts are part of what the deploy looks at.
 set -euo pipefail
 
 script="$(realpath "${1:-"$(dirname "$0")/remote_deploy.sh"}")"
 run="rehearsal-$$"
+label="knowledger-rehearsal=$run"
 work="$(mktemp -d)"
 
 cleanup() {
@@ -21,8 +24,9 @@ cleanup() {
     # Unquoted on purpose: one argument per container id.
     # shellcheck disable=SC2086
     [[ -z "$ids" ]] || docker rm -f $ids >/dev/null || true
-    docker rmi -f "$run:up" "$run:other" "$run:exits" "$run:exits-later" "$run:no-command" \
-        >/dev/null 2>&1 || true
+    ids="$(docker images -aq --filter "label=$label" | sort -u)"
+    # shellcheck disable=SC2086
+    [[ -z "$ids" ]] || docker rmi -f $ids >/dev/null 2>&1 || true
     rm -rf "$work"
 }
 trap cleanup EXIT
@@ -32,12 +36,19 @@ build_image() {
     local tag="$1" command="$2"
     docker build -q -t "$run:$tag" - >/dev/null <<DOCKERFILE
 FROM busybox:1.37
+LABEL $label
 CMD $command
 DOCKERFILE
 }
 
+# An image built on one of the shared ones, with a label that gives it an id of its own.
+build_variant() {
+    local from="$1" name="$2"
+    printf 'FROM %s\nLABEL fixture=%s\n' "$run:$from" "$name" | docker build -q -t "$name" - >/dev/null
+}
+
 # The deploy runs the real docker, except for what would reach outside this rehearsal: a pull
-# from the registry, and a prune of every unused image on this machine.
+# from the registry, and removing images that aren't the scenario's own.
 write_stand_ins() {
     local docker_path
     docker_path="$(command -v docker)"
@@ -45,9 +56,48 @@ write_stand_ins() {
     cat >"$work/bin/docker" <<STUB
 #!/bin/sh
 case "\$1 \$2" in
-    "pull "*) exit "\${FAIL_PULL:-0}" ;;
-    "image prune") exit 0 ;;
+    "pull "*)
+        [ -z "\${FAIL_PULL:-}" ] || exit 1
+        # As a registry would: each scenario has a repository and images of its own, so that
+        # one scenario's cleanup can't remove what another still needs.
+        "$docker_path" image inspect "\$2" >/dev/null 2>&1 && exit 0
+        printf 'FROM %s\\nLABEL scenario=%s\\n' "$run:\${2##*:}" "\$BOT_NAME" |
+            "$docker_path" build -q -t "\$2" - >/dev/null
+        exit
+        ;;
+    *" prune")
+        # This runs against a real Docker, so it never prunes, and the scenario fails.
+        echo "\$*" >>"\$HOME/outside"
+        exit 0
+        ;;
+    "rmi "* | "image rm" | "image remove")
+        # The same for removing an image that isn't this scenario's own, or forcing it.
+        for arg; do
+            case "\$arg" in
+                rmi | image | rm | remove | "\$BOT_NAME":*) ;;
+                *)
+                    echo "\$*" >>"\$HOME/outside"
+                    exit 1
+                    ;;
+            esac
+        done
+        [ "\${FAIL_CLEANUP:-}" != remove ] || exit 1
+        ;;
+    "ps -aq") [ "\${FAIL_CLEANUP:-}" != list ] || exit 1 ;;
+    "images "*)
+        case "\${FAIL_CLEANUP:-}" in
+            images) exit 1 ;;
+            # As if the two commands didn't write image ids the same way.
+            ids)
+                "$docker_path" "\$@" | sed 's/sha256:/other:/'
+                exit
+                ;;
+        esac
+        ;;
     "container inspect" | "ps -a")
+        case "\$*" in
+            *.Config.Image*) [ "\${FAIL_CLEANUP:-}" != inspect ] || exit 1 ;;
+        esac
         # The first time the script looks for a container, as if Docker had a hiccup.
         if [ -n "\${FAIL_FIRST_LOOKUP:-}" ] && mkdir "\$HOME/failed-lookup" 2>/dev/null; then
             echo "docker failed" >&2
@@ -91,7 +141,7 @@ run_script() {
     shift
     env PATH="$work/bin:$PATH" "$@" \
         HOME="$home" DOCKER_CONFIG="${DOCKER_CONFIG:-$HOME/.docker}" \
-        IMAGE="$run:$tag" BOT_NAME="$bot" WATCH_SECONDS=8 \
+        IMAGE="$bot:$tag" BOT_NAME="$bot" WATCH_SECONDS=8 \
         sh -s <"$script" 2>&1
 }
 
@@ -157,11 +207,24 @@ check_previous_is_old() {
         "$(inspect '{{.Id}} {{.State.Status}}' "$bot-previous")"
 }
 
+# The tags in this scenario's repository, e.g. "other third".
+tags() {
+    docker images --format '{{.Tag}}' "$bot" | sort | tr '\n' ' ' | sed 's/ $//'
+}
+
+has_image() {
+    docker image inspect "$1" >/dev/null 2>&1 && echo yes || echo no
+}
+
+said() {
+    grep -c "$1" "$home/output" || true
+}
+
 check_bad_image() {
     local tag="$1"
     deploy "$tag"
     check_old_is_back
-    check "the failed one is kept, stopped" "$run:$tag exited" \
+    check "the failed one is kept, stopped" "$bot:$tag exited" \
         "$(inspect '{{.Config.Image}} {{.State.Status}}' "$bot-failed")"
     check "the bot's own output isn't printed" 0 "$(grep -c bot-output "$home/output" || true)"
     deploy up
@@ -224,7 +287,7 @@ image_that_exits_after_3_seconds() {
 docker_run_leaves_a_dead_container() {
     deploy no-command
     check_old_is_back
-    check "the failed one is kept" "$run:no-command" "$(inspect '{{.Config.Image}}' "$bot-failed")"
+    check "the failed one is kept" "$bot:no-command" "$(inspect '{{.Config.Image}}' "$bot-failed")"
 }
 
 docker_run_leaves_no_container() {
@@ -326,6 +389,71 @@ bad_first_install() {
     check_deploy_fails
 }
 
+# --- Scenarios for removing old images. They run one at a time. ---
+
+old_images_are_removed() {
+    deploy other
+    deploy third
+    check_deploy_passes
+    check "only the running and previous images are left" "other third" "$(tags)"
+    check "it says how many" 1 "$(said "Removing 1 old images of this bot, keeping 2")"
+    check "no image name is printed" 0 "$(said "$bot:")"
+    deploy up
+    check "and after the next one" "third up" "$(tags)"
+    # What `./deploy.sh env` does.
+    deploy up
+    check "and after the same image again" "third up" "$(tags)"
+    check "the previous bot can still be started" "$run-old_images_are_removed:third exited" \
+        "$(inspect '{{.Config.Image}} {{.State.Status}}' "$bot-previous")"
+}
+
+others_images_survive() {
+    local others=("$bot-extra:up" "$bot/tool:up" "registry.invalid/$bot:up") name untagged
+    for name in "${others[@]}"; do
+        build_variant up "$name"
+    done
+    untagged="$(printf 'FROM %s\nLABEL fixture=untagged-%s\n' "$run:up" "$bot" | docker build -q -)"
+    # One of this bot's old images that someone also gave a name of their own.
+    docker tag "$bot:up" "$bot-kept:mine"
+    deploy other
+    deploy third
+    check "the old image lost the bot's name" "other third" "$(tags)"
+    for name in "${others[@]}" "$bot-kept:mine"; do
+        check "${name//$bot/bot} is still there" yes "$(has_image "$name")"
+    done
+    check "an image with no name is still there" yes "$(has_image "$untagged")"
+}
+
+another_container_uses_an_old_image() {
+    docker create --name "$bot-bystander" "$bot:up" >/dev/null
+    deploy other
+    deploy third
+    check_deploy_passes
+    check "the image it uses stays" "other third up" "$(tags)"
+}
+
+cleanup_fails() {
+    build_variant up "$bot:stale"
+    deploy other
+    build_variant up "$bot:stale"
+    local failure
+    for failure in list inspect images ids remove; do
+        deploy other "FAIL_CLEANUP=$failure"
+        check_deploy_passes
+        check "$failure: the old image is still there" yes "$(has_image "$bot:stale")"
+        check "$failure: it says so" 1 "$(said "old images weren't removed")"
+    done
+    deploy other
+    check "it goes once Docker answers again" no "$(has_image "$bot:stale")"
+}
+
+failed_deploy_removes_nothing() {
+    build_variant up "$bot:stale"
+    deploy exits
+    check_old_is_back
+    check "the old image is still there" yes "$(has_image "$bot:stale")"
+}
+
 run_scenario() {
     local scenario="$1" failures=0 status=0 bot home old_id pid
     bot="$run-$scenario"
@@ -335,6 +463,11 @@ run_scenario() {
     deploy up
     old_id="$(inspect '{{.Id}}' "$bot")"
     "$scenario"
+    if [[ -e "$home/outside" ]]; then
+        echo "  FAIL  it tried to prune, or to remove an image that isn't its own:"
+        sed 's/^/        | /' "$home/outside"
+        failures=$((failures + 1))
+    fi
     [[ "$failures" -eq 0 ]]
 }
 
@@ -343,6 +476,7 @@ main() {
     local stay_up="trap 'echo clean stop; exit 0' TERM; while :; do sleep 1; done"
     build_image up "test -z \$BREAK || exit 1; $stay_up"
     build_image other ": another image; test -z \$BREAK || exit 1; $stay_up"
+    build_image third ": a third image; test -z \$BREAK || exit 1; $stay_up"
     build_image exits "echo bot-output; exit 1"
     build_image exits-later "sleep 3; exit 1"
     build_image no-command '["/does-not-exist"]'
@@ -366,6 +500,15 @@ main() {
         connection_is_lost
         bad_first_install
     )
+    # These check what was removed, and nothing is removed if a container disappears while the
+    # deploy is looking at them, as they do all the time with scenarios side by side.
+    local one_at_a_time=(
+        old_images_are_removed
+        others_images_survive
+        another_container_uses_an_old_image
+        cleanup_fails
+        failed_deploy_removes_nothing
+    )
     # At the same time, because most of each one is waiting.
     local scenario pids=() failed=0 i
     for scenario in "${scenarios[@]}"; do
@@ -376,6 +519,12 @@ main() {
         wait "${pids[i]}" || failed=$((failed + 1))
         echo "${scenarios[i]//_/ }"
         cat "$work/${scenarios[i]}.log"
+    done
+    for scenario in "${one_at_a_time[@]}"; do
+        run_scenario "$scenario" >"$work/$scenario.log" 2>&1 &
+        wait "$!" || failed=$((failed + 1))
+        echo "${scenario//_/ }"
+        cat "$work/$scenario.log"
     done
 
     if [[ "$failed" -gt 0 ]]; then

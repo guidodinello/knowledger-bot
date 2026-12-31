@@ -98,5 +98,6 @@ jobs:
           key: ${{ secrets.DEPLOY_SSH_KEY }}
           fingerprint: ${{ secrets.DEPLOY_HOST_FINGERPRINT }}
           # The script needs about 4 minutes plus the pull when it has to put the old bot back.
-          command_timeout: 10m
+          # The first removal of old images has about a hundred to get through, after the watch.
+          command_timeout: 20m
           script_path: scripts/remote_deploy.sh

@@ -147,6 +147,72 @@ promote_new() {
     docker rm -f "$BOT-replaced" >/dev/null 2>&1 || :
 }
 
+# Removes the images of this bot that no container uses, so that they don't fill the disk. That
+# keeps the images of $BOT and $BOT-previous. An image is this bot's only if its repository is
+# exactly the one in $IMAGE.
+#
+# In any doubt it stays. `set -e` is off in here, because the caller has a `||`, so each step
+# that can fail returns. What Docker prints is thrown away: it names images and containers, and
+# these logs are public.
+remove_old_images() {
+    # Without a clear tag, $repo wouldn't be the repository.
+    case "$IMAGE" in
+        *@*) return 1 ;;
+    esac
+    repo="${IMAGE%:*}"
+    case "${IMAGE#"$repo"}" in
+        "" | */*) return 1 ;;
+    esac
+
+    # Every container on the server, running or not, so that no image in use is removed.
+    containers="$(docker ps -aq --no-trunc 2>/dev/null)" || return 1
+    # Unquoted on purpose: one argument per container.
+    # shellcheck disable=SC2086
+    used="$(docker container inspect --format '{{.Name}} {{.Image}} {{.Config.Image}}' \
+        $containers 2>/dev/null)" || return 1
+    images="$(docker images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}' 2>/dev/null)" ||
+        return 1
+
+    old=
+    removing=0
+    keeping=0
+    running_stays=no
+    nl='
+'
+    while read -r id name tag; do
+        if [ "$name" != "$repo" ] || [ "$tag" = "<none>" ]; then
+            continue
+        fi
+        case "$nl$used$nl" in
+            *" $id "* | *" $name:$tag$nl"*)
+                keeping=$((keeping + 1))
+                case "$nl$used" in
+                    *"$nl/$BOT $id "*) running_stays=yes ;;
+                esac
+                ;;
+            *)
+                old="$old $name:$tag"
+                removing=$((removing + 1))
+                ;;
+        esac
+    done <<EOF
+$images
+EOF
+
+    # The running bot's image has to be among those that stay, found by its id. If it isn't,
+    # Docker is being read wrong, for example if two commands write an id differently.
+    [ "$running_stays" = yes ] || return 1
+    [ "$removing" -gt 0 ] || return 0
+    say "Removing $removing old images of this bot, keeping $keeping."
+    failed=0
+    # By name, never by id or with -f, so that another name for the same image survives.
+    # Unquoted on purpose: one image per word.
+    for ref in $old; do
+        docker rmi "$ref" >/dev/null 2>&1 || failed=$((failed + 1))
+    done
+    [ "$failed" -eq 0 ]
+}
+
 main() {
     trap on_exit EXIT
     trap 'exit 1' INT TERM
@@ -184,8 +250,7 @@ main() {
     restore=no
     promote_new
     say "The new bot is up."
-    # Keeps the image of the previous container: Docker never prunes one a container uses.
-    docker image prune -f || :
+    remove_old_images || say "Some old images weren't removed. The deploy is fine."
 }
 
 # Called on the last line, so the whole file is read before anything runs.
