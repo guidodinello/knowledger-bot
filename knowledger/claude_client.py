@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
-from typing import TypedDict, TypeGuard
+from typing import NotRequired, TypedDict, TypeGuard
 
 from claude_client import AuthError, CloudflareChallengeError, ForbiddenError, UploadError
 from claude_client import ClaudeClient as PackageClient
@@ -29,6 +29,7 @@ class Project(TypedDict):
 class Doc(TypedDict):
     uuid: str
     file_name: str  # "" for a document whose name is null, which never matches a name
+    content: NotRequired[str]  # the whole text; missing if claude.ai didn't list one
 
 
 def _is_project(entry: object) -> TypeGuard[Project]:
@@ -44,8 +45,12 @@ def _doc(entry: object) -> Doc:
     identified. It could be a copy of the video being saved, so skipping it could upload a
     second one."""
     match entry:
-        case {"uuid": str(uuid), "file_name": str() | None as file_name}:
-            return Doc(uuid=uuid, file_name=file_name or "")
+        case {"uuid": str(uuid), "file_name": str() | None as file_name, **rest}:
+            doc = Doc(uuid=uuid, file_name=file_name or "")
+            # Not an error if it's missing: only an overwrite needs it, and it can do without.
+            if isinstance(content := rest.get("content"), str):
+                doc["content"] = content
+            return doc
         case _:
             raise RequestException("claude.ai listed a document without a usable id or name")
 

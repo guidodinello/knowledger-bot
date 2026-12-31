@@ -111,13 +111,13 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
   | YouTube blocks the requests or doesn't answer | after 2 days | never |
   | Something blocks the way to claude.ai | 2 days after the first time it kept the video from being saved, if it happens again | never |
   | The upload to claude.ai fails | 24 hours after the video's first failed upload, if it fails again | never |
-  | An overwrite isn't finished, so the project may have no copy | after 6 hours | never |
+  | An overwrite saved the new copy and can't delete the old one, so the project has two | 6 hours after the video's first failed attempt, if it fails again | never |
   | The project is gone or refused, broken settings, or an unexpected error | at once | never |
   | A watched channel's feed can't be read | after 24 hours | never |
 
 - A link sent in chat gets its answer right away. If the video has no captions and was published in the last 3 days, or its date isn't known, it's retried like the ones from watched channels. An older one isn't.
 - One failing video never stops the others. The times above are counted from the dates in the state files and from `reported.json`, also under `DATA_DIR`, which holds what was already said. At most, deleting it repeats a message, makes a video without captions wait 3 more days, or skips the videos that a new channel published before its feed could first be read.
-- Failed uploads (e.g. due to an expired token) are queued and retried when the bot starts, every `POLL_INTERVAL_SECONDS`, and right after a successful token update or `/refresh`. An overwrite deletes the old copy first, so if the bot stops halfway, it uploads the new one when it starts again.
+- Failed uploads (e.g. due to an expired token) are queued and retried when the bot starts, every `POLL_INTERVAL_SECONDS`, and right after a successful token update or `/refresh`. An overwrite uploads the new copy, checks that it's in the project, and only then deletes the old one, so the project always has a copy. If the bot stops halfway, it finishes when it starts again. If the project is full, delete the old copy in claude.ai and the bot saves the new one by itself.
 
 ### Upgrading to the durable queue (breaking change)
 

@@ -24,6 +24,8 @@ from .telegram_format import subject
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Leftover,
+    Overwrite,
     Refusal,
     RetryPending,
     TranscriptUploadService,
@@ -47,12 +49,31 @@ _ADVICE = {
     ),
     WaitReason.PROJECT_REFUSED: ". If you no longer have access to it, /drop the video",
 }
-# Replaced by OVERWRITE_UNFINISHED, which can't wait as long as they can.
-_SLOW_REASONS = frozenset({WaitReason.CLAUDE_BLOCKED, WaitReason.UPLOAD_FAILING})
-# With one of these, the project list would be refused too.
-_SAY_NOTHING_OF_THE_PROJECT = frozenset(
-    {WaitReason.CLAUDE_BLOCKED, WaitReason.OVERWRITE_UNFINISHED},
+# How a full project answers isn't known, so it can be behind either of these.
+_MAY_BE_FULL = frozenset({WaitReason.UPLOAD_FAILING, WaitReason.PROJECT_REFUSED})
+IF_FULL = (
+    "If the project is full, delete the old copy in claude.ai and I'll save the new one by myself"
 )
+# Plain text with no final period, like EXPLANATIONS.
+LEFTOVER_EXPLANATIONS = {
+    Leftover.OLD_COPY: (
+        "The new copy is saved, but I can't delete the old one, so the project has two copies. "
+        "You can delete the old one in claude.ai"
+    ),
+    Leftover.UNRECOGNISED: (
+        "I uploaded the new copy, but I can't recognise it in the project, so I haven't deleted "
+        "the old one. Look in claude.ai: if the new one is there, delete the old one and I'll "
+        "finish. If it isn't, /drop this video and send its link again"
+    ),
+    Leftover.UNKNOWN: (
+        "Several documents in the project have this name, and I can't tell whether one of them "
+        "is the new copy, so I won't upload it again until I can. Look in claude.ai: if it's "
+        "there, /drop this video and delete the copies you don't want. If it isn't, delete all of "
+        "them but one and I'll upload it"
+    ),
+}
+# With one of these the project list may be refused too, or the project has just answered.
+_SAY_NOTHING_OF_THE_PROJECT = frozenset({WaitReason.CLAUDE_BLOCKED, *Leftover})
 
 
 @dataclass(slots=True)
@@ -92,7 +113,7 @@ class QueueProcessor:
         result = DrainResult()
         attempted: set[str] = set()
         last_was_blocked = False
-        failed: list[tuple[QueueEntry, WaitReason]] = []
+        failed: list[tuple[QueueEntry, WaitReason | Leftover]] = []
         self._reported.keep_only(ListName.QUEUE, {entry.listed for entry in self._queue.peek()})
 
         def claim_next() -> QueueEntry | None:
@@ -114,15 +135,9 @@ class QueueProcessor:
                     if entry.overwrite_doc_uuid is not None:
                         await _confirm(telegram_app, entry)
                 case DeferredForAuth(refusal=Refusal.TOKEN):
-                    rest = self._not_in(attempted)
-                    result.failed_auth = 1 + len(rest)
-                    # The message about the token says that nothing is lost. The old copy of an
-                    # overwrite may be.
-                    failed += [
-                        (e, WaitReason.OVERWRITE_UNFINISHED)
-                        for e in (entry, *rest)
-                        if e.overwrite_doc_uuid is not None
-                    ]
+                    result.failed_auth = 1 + len(self._not_in(attempted))
+                    if outcome.leftover is not None:  # the message about the token doesn't say it
+                        failed.append((entry, outcome.leftover))
                     break
                 case DeferredForAuth() | RetryPending():
                     result.failed_other += 1
@@ -145,7 +160,7 @@ class QueueProcessor:
         telegram_app: BotApp,
         config: Config,
         client: ClaudeClient,
-        failed: list[tuple[QueueEntry, WaitReason]],
+        failed: list[tuple[QueueEntry, WaitReason | Leftover]],
     ) -> None:
         """Note why each entry is still here, and tell the user about the new problems."""
         if not failed:
@@ -196,7 +211,9 @@ class QueueProcessor:
             return AlreadyExists()
         entry, outcome = tried
         match outcome:
-            case DeferredForAuth(refusal=Refusal.PROJECT | Refusal.BLOCK) | RetryPending():
+            case DeferredForAuth(refusal=Refusal.TOKEN, leftover=None):
+                pass  # reported once for everything
+            case DeferredForAuth() | RetryPending():
                 await self._report(telegram_app, config, client, [(entry, _reason(outcome))])
             case _:
                 pass
@@ -221,8 +238,8 @@ class QueueProcessor:
         """Claim an entry, upload it, and finish or release it. None if there's nothing to
         claim.
 
-        A dead token isn't the entry's fault. Anything else counts as a failed attempt. Only the
-        previous version reads that count, but it needs it after going back.
+        A dead token isn't the entry's fault. Anything else counts as a failed attempt, and so
+        does an overwrite that got as far as leaving something: see Overwrite.has_failed_before.
 
         A PersistenceError propagates and can leave the entry claimed, as a crash does.
         Whoever runs next recovers it."""
@@ -247,7 +264,7 @@ class QueueProcessor:
                             entry.video_id,
                             self._reported,
                         )
-                case DeferredForAuth(refusal=Refusal.TOKEN):
+                case DeferredForAuth(refusal=Refusal.TOKEN, leftover=None):
                     self._queue.release(entry.id)
                 case DeferredForAuth(step=step, error=error) | RetryPending(step=step, error=error):
                     logger.warning("Queue retry failed: %s, %s: %s", entry.file_name, step, error)
@@ -267,13 +284,18 @@ class QueueProcessor:
         # here from a YouTube-blocked origin are handed over by _drain_one, already
         # re-resolved. Re-fetching metadata here would spend a round trip per entry on
         # every run, and these entries sit queued across many runs.
+        overwrite = (
+            None
+            if entry.overwrite_doc_uuid is None
+            else Overwrite(entry.overwrite_doc_uuid, entry.queued_at, entry.upload_attempts > 0)
+        )
         try:
             return await asyncio.to_thread(
                 service.upload,
                 entry.project_id,
                 entry.transcript,
                 entry.file_name,
-                overwrite_doc_uuid=entry.overwrite_doc_uuid,
+                overwrite=overwrite,
                 video=Video(entry.video_id, entry.video_title, entry.channel_name),
             )
         except Exception as e:
@@ -290,7 +312,9 @@ async def _confirm(telegram_app: BotApp, entry: QueueEntry) -> None:
     await notify_chat(telegram_app, entry.chat_id, text)
 
 
-def _reason(outcome: DeferredForAuth | RetryPending) -> WaitReason:
+def _reason(outcome: DeferredForAuth | RetryPending) -> WaitReason | Leftover:
+    if outcome.leftover is not None:
+        return outcome.leftover
     match outcome:
         case DeferredForAuth(refusal=refusal):
             return refusal_reason(refusal)
@@ -304,15 +328,22 @@ def refusal_reason(refusal: Refusal) -> WaitReason:
     return WaitReason.PROJECT_REFUSED if refusal is Refusal.PROJECT else WaitReason.CLAUDE_BLOCKED
 
 
-def queue_failure(entry: QueueEntry, reason: WaitReason) -> Failure:
-    explanation = EXPLANATIONS[reason] + _ADVICE.get(reason, "")
-    if entry.overwrite_doc_uuid is not None:
-        explanation += (
-            ". The old copy it replaces may already be deleted, so the project may have no copy "
-            "of it"
+def queue_failure(entry: QueueEntry, why: WaitReason | Leftover) -> Failure:
+    if isinstance(why, Leftover):
+        return Failure(
+            entry.listed,
+            _subject(entry),
+            entry.queued_at,
+            WaitReason.OVERWRITE_UNFINISHED,
+            LEFTOVER_EXPLANATIONS[why],
+            # The version before reported this reason with no document, and meant something else.
+            # That mustn't silence this one.
+            about=entry.overwrite_doc_uuid or "",
         )
-        if reason in _SLOW_REASONS:
-            reason = WaitReason.OVERWRITE_UNFINISHED
+    reason = why
+    explanation = EXPLANATIONS[reason] + _ADVICE.get(reason, "")
+    if entry.overwrite_doc_uuid is not None and reason in _MAY_BE_FULL:
+        explanation += f". {IF_FULL}"
     return Failure(
         entry.listed,
         _subject(entry),
@@ -351,7 +382,7 @@ async def check_queue(
 async def run_queue_processor(app: BotApp, config: Config) -> None:
     """Run the retry queue at startup and then at every check. Started unconditionally, like
     the blocked-transcript retrier: the chat's uploads and overwrites end up here too, and a
-    restart in the middle of an overwrite can leave a project without its copy."""
+    restart in the middle of an overwrite can leave a project with two copies."""
     processor: QueueProcessor = app.bot_data["queue_processor"]
     client: ClaudeClient = app.bot_data["claude_client"]
     reported: ReportedFailures = app.bot_data["reported_failures"]

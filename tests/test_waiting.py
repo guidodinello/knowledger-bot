@@ -188,24 +188,18 @@ def test_a_fetch_that_works_ends_the_block(world: World, loop: Loop) -> None:
     assert world.app.bot.texts == []
 
 
-def test_unfinished_overwrite_is_reported_also_with_a_dead_token(world: World) -> None:
-    """The message about the token says that nothing is lost, and the old copy may be."""
+def test_an_overwrite_that_waits_for_a_token_is_only_in_the_message_about_it(world: World) -> None:
+    """The old copy is still there, so nothing is lost."""
     queue = QueueLoop(world)
     queue.put("a", "v", overwrite_doc_uuid="old copy")
     world.client.refuses_with = AuthError("expired")
-    _check(queue)
-    world.clock.wait(hours=5, minutes=55)
-    _check(queue)
-    before = list(world.app.bot.texts)
-    world.clock.ahead += A_MOMENT
     for _ in range(3):
         _check(queue)
+        world.clock.wait(days=1)
 
-    [text] = world.app.bot.texts[len(before) :]
-    assert "the project may have no copy of it" in text
-    assert "Title a" in text
-    assert "Title v" in text
-    assert world.client.looks == 0  # the list would be refused too
+    [text] = world.app.bot.texts
+    assert "session token" in text
+    assert "Title" not in text
 
 
 def test_queued_upload_that_keeps_failing_is_reported_after_a_day(world: World) -> None:
@@ -225,13 +219,13 @@ def test_queued_upload_that_keeps_failing_is_reported_after_a_day(world: World) 
     assert "The upload to claude.ai keeps failing" in text
 
 
-def test_unfinished_overwrite_is_reported_after_six_hours(world: World) -> None:
+def test_an_overwrite_that_cannot_be_uploaded_is_reported_like_any_upload(world: World) -> None:
     queue = QueueLoop(world)
     queue.put("v", overwrite_doc_uuid="old copy")
     world.client.doc_names["p"] = ["old copy"]
     world.client.uploads_fail = True
     _check(queue)
-    world.clock.wait(hours=5, minutes=55)
+    world.clock.wait(hours=23, minutes=55)
     _check(queue)
     assert world.app.bot.texts == []
 
@@ -240,7 +234,105 @@ def test_unfinished_overwrite_is_reported_after_six_hours(world: World) -> None:
         _check(queue)
 
     [text] = world.app.bot.texts
-    assert "the project may have no copy of it" in text
+    assert "The upload to claude.ai keeps failing" in text
+    assert "If the project is full, delete the old copy in claude.ai" in text
+    assert "two copies" not in text
+
+
+def _two_copies(world: World, video_id: str = "v") -> QueueLoop:
+    """The new copy is saved, and from now on the old one can't be deleted."""
+    queue = QueueLoop(world)
+    queue.put(video_id, overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = ["old copy"]
+    world.client.deletes_fail_with = RequestException("claude.ai is having a bad day")
+    _check(queue)
+    assert world.client.doc_names["p"] == ["old copy", f"Queued Title {video_id}"]
+    return queue
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RequestException("no"), ForbiddenError("no"), AuthError("expired"), BLOCK],
+    ids=["fails", "forbidden", "token", "blocked"],
+)
+def test_two_copies_are_reported_once_six_hours_after_the_first_failed_delete(
+    world: World,
+    error: Exception,
+) -> None:
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = ["old copy"]
+    world.client.token_is_dead = True
+    _check(queue)
+    world.clock.wait(days=3)  # it doesn't count: nothing had failed for this video
+    world.client.token_is_dead = False
+    world.client.deletes_fail_with = error
+    _check(queue)
+    world.clock.wait(hours=5, minutes=55)
+    _check(queue)
+    assert not any("copies" in text for text in world.app.bot.texts)
+
+    world.clock.ahead += A_MOMENT
+    for _ in range(3):
+        _check(queue)
+        queue = _restart(queue)
+
+    [text] = [text for text in world.app.bot.texts if "copies" in text]
+    assert "I couldn't finish replacing this video" in text
+    assert "The new copy is saved, but I can't delete the old one" in text
+    assert "Title v" in text
+    assert len(world.client.saved) == 1
+
+    world.client.deletes_fail_with = None
+    _check(queue)
+    assert world.client.doc_names["p"] == ["Queued Title v"]
+    assert queue.waiting == []
+
+
+def test_two_copies_are_reported_apart_from_the_videos_that_are_not_saved(world: World) -> None:
+    queue = _two_copies(world)
+    queue.put("other")
+    world.client.uploads_fail = True
+    _check(queue)
+    world.clock.wait(hours=24)
+
+    _check(queue)
+
+    replacing, saving = sorted(world.app.bot.texts)
+    assert "I couldn't finish replacing this video" in replacing
+    assert "Title v" in replacing
+    assert "Title other" not in replacing
+    assert "I couldn't save this video" in saving
+    assert "Title other" in saving
+    assert "Title v" not in saving
+
+
+def test_two_copies_are_reported_even_if_the_version_before_reported_the_overwrite(
+    world: World,
+) -> None:
+    """It used the same name for another problem: that there may be no copy."""
+    video = ListedVideo(ListName.QUEUE, "v", "p")
+    world.reported.note(video, WaitReason.OVERWRITE_UNFINISHED, datetime.now(UTC))
+    world.reported.delivered(world.reported.mark(WaitReason.OVERWRITE_UNFINISHED, video))
+    world.restart()
+    queue = _two_copies(world)
+    world.clock.wait(hours=6)
+
+    _check(queue)
+
+    assert any("the project has two copies" in text for text in world.app.bot.texts)
+
+
+def test_poller_saves_no_third_copy_between_the_two(world: World, poller: PollerLoop) -> None:
+    queue = _two_copies(world)
+    poller.put("v")
+
+    _check(poller)
+    world.client.deletes_fail_with = None
+    _check(queue)
+
+    assert world.client.saved == ["text of v"]
+    assert world.client.doc_names["p"] == ["Queued Title v"]
 
 
 def test_a_blocked_upload_starts_counting_again_after_one_that_works(world: World) -> None:
@@ -1152,7 +1244,7 @@ def test_a_crash_after_the_video_left_the_blocked_list_is_reported(
 ) -> None:
     """Nothing else would say what became of it: it's in no list any more."""
     blocked_list.put("v", overwrite_doc_uuid="old copy")
-    world.client.doc_names["p"] = ["Doc Title v"]
+    world.client.upload_content("p", "text of v", "Doc Title v")
 
     def crash(*_args: object) -> NoReturn:
         raise KeyError("a bug nobody expected")

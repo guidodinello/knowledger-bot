@@ -69,7 +69,7 @@ class Mark:
     reason: Reason
     # None for the cause itself: while it's marked, no other video is reported for it.
     video: ListedVideo | None = None
-    about: str = ""  # which project or channel, for the reasons that have one
+    about: str = ""  # which project, channel or document, for the reasons that have one
 
 
 @dataclass(slots=True)

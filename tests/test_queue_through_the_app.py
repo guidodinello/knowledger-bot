@@ -50,7 +50,7 @@ from knowledger.transcript import (
 )
 from knowledger.waiting import WaitReason
 from knowledger.youtube import VideoMetadata
-from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, FakeProject, http_response
 
 LINK = "https://youtu.be/abc123"
 DOC_NAME = "Youtube - Some Channel - A made-up talk - 2026-01-01"
@@ -60,7 +60,6 @@ DOCS = f"/organizations/{ORG_ID}/projects/p1/docs"
 OLD_DOC = {"uuid": "old-doc", "file_name": DOC_NAME}
 
 CREATED = http_response(HTTPStatus.CREATED, {})
-DELETED = http_response(HTTPStatus.NO_CONTENT, {})
 BROKEN = http_response(HTTPStatus.INTERNAL_SERVER_ERROR, {})
 # Neither comes from claude.ai itself, so neither says anything about the token.
 CLOUDFLARE_BLOCK = http_response(HTTPStatus.FORBIDDEN, "<title>Just a moment...</title>")
@@ -272,12 +271,18 @@ def test_video_saved_by_the_poller_while_its_transcript_was_fetched_is_not_saved
 # --- The overwrite button ------------------------------------------------------------
 
 
-def _ask_to_overwrite(chat: Chat, claude_http: FakeClaudeHttp) -> None:
+def _project_with_the_old_copy(claude_http: FakeClaudeHttp) -> FakeProject:
+    project = FakeProject(claude_http, DOCS)
+    project.put(DOC_NAME, "the old text", "old-doc")
+    return project
+
+
+def _ask_to_overwrite(chat: Chat, claude_http: FakeClaudeHttp) -> FakeProject:
     """Send a video the project already has, so that the bot shows the Overwrite button."""
-    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
-    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    project = _project_with_the_old_copy(claude_http)
     chat.send(LINK)
     assert "Already in <b>Reviews</b>" in chat.tap("Reviews")
+    return project
 
 
 def test_overwrite_replaces_the_saved_copy(chat: Chat, claude_http: FakeClaudeHttp) -> None:
@@ -295,16 +300,15 @@ def test_overwrite_whose_upload_fails_is_finished_by_refresh(
     chat: Chat,
     claude_http: FakeClaudeHttp,
 ) -> None:
-    _ask_to_overwrite(chat, claude_http)
-    claude_http.reply("POST", DOCS, BROKEN)
+    project = _ask_to_overwrite(chat, claude_http)
+    project.instead["POST"] = lambda: BROKEN
 
     status = chat.tap("Overwrite")
 
     assert "Couldn't replace it just now" in status
-    assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
+    assert claude_http.calls("DELETE") == []
 
-    claude_http.reply("GET", DOCS, http_response(body=[]))  # the old copy is gone
-    claude_http.reply("POST", DOCS, CREATED)
+    project.works_again()
     assert "1 queued upload(s) saved" in chat.send("/refresh")
     assert _uploaded_names(claude_http) == [DOC_NAME, DOC_NAME]  # the failed one, then this
     assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
@@ -314,8 +318,8 @@ def test_overwrite_with_a_dead_token_waits_for_a_good_one(
     chat: Chat,
     claude_http: FakeClaudeHttp,
 ) -> None:
-    _ask_to_overwrite(chat, claude_http)
-    claude_http.reply("GET", DOCS, DEAD_TOKEN)
+    project = _ask_to_overwrite(chat, claude_http)
+    project.instead["GET"] = lambda: DEAD_TOKEN
 
     status = chat.tap("Overwrite")
 
@@ -323,26 +327,26 @@ def test_overwrite_with_a_dead_token_waits_for_a_good_one(
     assert claude_http.calls("DELETE") == []
     assert _uploaded_names(claude_http) == []
 
-    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
+    project.works_again()
     assert "1 queued upload(s) saved" in chat.send("/refresh")
     assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
 
-def test_overwrite_whose_delete_fails_uploads_nothing(
+def test_overwrite_whose_delete_fails_only_has_the_delete_left(
     chat: Chat,
     claude_http: FakeClaudeHttp,
 ) -> None:
-    _ask_to_overwrite(chat, claude_http)
-    claude_http.reply("DELETE", f"{DOCS}/old-doc", BROKEN)
+    project = _ask_to_overwrite(chat, claude_http)
+    project.instead["DELETE"] = lambda: BROKEN
 
     status = chat.tap("Overwrite")
 
-    assert "Couldn't replace it just now" in status
+    assert "I couldn't finish replacing it" in status
     assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
-    assert _uploaded_names(claude_http) == []
+    assert _uploaded_names(claude_http) == [DOC_NAME]
 
-    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    project.works_again()
     assert "1 queued upload(s) saved" in chat.send("/refresh")
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
@@ -483,22 +487,28 @@ def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
     assert "Couldn't replace it just now" in chat.tap("Overwrite")
 
 
-@pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, CLOUDFLARE_BLOCK], ids=["project", "block"])
-def test_tapping_overwrite_can_be_the_attempt_that_reports_it(
+@pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, DEAD_TOKEN, BROKEN], ids=str)
+def test_tapping_overwrite_can_be_the_attempt_that_reports_two_copies(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
     answer: Response,
 ) -> None:
-    """It was already waiting, since long ago."""
+    """The delete has been failing since long ago."""
     _write_queue(config, _saved_entry("abc123", overwrite_doc_uuid="old-doc"))
     chat = start_bot(config)
-    _ask_to_overwrite(chat, claude_http)
-    claude_http.reply("GET", DOCS, answer)
+    reported = chat.app.bot_data["reported_failures"]
+    [entry] = chat.app.bot_data["queue"].peek()
+    long_ago = datetime(2026, 1, 1, tzinfo=UTC)
+    reported.note(entry.listed, WaitReason.OVERWRITE_UNFINISHED, long_ago)
+    project = _ask_to_overwrite(chat, claude_http)
+    project.instead["DELETE"] = lambda: answer
 
     chat.tap("Overwrite")
 
-    assert any("may have no copy" in m.text for m in chat.telegram.messages.values())
+    [message] = [m.text for m in chat.telegram.messages.values() if m.text.startswith("⚠️ I")]
+    assert "I couldn't finish replacing this video" in message
+    assert "the project has two copies" in message
 
 
 ODD_ANSWERS = [
@@ -605,23 +615,23 @@ def test_general_block_stops_the_run_at_the_second_entry(
     ]
 
 
-def test_overwrite_blocked_after_its_delete_is_finished_by_the_next_run(
+def test_overwrite_whose_upload_is_blocked_is_finished_by_the_next_run(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
 ) -> None:
     _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"), _saved_entry("b"))
-    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]), http_response(body=[]))
-    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    project = _project_with_the_old_copy(claude_http)
     _block_uploads_of(claude_http, "a")
     chat = start_bot(config)
     assert "1 queued upload(s) saved, 1 still failing" in chat.send("/refresh")
-    assert len(claude_http.calls("DELETE")) == 1
+    assert claude_http.calls("DELETE") == []
 
-    claude_http.reply("POST", DOCS, CREATED)
+    claude_http.reply("POST", DOCS, project.create)
 
     assert "1 queued upload(s) saved." in chat.send("/refresh")
     assert _uploaded_names(claude_http) == ["Doc a", "Doc b", "Doc a"]
+    assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
     assert Queue(path=config.storage.queue_file).peek() == []
 
 
@@ -1117,9 +1127,10 @@ def test_an_overwrite_that_had_landed_ends_the_plain_request_too(
     config: Config,
     claude_http: FakeClaudeHttp,
 ) -> None:
-    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+    entry = _saved_entry("a", overwrite_doc_uuid="old-doc")
+    _write_queue(config, entry)
     store = _blocked_store(config, "a", project_id="p1")
-    claude_http.reply("GET", DOCS, http_response(body=[{"uuid": "x", "file_name": "Doc a"}]))
+    FakeProject(claude_http, DOCS).put("Doc a", str(entry["transcript"]))
 
     chat.send("/refresh")
 
@@ -1306,14 +1317,14 @@ def test_drop_removes_the_video_it_was_asked_about_and_no_other(
     assert _uploaded_names(claude_http) == ["Doc b"]
 
 
-def test_drop_says_that_an_unfinished_overwrite_can_leave_no_copy(
+def test_drop_says_that_an_unfinished_overwrite_can_leave_two_copies(
     chat: Chat,
     config: Config,
 ) -> None:
     _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
     chat.send("/drop")
 
-    assert "you could end up with none" in chat.tap("Title a")
+    assert "it may have both copies" in chat.tap("Title a")
     assert chat.tap("Keep it") == "Nothing was dropped."
     assert "Title a" in chat.send("/inqueue")
 
@@ -1441,7 +1452,7 @@ def test_an_unfinished_overwrite_that_the_question_did_not_mention_is_asked_abou
     chat.tap("Title a")
     _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
 
-    assert "you could end up with none" in chat.tap("Drop it")
+    assert "it may have both copies" in chat.tap("Drop it")
     assert chat.tap("Keep it") == "Nothing was dropped."
 
     assert len(store.load()) == 1
@@ -1497,15 +1508,13 @@ def test_drop_of_an_overwrite_that_moves_to_the_retry_queue_asks_again(
     claude_http: FakeClaudeHttp,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The old copy may be deleted by then, and the first question didn't say so."""
+    """There may be two copies by then, and the first question didn't say so."""
     _blocked_store(config, "a", project_id="p1", overwrite_doc_uuid="old-doc")
-    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
-    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
-    claude_http.reply("POST", DOCS, BROKEN)
+    _project_with_the_old_copy(claude_http).instead["DELETE"] = lambda: BROKEN
 
     answer, _ = _drop_during_a_check(chat, config, monkeypatch)
 
-    assert "you could end up with none" in answer
+    assert "it may have both copies" in answer
     assert "🗑 Dropped" in chat.tap("Drop it")
     assert Queue(path=config.storage.queue_file).peek() == []
 
@@ -1720,7 +1729,7 @@ def test_a_strangers_tap_does_nothing(
     watching_chat: Chat,
     claude_http: FakeClaudeHttp,
     channels_file: Path,
-    bring_up: Callable[[Chat, FakeClaudeHttp], None],
+    bring_up: Callable[[Chat, FakeClaudeHttp], object],
     label: str,
     owners_result: str,
 ) -> None:

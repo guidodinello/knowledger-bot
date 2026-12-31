@@ -11,6 +11,7 @@ import sys
 from collections.abc import Callable, Generator, Mapping
 from dataclasses import dataclass, field
 from http import HTTPStatus
+from itertools import count
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
@@ -213,3 +214,82 @@ def claude_http(monkeypatch: pytest.MonkeyPatch) -> FakeClaudeHttp:
 
     monkeypatch.setattr(Session, "request", request)
     return fake
+
+
+@dataclass(frozen=True, slots=True)
+class Document:
+    name: str
+    text: str
+
+
+@dataclass(slots=True)
+class FakeProject:
+    """A claude.ai project that remembers its documents."""
+
+    http: FakeClaudeHttp
+    docs_path: str
+    documents: dict[str, Document] = field(default_factory=dict)  # by uuid, oldest first
+    # What a kind of request gets instead of being done.
+    instead: dict[str, Callable[[], Response]] = field(default_factory=dict)
+    # What happens right after a kind of request was done, instead of its answer if it raises.
+    after: dict[str, Callable[[], object]] = field(default_factory=dict)
+    hidden: set[str] = field(default_factory=set)  # there, but not listed yet
+    alters_texts: bool = False
+    newest_first: bool = False
+    uploads: int = 0  # the ones that arrived
+    # Uuids whose delete left the project with no document. Raising there would prove nothing,
+    # because the retry queue takes any exception for a failed attempt.
+    emptied_by: list[str] = field(default_factory=list)
+    _ids: count[int] = field(default_factory=lambda: count(1))
+
+    def __post_init__(self) -> None:
+        self.http.reply("GET", self.docs_path, self._list)
+        self.http.reply("POST", self.docs_path, self.create)
+
+    def works_again(self) -> None:
+        self.instead.clear()
+        self.after.clear()
+        self.hidden.clear()
+
+    def put(self, name: str, text: str, uuid: str = "") -> str:
+        uuid = uuid or f"doc-{next(self._ids)}"
+        self.documents[uuid] = Document(name, text)
+        self.http.reply("DELETE", f"{self.docs_path}/{uuid}", lambda _body: self._delete(uuid))
+        return uuid
+
+    @property
+    def texts(self) -> list[str]:
+        return [document.text for document in self.documents.values()]
+
+    def _list(self, _body: str | None) -> Response:
+        if "GET" in self.instead:
+            return self.instead["GET"]()
+        listed = [
+            {"uuid": uuid, "file_name": document.name, "content": document.text}
+            for uuid, document in self.documents.items()
+            if uuid not in self.hidden
+        ]
+        return http_response(body=listed[::-1] if self.newest_first else listed)
+
+    def create(self, body: str | None) -> Response:
+        if "POST" in self.instead:
+            return self.instead["POST"]()
+        sent = json.loads(body or "")
+        self.uploads += 1
+        text = f"{sent['content']} (altered)" if self.alters_texts else sent["content"]
+        self.put(sent["file_name"], text)
+        self.after.get("POST", lambda: None)()
+        return http_response(HTTPStatus.CREATED, {})
+
+    def _delete(self, uuid: str) -> Response:
+        if "DELETE" in self.instead:
+            return self.instead["DELETE"]()
+        self.delete_by_hand(uuid)
+        if not self.documents:
+            self.emptied_by.append(uuid)
+        self.after.get("DELETE", lambda: None)()
+        return http_response(HTTPStatus.NO_CONTENT, {})
+
+    def delete_by_hand(self, uuid: str) -> None:
+        """As the owner does in claude.ai."""
+        del self.documents[uuid]

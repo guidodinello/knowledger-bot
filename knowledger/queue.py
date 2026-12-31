@@ -30,10 +30,10 @@ class QueueEntry:
     transcript: str
     chat_id: int
     video_title: str
-    queued_at: str  # ISO-8601; how long an unfinished overwrite has waited counts from here
+    queued_at: str  # ISO-8601; the history says what an overwrite has uploaded since then
     channel_name: str  # for the weekly recap; required — see scripts/backfill_channel_name.py
-    upload_attempts: int = 0  # failed uploads; only the previous version reads it
-    overwrite_doc_uuid: str | None = None  # set for an overwrite retry: delete this doc first
+    upload_attempts: int = 0  # failed attempts; only an overwrite reads it
+    overwrite_doc_uuid: str | None = None  # set for an overwrite: the doc to delete at the end
     id: str = ""  # assigned by Queue.enqueue(); empty only before first persistence
     # Plain text when read from a file, which can hold anything: see recover_abandoned().
     state: QueueState = QueueState.PENDING

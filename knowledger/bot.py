@@ -42,7 +42,7 @@ from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
-from .queue_processor import QueueProcessor
+from .queue_processor import IF_FULL, LEFTOVER_EXPLANATIONS, QueueProcessor
 from .reported import ListedVideo, ReportedFailures
 from .subscriptions import (
     ResolvedChannel,
@@ -81,6 +81,7 @@ from .upload_service import (
     REFUSAL_HEADLINES,
     AlreadyExists,
     DeferredForAuth,
+    Leftover,
     Refusal,
     RetryPending,
     TranscriptUploadService,
@@ -1017,8 +1018,8 @@ def _what_is_lost(entry: _Waiting) -> str:
         return "I never got its transcript, so nothing else is lost."
     if _is_unfinished_overwrite(entry):
         return (
-            "This is a replacement that isn't finished. The old copy may already be deleted, so "
-            "you could end up with none."
+            "This is a replacement that isn't finished. If I drop it, the project stays as it is "
+            "now, and it may have both copies."
         )
     return "I have its transcript, and YouTube may not give it again."
 
@@ -1310,7 +1311,12 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         if docs is not None
         else None
     )
-    if existing:
+    if existing and docs is not None:
+        # An overwrite that couldn't delete the old copy left two. The button has to be about the
+        # old one: replacing the new one instead would leave the old one there for good.
+        queued = context.bot_data["queue"].find(project_id, metadata.video_id)
+        if queued is not None:
+            existing = next((d for d in docs if d["uuid"] == queued.overwrite_doc_uuid), existing)
         # Overwrite replaces `existing` — so it must write the name that doc already
         # carries, not the one computed above. The two are identical when `existing`
         # was matched by name; they diverge only on an id match, and then the existing
@@ -1561,8 +1567,8 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
     # couldn't be done, and that has to be true.
     await query.edit_message_text("Replacing the existing copy…")
 
-    # Recorded before the old copy is deleted, so an upload that fails after the delete stays
-    # queued, and the retry queue finishes it even if the bot stops halfway.
+    # Recorded before anything is uploaded or deleted, so the retry queue finishes it even if
+    # the bot stops halfway.
     entry = QueueEntry(
         project_id=pending["project_id"],
         video_id=pending["video_id"],
@@ -1606,12 +1612,23 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Replaced in {bold(project_name)}", None
             case AlreadyExists():
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
-            case DeferredForAuth(refusal=Refusal.TOKEN):
+            case DeferredForAuth(refusal=Refusal.TOKEN, leftover=leftover):
                 headline = f"⏳ {REFUSAL_HEADLINES[Refusal.TOKEN]}"
-                next_steps = f"The replacement is queued. {_HOW_TO_RESUME}"
-            case DeferredForAuth() | RetryPending():
-                headline = "⏳ Couldn't replace it just now"
-                next_steps = "It's queued and will retry automatically."
+                next_steps = (
+                    f"The replacement is queued. {_HOW_TO_RESUME}"
+                    if leftover is None
+                    else "The new copy is saved, but the old one is still there. Update your "
+                    "Claude session token and I'll delete it by myself."
+                )
+            case DeferredForAuth(leftover=leftover) | RetryPending(leftover=leftover):
+                if leftover is None:
+                    headline = "⏳ Couldn't replace it just now"
+                    next_steps = f"It's queued and will retry automatically. {IF_FULL}."
+                else:
+                    headline = "⏳ I couldn't finish replacing it"
+                    next_steps = f"{LEFTOVER_EXPLANATIONS[leftover]}."
+                    if leftover is Leftover.OLD_COPY:  # the others need the user to look first
+                        next_steps += " I'll keep trying."
     text = f"{headline}\n{subject_line}" + (f"\n\n{next_steps}" if next_steps else "")
     try:
         await query.edit_message_text(text, parse_mode=PARSE_MODE, link_preview_options=NO_PREVIEW)

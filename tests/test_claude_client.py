@@ -16,6 +16,7 @@ from curl_cffi.requests.exceptions import HTTPError, RequestException, Timeout
 from knowledger.claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
 from knowledger.upload_service import (
     AlreadyExists,
+    Overwrite,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -400,12 +401,19 @@ def test_a_document_with_a_null_name_does_not_block_uploads(claude_http: FakeCla
 
 def test_a_document_with_a_null_name_can_still_be_replaced(claude_http: FakeClaudeHttp) -> None:
     unnamed = {"uuid": "d1", "file_name": None}
-    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[unnamed]))
+    new = {"uuid": "d2", "file_name": "name", "content": "x"}
+    claude_http.reply(
+        "GET",
+        f"{PROJECT}/docs",
+        http_response(body=[unnamed]),
+        http_response(body=[unnamed, new]),
+    )
     claude_http.reply("DELETE", f"{PROJECT}/docs/d1", http_response(HTTPStatus.NO_CONTENT))
     claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
     service = TranscriptUploadService(ClaudeClient(TOKEN))
 
-    assert service.upload("p1", "x", "name", overwrite_doc_uuid="d1") == Uploaded()
+    overwrite = Overwrite("d1", queued_at="2026-01-01T00:00:00+00:00")
+    assert service.upload("p1", "x", "name", overwrite=overwrite) == Uploaded()
     assert claude_http.calls("DELETE") == [f"{API}{PROJECT}/docs/d1"]
 
 

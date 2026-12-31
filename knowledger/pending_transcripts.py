@@ -307,7 +307,7 @@ async def _drain_one(
             video=Video(entry.video_id, entry.video_title, entry.channel_name),
         )
     else:
-        # This deletes the old copy before uploading the new one, so the transcript has to
+        # The queue finishes an overwrite wherever it stops, and for that the transcript has to
         # be on disk first. YouTube may not give it again.
         _move_to_retry_queue(queue, entry, transcript, file_name)
         leave_list()

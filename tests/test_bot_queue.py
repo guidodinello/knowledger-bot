@@ -203,7 +203,7 @@ def test_dead_token_while_listing_keeps_the_entry_until_the_token_works(tmp_path
     assert [d["file_name"] for d in client.docs.get("p", [])] == ["f1"]
 
 
-def test_overwrite_deletes_old_doc_then_uploads(tmp_path: Path) -> None:
+def test_overwrite_leaves_only_the_new_doc(tmp_path: Path) -> None:
     queue = Queue(path=tmp_path / "q.json")
     client = FakeClaudeClient()
     client.docs["p"] = [{"uuid": "old-uuid", "file_name": "f4"}]
@@ -235,7 +235,7 @@ def test_overwrite_retry_after_lost_confirmation_is_not_duplicated(tmp_path: Pat
     must not upload a second copy, and the user must hear that it was replaced."""
     queue = Queue(path=tmp_path / "q.json")
     client = FakeClaudeClient()
-    client.docs["p"] = [{"uuid": "landed-uuid", "file_name": "f6"}]
+    client.docs["p"] = [{"uuid": "landed-uuid", "file_name": "f6", "content": "transcript"}]
     queue.enqueue(_entry("v6", "f6", overwrite_doc_uuid="gone-already"))
     app = FakeTelegramApp()
 
