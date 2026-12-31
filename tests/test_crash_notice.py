@@ -88,7 +88,7 @@ class Bot:
     def _run(self, end: Callable[[], None]) -> None:
         async def end_once_running(app: SimpleNamespace, _config: Config) -> None:
             async with asyncio.timeout(10):
-                while not app.running:
+                while not app.running:  # noqa: ASYNC110 - a flag, with no event to wait for
                     await asyncio.sleep(0.01)
             end()
 
@@ -178,9 +178,11 @@ def test_message_after_a_crash(bot: Bot, tmp_path: Path) -> None:
     bot.run_until_stopped()
 
     assert bot.telegram.messages == [
-        "⚠️ The bot stopped unexpectedly and is starting again.\n"
-        "Watching 2 channels, 3 videos waiting.\n"
-        "If it keeps stopping, I'll write again in 6 hours. Check the logs for the cause.",
+        (
+            "⚠️ The bot stopped unexpectedly and is starting again.\n"
+            "Watching 2 channels, 3 videos waiting.\n"
+            "If it keeps stopping, I'll write again in 6 hours. Check the logs for the cause."
+        ),
     ]
 
 
@@ -276,6 +278,7 @@ def test_limit_holds_when_no_file_can_be_written(tmp_path: Path) -> None:
         capture_output=True,
         text=True,
         timeout=60,
+        check=False,
     )
 
     assert process.stdout == "1 message\n", process.stderr

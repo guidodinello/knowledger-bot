@@ -29,7 +29,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def _session_token(secret: str) -> str:
-    return "-".join(("sk", "ant", "sid01", secret))
+    # Joined on purpose: a made-up token written whole would trip secret scanners.
+    return "-".join(("sk", "ant", "sid01", secret))  # noqa: FLY002
 
 
 # All made up, and assembled so that secret scanners don't flag the source.
@@ -113,7 +114,7 @@ async def _scenario(app, _config) -> None:
     With a rejected token, startup fails and cancels this while it waits."""
     async with asyncio.timeout(30):
         await _polled.wait()
-        while not app.running:
+        while not app.running:  # noqa: ASYNC110 - a flag, with no event to wait for
             await asyncio.sleep(0.01)
 
     logger = get_logger("fake_bot")
@@ -191,6 +192,7 @@ def _run_bot(tmp_path: Path, bot_token: str, **env: str) -> Run:
         capture_output=True,
         encoding="utf-8",
         timeout=60,
+        check=False,
     )
     return Run(
         process.returncode,

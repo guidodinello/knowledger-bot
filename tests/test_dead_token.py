@@ -227,7 +227,7 @@ def test_refusal_right_after_the_look_is_reported_like_one_during_it(
         world.client.refuses_with = refusal
         raise refusal
 
-    monkeypatch.setattr(world.client, "fetch_projects", lambda: [])
+    monkeypatch.setattr(world.client, "fetch_projects", list)
     monkeypatch.setattr(world.client, "list_projects", list_projects)
 
     asyncio.run(poller.poller._check())
@@ -503,7 +503,7 @@ def _start(world: World, wake_ups: WakeUps) -> list[Coroutine[Any, Any, None]]:
 
 async def _until(done: Callable[[], bool]) -> None:
     async with asyncio.timeout(5):
-        while not done():
+        while not done():  # noqa: ASYNC110 - any condition, so no event to wait for
             await asyncio.sleep(0.005)
 
 

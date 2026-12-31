@@ -227,8 +227,8 @@ def _pick_transcript(
     for language in preferred:
         matches = [t for t in transcripts if _base_language(t.language_code) == language]
         if matches:
-            # Manual tracks first; sorted() is stable so list order breaks ties.
-            return sorted(matches, key=lambda t: t.is_generated)[0]
+            # Manual tracks first; min() returns the first of equals, so list order breaks ties.
+            return min(matches, key=lambda t: t.is_generated)
     return transcripts[0]
 
 

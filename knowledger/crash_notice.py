@@ -91,8 +91,10 @@ def _message(config: Config) -> str:
         [
             "⚠️ The bot stopped unexpectedly and is starting again.",
             *_status(config),
-            f"If it keeps stopping, I'll write again in {hours} hours. "
-            "Check the logs for the cause.",
+            (
+                f"If it keeps stopping, I'll write again in {hours} hours. "
+                "Check the logs for the cause."
+            ),
         ],
     )
 
