@@ -1,5 +1,7 @@
 # Feature: Redesign `/inqueue` Output for Readability
 
+**Done in #48.** The final design differs a little.
+
 **Status:** Proposed.
 **Value:** Low–Medium (quality-of-life for the one person who reads this message)
 **Effort:** Low

@@ -1,5 +1,7 @@
 # Knowledger — Implementation Plan
 
+**No longer true:** it was the first plan, with Railway and Python 3.13.
+
 ## Context
 
 Manual workflow for saving YouTube video transcripts into Claude project knowledge bases involves too many steps: copy URL, visit transcript site, copy transcript, name file, upload to Claude. This bot reduces it to: send a YouTube URL to Telegram, tap a project button, done.

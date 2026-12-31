@@ -1,4 +1,4 @@
-"""Append-only record of successful uploads, for the weekly recap.
+"""Append-only record of successful uploads, for the weekly recap and the duplicate check.
 
 Distinct from ``poller_state.json`` / ``petition_queue.json``, which both *remove* an
 entry once it's uploaded (they track "not yet done", not history). This is the only
@@ -9,8 +9,9 @@ re-raises `PersistenceError` as fatal from its own tick) or block a user's uploa
 confirmation. `record_upload` logs and swallows instead of propagating — the same
 "log loudly, don't propagate" shape as `notify()`. This deliberately diverges from
 `queue.ack`/`queue.release`, which do propagate persistence failures, because losing an
-ack/release would silently corrupt queue state, whereas losing a history entry only
-narrows next week's recap.
+ack/release would silently corrupt queue state, whereas losing a history entry narrows
+next week's recap, and lets the duplicate check (`find_upload`) miss a copy saved under
+another name.
 """
 
 from dataclasses import asdict, dataclass
@@ -46,9 +47,9 @@ def record_upload(data_dir: Path, record: UploadRecord) -> None:
     — safe for the low, bursty write frequency of uploads (nothing here needs a real
     append-only log format).
 
-    Failures are logged and swallowed, not propagated: the history is a visibility aid,
-    not a correctness-critical record, and must never crash an upload path or a
-    supervised task over a failed side write."""
+    Failures are logged and swallowed, not propagated. A lost record is missing from the
+    recap, and the duplicate check can miss a copy saved under another name, but neither is
+    worth crashing an upload path or a supervised task over a failed side write."""
     path = data_dir / _FILE_NAME
     try:
         records = load_history(data_dir)

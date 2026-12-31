@@ -1,5 +1,7 @@
 # Bug: Blocking I/O Inside Async Handlers
 
+**Done in #10.**
+
 **Severity:** Medium
 **File:** `knowledger/bot.py:155`, `knowledger/bot.py:167`
 

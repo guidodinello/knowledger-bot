@@ -1,5 +1,7 @@
 # Bug: Blocked Transcript Fetches Are Silently Dropped, Not Retried
 
+**Done in #45 and #146.**
+
 **Severity:** Medium (silent data loss — a video the user explicitly asked to save
 just vanishes unless they notice and manually resend the URL)
 **Files:** `knowledger/bot.py` (`handle_project_selection`, `handle_duplicate_choice`)

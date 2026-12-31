@@ -1,5 +1,7 @@
 # Feature: Persistent Upload Queue on Token Failure
 
+**Done in #4, replaced in #36.** Nothing converts an old `petition_queue.json`: empty the queue on the old version first, as in [the upgrade steps](../../README.md#upgrading-to-the-durable-queue-breaking-change).
+
 **Value:** High
 **Effort:** Low-Medium
 **Touches:** `knowledger/queue.py` (new), `knowledger/bot.py`

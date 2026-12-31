@@ -10,10 +10,13 @@
 # always give `docker inspect` a --format, because the full output includes the secrets in .env.
 set -eu
 
-# scripts/rehearse_deploy.sh overrides these two.
+# scripts/rehearse_deploy.sh overrides the name and the times, except the interval.
 BOT="${BOT_NAME:-knowledger}"
 WATCH_SECONDS="${WATCH_SECONDS:-90}"
 WATCH_INTERVAL=2
+# The longest that removing old images may take, and that one Docker call in it may.
+CLEANUP_SECONDS="${CLEANUP_SECONDS:-300}"
+CALL_SECONDS="${CALL_SECONDS:-60}"
 
 # A new container is called $NEW until it has passed the watch, and only then becomes $BOT. So
 # $BOT is always one that worked, even if this script is killed halfway.
@@ -147,6 +150,85 @@ promote_new() {
     docker rm -f "$BOT-replaced" >/dev/null 2>&1 || :
 }
 
+# Docker for remove_old_images: a call is given up after $CALL_SECONDS, and none goes on past
+# $cleanup_end. One that ignores being asked to stop is killed. It doesn't get the deploy lock,
+# fd 9, so that nothing it leaves running can block the next deploy. Its errors are thrown away:
+# they name images and containers, and these logs are public.
+cleanup_docker() {
+    now="$(date +%s)" || return 1
+    left=$((cleanup_end - now))
+    [ "$left" -gt 0 ] || return 1
+    [ "$left" -le "$CALL_SECONDS" ] || left="$CALL_SECONDS"
+    timeout -k 5 "$left" docker "$@" 2>/dev/null 9>&-
+}
+
+# Removes the images of this bot that no container uses, so that they don't fill the disk. That
+# keeps the images of $BOT and $BOT-previous. An image is this bot's only if its repository is
+# exactly the one in $IMAGE.
+#
+# In any doubt it stays. `set -e` is off in here, because the caller has a `||`, so each step
+# that can fail returns. It stops after $CLEANUP_SECONDS, and a later deploy goes on with the
+# rest.
+remove_old_images() {
+    # Without a clear tag, $repo wouldn't be the repository.
+    case "$IMAGE" in
+        *@*) return 1 ;;
+    esac
+    repo="${IMAGE%:*}"
+    case "${IMAGE#"$repo"}" in
+        "" | */*) return 1 ;;
+    esac
+
+    cleanup_end=$(($(date +%s) + CLEANUP_SECONDS))
+    # Every container on the server, running or not, so that no image in use is removed.
+    containers="$(cleanup_docker ps -aq --no-trunc)" || return 1
+    # Unquoted on purpose: one argument per container.
+    # shellcheck disable=SC2086
+    used="$(cleanup_docker container inspect --format '{{.Name}} {{.Image}} {{.Config.Image}}' \
+        $containers)" || return 1
+    images="$(cleanup_docker images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}')" ||
+        return 1
+
+    old=
+    removing=0
+    keeping=0
+    running_stays=no
+    nl='
+'
+    while read -r id name tag; do
+        if [ "$name" != "$repo" ] || [ "$tag" = "<none>" ]; then
+            continue
+        fi
+        case "$nl$used$nl" in
+            *" $id "* | *" $name:$tag$nl"*)
+                keeping=$((keeping + 1))
+                case "$nl$used" in
+                    *"$nl/$BOT $id "*) running_stays=yes ;;
+                esac
+                ;;
+            *)
+                old="$old $name:$tag"
+                removing=$((removing + 1))
+                ;;
+        esac
+    done <<EOF
+$images
+EOF
+
+    # The running bot's image has to be among those that stay, found by its id. If it isn't,
+    # Docker is being read wrong, for example if two commands write an id differently.
+    [ "$running_stays" = yes ] || return 1
+    [ "$removing" -gt 0 ] || return 0
+    say "Removing $removing old images of this bot, keeping $keeping."
+    failed=0
+    # By name, never by id or with -f, so that another name for the same image survives.
+    # Unquoted on purpose: one image per word.
+    for ref in $old; do
+        cleanup_docker rmi "$ref" >/dev/null || failed=$((failed + 1))
+    done
+    [ "$failed" -eq 0 ]
+}
+
 main() {
     trap on_exit EXIT
     trap 'exit 1' INT TERM
@@ -184,8 +266,7 @@ main() {
     restore=no
     promote_new
     say "The new bot is up."
-    # Keeps the image of the previous container: Docker never prunes one a container uses.
-    docker image prune -f || :
+    remove_old_images || say "Some old images weren't removed. The deploy is fine."
 }
 
 # Called on the last line, so the whole file is read before anything runs.

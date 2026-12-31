@@ -82,7 +82,8 @@ ENV GIT_SHA=${GIT_SHA}
 ENV GIT_COMMIT_DATE=${GIT_COMMIT_DATE}
 
 # CI-only target: runs the test suite against the real runtime libc. It adds the dev group
-# plus the files the runtime image deliberately omits (tests, scripts, cli). Dev deps are
+# plus the files the runtime image deliberately omits (tests, scripts, cli, .env.example, which
+# a test reads). Dev deps are
 # installed at build time so the suite needs no writable cache at run time and can execute
 # as a non-root uid — necessary because the chmod-based permission tests are vacuous under
 # root, which ignores mode 0000. This stage deliberately does NOT set USER: the dev sync
@@ -90,7 +91,7 @@ ENV GIT_COMMIT_DATE=${GIT_COMMIT_DATE}
 FROM base AS test
 COPY tests/ tests/
 COPY scripts/ scripts/
-COPY cli.py .
+COPY cli.py .env.example ./
 RUN uv sync --frozen --dev
 
 # Runtime is intentionally the LAST stage: deploy.yml and deploy.sh both build without

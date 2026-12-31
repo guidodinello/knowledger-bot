@@ -1,5 +1,7 @@
 # Bug: /subscribed Links a Legacy Channel Handle to a Dead URL
 
+**Done in #69.**
+
 **Severity:** Low
 **File:** `knowledger/bot.py` (`_channel_link`)
 

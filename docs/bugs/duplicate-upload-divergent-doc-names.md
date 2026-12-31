@@ -1,5 +1,7 @@
 # Bug: The Same Video Is Uploaded Twice Under Two Different Doc Names
 
+**Done in #69 and #172.**
+
 **Severity:** Medium
 **Files:** `knowledger/upload_service.py`, `knowledger/pending_transcripts.py`, `knowledger/youtube.py`
 

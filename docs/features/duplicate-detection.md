@@ -1,5 +1,7 @@
 # Feature: Duplicate Detection Before Upload
 
+**Done in #3.** Since #69 it also matches by video id.
+
 **Value:** High
 **Effort:** Low
 **Touches:** `knowledger/claude_client.py`, `knowledger/bot.py`

@@ -1,5 +1,7 @@
 # Feature: Message Hierarchy Pass
 
+**Done in #68.**
+
 **Status:** Implemented.
 **Value:** Low–Medium (quality-of-life across the five messages read most often)
 **Effort:** Low
