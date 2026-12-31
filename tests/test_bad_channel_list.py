@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from knowledger.bot import BotApp
+from knowledger.claude_access import WakeUps
 from knowledger.config import (
     ClaudeSettings,
     Config,
@@ -87,6 +88,9 @@ class FakeClaudeClient:
         self.saved: dict[str, list[str]] = {"default-id": [], "reviews-id": []}
         self.listing_error: Exception | None = None
 
+    def fetch_projects(self) -> list[dict]:
+        return self.list_projects()
+
     def list_projects(self) -> list[dict]:
         if self.listing_error is not None:
             raise self.listing_error
@@ -127,13 +131,13 @@ class World:
         which runs in the pause after a check."""
         steps = iter(between_checks)
 
-        async def pause(_seconds: float) -> None:
+        async def pause(_wake_up: asyncio.Event, _seconds: float) -> None:
             step = next(steps, None)
             if step is None:
                 raise _EndOfTest
             step()
 
-        with patch("knowledger.poller.asyncio.sleep", pause), pytest.raises(_EndOfTest):
+        with patch("knowledger.poller.wait_for_next_check", pause), pytest.raises(_EndOfTest):
             self.start()
 
     def start(self) -> None:
@@ -143,6 +147,7 @@ class World:
                 "claude_client": self.claude,
                 "queue": Queue(path=self.config.storage.queue_file),
                 "reported_failures": ReportedFailures(),
+                "wake_ups": WakeUps(),
             },
         )
         asyncio.run(run_poller(cast(BotApp, app), self.config))

@@ -6,6 +6,7 @@ from typing import cast
 from unittest.mock import patch
 
 import pytest
+from claude_client import ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 from telegram.ext import Application
 
@@ -48,6 +49,8 @@ class FakeTelegramApp:
 
 
 class FakeClaudeClient:
+    current_token_was_refused = True  # when it raises an AuthError
+
     def __init__(self) -> None:
         self.docs: dict[str, list[dict]] = {}
         self.upload_calls = 0
@@ -55,6 +58,9 @@ class FakeClaudeClient:
 
     def list_projects(self):
         return []
+
+    def fetch_projects(self) -> list[dict]:
+        return self.list_projects()
 
     def list_docs(self, project_id):
         return list(self.docs.get(project_id, []))
@@ -328,7 +334,7 @@ def test_deferred_for_auth_moves_entry_into_petition_queue(tmp_path: Path) -> No
     assert queued[0].transcript == "transcript text"
     assert queued[0].overwrite_doc_uuid == "old-uuid"
     assert len(app.bot.sent) == 1
-    assert "Waiting on a valid token" in app.bot.sent[0][1]
+    assert "session token has expired" in app.bot.sent[0][1]
 
 
 def test_transient_upload_failure_stays_pending(tmp_path: Path) -> None:
@@ -373,7 +379,7 @@ def test_auth_error_listing_docs_moves_entry_into_petition_queue(tmp_path: Path)
     queued = queue.peek()
     assert len(queued) == 1
     assert queued[0].transcript == "transcript text"
-    assert "Waiting on a valid token" in app.bot.sent[0][1]
+    assert "session token has expired" in app.bot.sent[0][1]
 
 
 @pytest.mark.parametrize("dies_while", ["listing", "uploading"])
@@ -416,11 +422,10 @@ def test_request_survives_when_the_second_file_cannot_be_written(
     assert "v1" in waiting
 
 
-def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Path) -> None:
+def test_second_refusal_for_same_video_reports_already_queued(tmp_path: Path) -> None:
     """If the video is already sitting in petition_queue.json (e.g. from an earlier
-    auth failure), a second auth-blocked retry for the same project+video must not
-    silently discard the newly re-fetched transcript nor claim it was freshly
-    queued — Queue.enqueue() no-ops on the duplicate, and the message must reflect
+    refusal), a second refused retry for the same project+video must not claim that it was
+    freshly queued — Queue.enqueue() no-ops on the duplicate, and the message must reflect
     that instead of the generic 'queued' text."""
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
@@ -441,7 +446,7 @@ def test_second_auth_failure_for_same_video_reports_already_queued(tmp_path: Pat
 
     class AuthFailingClient(FakeClaudeClient):
         def list_docs(self, project_id):
-            raise AuthError("expired")
+            raise ForbiddenError("no")
 
     client = AuthFailingClient()
 

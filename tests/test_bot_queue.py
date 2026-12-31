@@ -19,6 +19,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.notify import ReportedFailures
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import (
@@ -419,7 +420,11 @@ async def _run_timer_until(
     processor: QueueProcessor,
 ) -> None:
     app = FakeTelegramApp()
-    app.bot_data = {"queue_processor": processor, "claude_client": client}
+    app.bot_data = {
+        "queue_processor": processor,
+        "claude_client": client,
+        "reported_failures": ReportedFailures(),
+    }
     config = replace(_config(tmp_path), poller=PollerSettings(poll_interval=0))
     timer = asyncio.create_task(run_queue_processor(cast(Application, app), config))
     try:

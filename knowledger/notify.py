@@ -98,10 +98,12 @@ class ListedVideo:
 
 
 class CheckProblem(Enum):
-    """A problem with the poller's check itself, which belongs to no video."""
+    """A problem that belongs to no video."""
 
     LIST_REFUSED = auto()  # channels.json, or some of its rows, can't be used
-    CHECK_FAILED = auto()  # the check stopped halfway
+    CHECK_FAILED = auto()  # the poller's check stopped halfway
+    TOKEN_DEAD = auto()
+    CLAUDE_REFUSED = auto()  # the project list was refused, and not because of the token
 
 
 @dataclass(slots=True)
@@ -110,7 +112,7 @@ class ReportedFailures:
     one message and not one per check. In memory only: after a restart, a problem that is
     still there is reported once more.
 
-    One instance is shared by both retry loops and the chat handlers. A setup problem
+    One instance is shared by the three loops and the chat handlers. A setup problem
     belongs to no video, so it is reported once for all of them."""
 
     _marks: set[tuple[ListedVideo | None, FailureReason]] = field(default_factory=set)
@@ -123,6 +125,9 @@ class ReportedFailures:
             return False
         self._check_problems[problem] = details
         return True
+
+    def has_check_problem(self, problem: CheckProblem) -> bool:
+        return problem in self._check_problems
 
     def discard_check_problem(self, problem: CheckProblem) -> None:
         """It's solved, or its message reached nobody."""
@@ -163,6 +168,22 @@ class ReportedFailures:
     def forget(self, video: ListedVideo) -> None:
         """The video left its list."""
         self._marks = {mark for mark in self._marks if mark[0] != video}
+
+
+async def report_check_problem(
+    app: BotApp,
+    config: Config,
+    reported: ReportedFailures,
+    problem: CheckProblem,
+    text: str,
+    details: Hashable = None,
+) -> None:
+    """One message until it's solved, or until its details change. A message that reached
+    nobody is sent again at the next check.
+
+    Marked before sending, so that loops that find the same problem together send it once."""
+    if reported.add_check_problem(problem, details) and not await notify(app, config, text):
+        reported.discard_check_problem(problem)
 
 
 @dataclass(frozen=True, slots=True)

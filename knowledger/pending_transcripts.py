@@ -24,6 +24,12 @@ from typing import TYPE_CHECKING
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
+from .claude_access import (
+    WakeUps,
+    look_before_fetching,
+    report_dead_token,
+    wait_for_next_check,
+)
 from .claude_client import ClaudeClient
 from .config import Config
 from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
@@ -44,6 +50,7 @@ from .transcript import (
     fetch_transcript,
 )
 from .upload_service import (
+    REFUSAL_HEADLINES,
     AlreadyExists,
     DeferredForAuth,
     Refusal,
@@ -238,17 +245,9 @@ HOW_TO_RESUME = (
 def refused_message(subject_line: str, refusal: Refusal, *, newly_queued: bool) -> str:
     """The shared copy for every refused transcript that made it into Queue. Only promises
     that a new token will help when the token is what was refused."""
-    next_steps = "I'll try again by myself."
-    match refusal:
-        case Refusal.TOKEN:
-            headline = "Waiting on a valid token"
-            next_steps = HOW_TO_RESUME
-        case Refusal.PROJECT:
-            headline = "claude.ai refused this project"
-        case Refusal.BLOCK:
-            headline = "Something blocked the way to claude.ai"
+    next_steps = HOW_TO_RESUME if refusal is Refusal.TOKEN else "I'll try again by myself."
     queued = "The transcript is queued." if newly_queued else "The transcript was already queued."
-    return f"⏳ {headline}\n{subject_line}\n\n{queued} {next_steps}"
+    return f"⏳ {REFUSAL_HEADLINES[refusal]}\n{subject_line}\n\n{queued} {next_steps}"
 
 
 async def _drain_one(
@@ -260,9 +259,12 @@ async def _drain_one(
     store: PendingTranscriptStore,
     entry: PendingTranscript,
     reported: ReportedFailures,
-) -> TranscriptError | None:
+) -> TranscriptError | Refusal | None:
     """Try one entry. Returns the error if the user should hear about it; the entry stays
-    in the list then, and also after the failures that are only logged."""
+    in the list then, and also after the failures that are only logged.
+
+    Returns Refusal.TOKEN if the token turned out to be dead. This entry is in the retry queue
+    then, and trying the next ones would only pay for transcripts that can't be saved."""
 
     def leave_list() -> None:
         store.remove(entry.project_id, entry.video_id)
@@ -347,6 +349,8 @@ async def _drain_one(
             # In this order: if the second write fails, the request is in both files, not in none.
             added = queued or _move_to_retry_queue(queue, entry, transcript, file_name)
             leave_list()
+            if refusal is Refusal.TOKEN:
+                return refusal  # reported once for all the loops, and not for each video
             await notify_chat(
                 app,
                 entry.chat_id,
@@ -376,8 +380,18 @@ async def drain_pending_transcripts(
     store: PendingTranscriptStore,
     reported: ReportedFailures,
 ) -> None:
+    entries = store.load()
+    refusal = await look_before_fetching(
+        app,
+        config,
+        client,
+        reported,
+        is_anything_due=bool(entries),
+    )
+    if refusal is not None:
+        return
     new_failures: dict[int, list[NewFailure]] = defaultdict(list)  # by chat
-    for entry in store.load():
+    for entry in entries:
         # One entry's failure must not reach the next one, whatever it is.
         try:
             error = await _drain_one(
@@ -399,6 +413,9 @@ async def drain_pending_transcripts(
         else:
             if error is None:
                 continue
+            if isinstance(error, Refusal):
+                await report_dead_token(app, config, client, reported)
+                break
             reason, explanation = error.reason, error.explanation
         # A setup reason is shared with the poller, which could report it too if the mark
         # waited until the message is sent.
@@ -420,11 +437,13 @@ async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:
     processor: QueueProcessor = app.bot_data["queue_processor"]
     store: PendingTranscriptStore = app.bot_data["pending_transcripts"]
     reported: ReportedFailures = app.bot_data["reported_failures"]
+    wake_ups: WakeUps = app.bot_data["wake_ups"]
     logger.info(
         "Pending-transcript retrier started: interval %ds",
         config.poller.poll_interval,
     )
     while True:
+        wake_ups.blocked_list.clear()
         try:
             await drain_pending_transcripts(
                 app,
@@ -444,4 +463,4 @@ async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:
             raise
         except Exception:
             logger.exception("Pending-transcript drain failed; continuing")
-        await asyncio.sleep(config.poller.poll_interval)
+        await wait_for_next_check(wake_ups.blocked_list, config.poller.poll_interval)

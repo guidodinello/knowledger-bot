@@ -47,6 +47,7 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
         state=PollerState(path=tmp_path / "state.json"),
         default_project="proj",
         reported=ReportedFailures(),
+        wake_up=asyncio.Event(),
     )
 
 
@@ -66,7 +67,7 @@ def test_transport_error_never_ages_into_give_up_even_past_the_window(tmp_path) 
     with patch("knowledger.poller.fetch_transcript", side_effect=TranscriptTransportError("v")):
         result = asyncio.run(poller._process_video(_PROJECT, video, datetime.now(UTC)))
 
-    assert result is not None  # kept pending, not given up on
+    assert isinstance(result, PendingVideo)  # kept pending, not given up on
     assert result.video_id == "v"
 
 
@@ -91,7 +92,7 @@ def test_unavailable_within_window_stays_pending(tmp_path) -> None:
     with patch("knowledger.poller.fetch_transcript", side_effect=TranscriptUnavailable("v")):
         result = asyncio.run(poller._process_video(_PROJECT, video, datetime.now(UTC)))
 
-    assert result is not None
+    assert isinstance(result, PendingVideo)
     assert result.video_id == "v"
 
 

@@ -29,6 +29,7 @@ from telegram.ext import (
     filters,
 )
 
+from .claude_access import LISTING_REFUSED_HEADLINES, WakeUps
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .notify import ReportedFailures
@@ -78,6 +79,7 @@ from .transcript import (
     fetch_transcript,
 )
 from .upload_service import (
+    REFUSAL_HEADLINES,
     AlreadyExists,
     DeferredForAuth,
     Refusal,
@@ -85,6 +87,7 @@ from .upload_service import (
     TranscriptUploadService,
     Uploaded,
     Video,
+    refusal_of,
 )
 from .youtube import (
     YOUTUBE_URL_PATTERN,
@@ -105,6 +108,7 @@ class BotData(TypedDict):
     queue_processor: QueueProcessor
     pending_transcripts: PendingTranscriptStore
     reported_failures: ReportedFailures
+    wake_ups: WakeUps
 
 
 class PendingUpload(TypedDict):
@@ -179,10 +183,25 @@ _PROJECTS_UNREACHABLE = "Couldn't reach Claude to load your projects. Try again 
 # that won't finish what they started.
 _STALE_UPLOAD_SESSION = "That button belongs to an older message. Send the link again."
 _STALE_SUBSCRIBE_SESSION = "That button belongs to an older message. Run /subscribe again."
-_STALE_LIST_WARNING = (
-    "⚠️ Your session token has expired, so this is the last project list I saw. "
-    "Projects created since then won't be here."
-)
+
+
+def _listing_refused_text(refusal: Refusal) -> str:
+    """Only asks for a new token when the token is what was refused."""
+    if refusal is Refusal.TOKEN:
+        return _AUTH_EXPIRED
+    return f"{LISTING_REFUSED_HEADLINES[refusal]}. Try again in a few minutes."
+
+
+def _stale_list_warning(refusal: Refusal) -> str:
+    cause = (
+        "Your session token has expired"
+        if refusal is Refusal.TOKEN
+        else LISTING_REFUSED_HEADLINES[refusal]
+    )
+    return (
+        f"⚠️ {cause}, so this is the last project list I saw. "
+        "Projects created since then won't be here."
+    )
 
 
 async def _projects_for_picker(
@@ -198,17 +217,18 @@ async def _projects_for_picker(
     overwritten by the picker a moment later and the user would never see it."""
     try:
         projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-    except AuthError:
+    except AuthError as e:
+        refusal = refusal_of(e)
         try:
             projects = load_persisted_projects(context.bot_data["config"].storage.data_dir)
         except PersistenceError:
             logger.exception("Failed to load persisted project list")
-            await reply(_AUTH_EXPIRED)
+            await reply(_listing_refused_text(refusal))
             return None
         if not projects:
-            await reply(_AUTH_EXPIRED)
+            await reply(_listing_refused_text(refusal))
             return None
-        return projects, _STALE_LIST_WARNING
+        return projects, _stale_list_warning(refusal)
     except RequestException:
         logger.exception("Failed to load project list for picker")
         await reply(_PROJECTS_UNREACHABLE)
@@ -260,7 +280,7 @@ _COMMANDS: list[tuple[str, str, str]] = [
     ("subscribed", "", "list watched channels"),
     ("unsubscribe", "", "stop watching a channel"),
     ("inqueue", "", "what's waiting to upload"),
-    ("refresh", "", "reload projects and retry the queue"),
+    ("refresh", "", "reload projects and retry what's waiting"),
     ("version", "", "show the running build and latest changes"),
     ("help", "", "show this message"),
 ]
@@ -340,8 +360,8 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
     client.invalidate_projects()
     try:
         projects = await asyncio.to_thread(client.list_projects)
-    except AuthError:
-        await status.edit_text(_AUTH_EXPIRED)
+    except AuthError as e:
+        await status.edit_text(_listing_refused_text(refusal_of(e)))
         return
     except Exception:
         logger.exception("Failed to refresh project list")
@@ -349,6 +369,7 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
             "Couldn't reach Claude to reload your projects. Try /refresh again in a moment.",
         )
         return
+    context.bot_data["wake_ups"].wake_all()
     await status.edit_text(f"{len(projects)} project(s) loaded. Retrying the queue…")
 
     try:
@@ -415,8 +436,8 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
     footers: list[str] = []  # standing facts that are true even when nothing is queued
     problems: list[str] = []  # subsystems whose state we couldn't read at all
 
-    # 🔁 Retry queue — QueueEntry: has upload_attempts and is the only section /refresh also
-    # drains, apart from its own timer.
+    # 🔁 Retry queue — QueueEntry: has upload_attempts. /refresh runs it directly, and
+    # wakes the loops of the other two sections.
     queue: Queue = context.bot_data["queue"]
     retry_entries = queue.peek()
     if retry_entries:
@@ -433,7 +454,7 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
         block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
         sections.append(block)
 
-    # ⏳ Poller pending — PendingVideo: has upload_attempts and channel_name, no /refresh.
+    # ⏳ Poller pending — PendingVideo: has upload_attempts and channel_name.
     state_path = context.bot_data["config"].storage.poller_state_file
     try:
         state = PollerState.load(state_path)
@@ -455,8 +476,7 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
         if state.seen:
             footers.append(f"{len(state.seen)} videos seen since the poller started.")
 
-    # 📥 Transcripts to retry — PendingTranscript: has channel_name, no upload_attempts, no
-    # /refresh hint (drained automatically by the periodic retrier, not by /refresh).
+    # 📥 Transcripts to retry — PendingTranscript: has channel_name, no upload_attempts.
     try:
         pending_transcripts = context.bot_data["pending_transcripts"].load()
     except PersistenceError:
@@ -747,11 +767,11 @@ async def handle_subscribe_selection(update: Update, context: CustomContext, use
     if choice == "more":
         try:
             projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-        except AuthError:
+        except AuthError as e:
             # Not query.answer(): the handler already answered above, and Telegram
             # delivers only the first answer — a second one is silently dropped, so a
             # dead-token tap would appear to do nothing. Report in the message instead.
-            await query.edit_message_text(_AUTH_EXPIRED)
+            await query.edit_message_text(_listing_refused_text(refusal_of(e)))
             return
         except RequestException:
             logger.exception("Failed to load full project list for subscribe picker")
@@ -1024,8 +1044,8 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
     if project_id == "more":
         try:
             projects = await asyncio.to_thread(context.bot_data["claude_client"].list_projects)
-        except AuthError:
-            await query.edit_message_text(_AUTH_EXPIRED)
+        except AuthError as e:
+            await query.edit_message_text(_listing_refused_text(refusal_of(e)))
             return
         except RequestException:
             logger.exception("Failed to load full project list for upload picker")
@@ -1351,7 +1371,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             case AlreadyExists():
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth(refusal=Refusal.TOKEN):
-                headline = "⏳ Waiting on a valid token"
+                headline = f"⏳ {REFUSAL_HEADLINES[Refusal.TOKEN]}"
                 next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
             case DeferredForAuth() | RetryPending():
                 headline = "⏳ Couldn't replace it just now"
@@ -1424,6 +1444,7 @@ def build_application(config: Config) -> BotApp:
         path=config.storage.pending_transcripts_file,
     )
     app.bot_data["reported_failures"] = ReportedFailures()
+    app.bot_data["wake_ups"] = WakeUps()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))

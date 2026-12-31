@@ -51,7 +51,7 @@ Send the bot a YouTube URL. It will show your Claude projects as buttons — tap
 | `/subscribed` | List the channels watched for auto-upload |
 | `/subscribe <link>` | Watch a channel — send a link to any of its videos (or its `@handle`), then pick a project |
 | `/unsubscribe` | Stop watching a channel — pick it from a list; videos already detected still upload |
-| `/refresh` | Reload Claude project list and retry the queue right away |
+| `/refresh` | Reload Claude project list, retry everything that is waiting and check the watched channels right away |
 | `/version` | Show the running build (commit SHA and date) and the latest features and fixes |
 
 ## Token management
@@ -64,7 +64,7 @@ curl -X POST http://localhost:8080/update-token \
   -d '{"token": "sk-ant-sid01-...", "secret": "your-secret"}'
 ```
 
-Any queued uploads are retried right after a successful token update.
+While the token is dead, the background checks (watched channels, blocked transcripts and the retry queue) say so once and fetch no transcripts, because they couldn't save them. A link sent in chat still gets its transcript, which is queued, and each answer says that it's waiting on a valid token. Everything that was waiting is retried right after a successful token update, with no command.
 
 **A posted token is only adopted when the bot's current one has stopped working.** The endpoint probes the live token first and answers `{"outcome": "ignored", "reason": "current token still valid"}` if it's still good, leaving it untouched; a token that is taken up answers `{"outcome": "adopted"}`. Add `"force": true` to replace a working token deliberately. If the current token can't be verified at all (Claude unreachable, or Cloudflare blocking the request), the endpoint fails closed with `503` rather than risk replacing a token that may be fine.
 

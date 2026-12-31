@@ -70,6 +70,9 @@ class FakeClaudeClient:
     def list_projects(self) -> list[dict]:
         return [{"uuid": "p1", "name": "Investments"}]
 
+    def fetch_projects(self) -> list[dict]:
+        return self.list_projects()
+
     def list_docs(self, project_id: str) -> list[dict]:
         return []
 

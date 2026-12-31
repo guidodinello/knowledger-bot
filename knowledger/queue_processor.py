@@ -11,9 +11,10 @@ from typing import TYPE_CHECKING
 
 from logger import get_logger
 
+from .claude_access import report_dead_token
 from .claude_client import ClaudeClient
 from .config import Config
-from .notify import notify, notify_chat
+from .notify import ReportedFailures, notify, notify_chat
 from .persistence import PersistenceError
 from .queue import Queue, QueueEntry
 from .telegram_format import cap_message, subject
@@ -114,10 +115,8 @@ class QueueProcessor:
         AlreadyExists also means that another run finished the entry first."""
 
         def claim_requested() -> QueueEntry | None:
-            for e in self._queue.peek():
-                if e.project_id == project_id and e.video_id == video_id:
-                    return self._queue.claim_by_id(e.id)
-            return None
+            queued = self._queue.find(project_id, video_id)
+            return None if queued is None else self._queue.claim_by_id(queued.id)
 
         service = TranscriptUploadService(client, config.storage.data_dir)
         tried = await self._try_one(service, claim_requested)
@@ -211,18 +210,32 @@ async def _alert_if_stuck(telegram_app: BotApp, config: Config, entry: QueueEntr
     await notify(telegram_app, config, cap_message(text))
 
 
+async def check_queue(
+    app: BotApp,
+    config: Config,
+    processor: QueueProcessor,
+    client: ClaudeClient,
+    reported: ReportedFailures,
+) -> None:
+    result = await processor.drain(app, config, client)
+    if result != DrainResult():
+        logger.info("Retry queue run: %s", result)
+    # Not in drain(), because /refresh says it in its own answer.
+    if result.failed_auth:
+        await report_dead_token(app, config, client, reported)
+
+
 async def run_queue_processor(app: BotApp, config: Config) -> None:
     """Run the retry queue at startup and then at every check. Started unconditionally, like
     the blocked-transcript retrier: the chat's uploads and overwrites end up here too, and a
     restart in the middle of an overwrite can leave a project without its copy."""
     processor: QueueProcessor = app.bot_data["queue_processor"]
     client: ClaudeClient = app.bot_data["claude_client"]
+    reported: ReportedFailures = app.bot_data["reported_failures"]
     logger.info("Retry queue started: interval %ds", config.poller.poll_interval)
     while True:
         try:
-            result = await processor.drain(app, config, client)
-            if result != DrainResult():
-                logger.info("Retry queue run: %s", result)
+            await check_queue(app, config, processor, client, reported)
         except PersistenceError:
             # Fatal: the queue file can no longer be trusted. Propagate so main.py's
             # structured supervision terminates the process visibly, as the poller does.

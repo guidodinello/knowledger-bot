@@ -3,6 +3,7 @@ claude.ai: HTTP calls, headers, org listing and error rules. A fix for a claude.
 goes there. This module adds only what the bot needs on top: the token on disk, the project
 cache and its file, and TokenStatus."""
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
@@ -10,12 +11,12 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import TypedDict, TypeGuard
 
-from claude_client import AuthError, CloudflareChallengeError, UploadError
+from claude_client import AuthError, CloudflareChallengeError, ForbiddenError, UploadError
 from claude_client import ClaudeClient as PackageClient
 from curl_cffi.requests.exceptions import HTTPError, RequestException
 from logger import get_logger
 
-from .persistence import PersistenceIOError, atomic_write_json
+from .persistence import PersistenceError, PersistenceIOError, atomic_write_json, load_json
 
 logger = get_logger(__name__)
 
@@ -74,8 +75,11 @@ class ClaudeClient:
         self._session_token = session_token
         self._persist_path = persist_path
         self._projects_persist_path = projects_persist_path
+        self._refused_token: str | None = None  # the last one that claude.ai turned down
         self._org_id_cache: str | None = None
         self._projects_cache: list[Project] | None = None
+        # Two loops can ask for the list at once, and both would write the same temporary file.
+        self._projects_file_lock = threading.Lock()
 
     @contextmanager
     def _api(self, org_id: str | None = None) -> Iterator[PackageClient]:
@@ -93,9 +97,11 @@ class ClaudeClient:
 
         An empty token is rejected here because the package would fall back to the
         CLAUDE_SESSION_TOKEN environment variable, and silently use a different token."""
-        if not self._session_token:
+        token = self._session_token
+        if not token:
+            self._refused_token = token
             raise AuthError("The Claude session token is empty.")
-        client = PackageClient(self._session_token, org_id=org_id)
+        client = PackageClient(token, org_id=org_id)
         try:
             yield client
         except ValueError as e:
@@ -105,6 +111,16 @@ class ClaudeClient:
             if e.status_code in _TEMPORARY_BLOCK_STATUSES:
                 raise HTTPError(f"HTTP Error {e.status_code}: blocked by Cloudflare") from e
             raise
+        except ForbiddenError:
+            raise  # about a project, and not about the token
+        except AuthError:
+            self._refused_token = token
+            raise
+
+    @property
+    def current_token_was_refused(self) -> bool:
+        """False if the refused token was replaced while the request was on its way."""
+        return self._refused_token == self._session_token
 
     def check_token(self) -> TokenStatus:
         """Probe whether claude.ai still accepts the *current* cookie.
@@ -140,23 +156,53 @@ class ClaudeClient:
             self._org_id_cache = org_id
         return org_id
 
+    @property
+    def has_projects(self) -> bool:
+        """Whether list_projects() can answer without asking claude.ai."""
+        return self._projects_cache is not None
+
     def list_projects(self) -> list[Project]:
         projects = self._projects_cache
-        if projects is None:
-            org_id = self.get_org_id()
-            with self._api(org_id) as api:
-                # Without org_id this would list the projects of every org on the account.
-                listed = api.projects.list(org_id=org_id)
-            projects = [project for _org_id, project in listed if _is_project(project)]
-            if len(projects) < len(listed):
-                logger.warning(
-                    "Skipping %d project(s) that claude.ai listed without an id or a name",
-                    len(listed) - len(projects),
-                )
-            self._projects_cache = projects
-            if self._projects_persist_path is not None:
+        return self.fetch_projects() if projects is None else projects
+
+    def fetch_projects(self) -> list[Project]:
+        """Ask claude.ai even if the list is cached. If that fails, the cache stays as it was.
+
+        So does an old list if the new one is empty, because an odd answer is more likely than an
+        account whose projects are all gone."""
+        org_id = self.get_org_id()
+        with self._api(org_id) as api:
+            # Without org_id this would list the projects of every org on the account.
+            listed = api.projects.list(org_id=org_id)
+        projects = [project for _org_id, project in listed if _is_project(project)]
+        if len(projects) < len(listed):
+            logger.warning(
+                "Skipping %d project(s) that claude.ai listed without an id or a name",
+                len(listed) - len(projects),
+            )
+        if not projects and (old := self._projects_cache or self._persisted_projects()):
+            logger.warning(
+                "claude.ai listed no projects; keeping the %d it listed before",
+                len(old),
+            )
+            self._projects_cache = old
+            return old
+        self._projects_cache = projects
+        if self._projects_persist_path is not None:
+            with self._projects_file_lock:
                 self._persist_projects(self._projects_persist_path, projects)
         return projects
+
+    def _persisted_projects(self) -> list[Project]:
+        """Empty if there's no file, or if it can't be used."""
+        if self._projects_persist_path is None:
+            return []
+        try:
+            saved = load_json(self._projects_persist_path)
+        except PersistenceError:
+            logger.exception("Can't use the saved project list")
+            return []
+        return [p for p in saved if _is_project(p)] if isinstance(saved, list) else []
 
     @staticmethod
     def _persist_projects(path: Path, projects: list[Project]) -> None:

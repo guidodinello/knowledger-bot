@@ -14,6 +14,7 @@ import pytest
 from curl_cffi.requests.exceptions import RequestException
 from telegram.ext import Application
 
+from knowledger.claude_access import WakeUps
 from knowledger.claude_client import AuthError, ClaudeClient
 from knowledger.config import (
     ClaudeSettings,
@@ -44,12 +45,17 @@ from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
 
 class FakeClaudeClient:
+    current_token_was_refused = True  # when it raises an AuthError
+
     def __init__(self, projects: list[dict]) -> None:
         self.projects = projects
         self.uploads: list[tuple[str, str]] = []
 
     def list_projects(self) -> list[dict]:
         return self.projects
+
+    def fetch_projects(self) -> list[dict]:
+        return self.list_projects()
 
     def list_docs(self, project_id: str) -> list[dict]:
         return []
@@ -101,6 +107,7 @@ def _poller(
         state=state,
         default_project=default_project,
         reported=ReportedFailures(),
+        wake_up=asyncio.Event(),
     )
 
 
@@ -184,7 +191,7 @@ def test_tick_auth_error_resolving_projects_skips_processing_and_notifies(
     tmp_path: Path,
 ) -> None:
     class FailingClient(FakeClaudeClient):
-        def list_projects(self) -> list[dict]:
+        def fetch_projects(self) -> list[dict]:
             raise AuthError("token expired")
 
     client = FailingClient([])
@@ -195,13 +202,13 @@ def test_tick_auth_error_resolving_projects_skips_processing_and_notifies(
 
     # From the real function: patch(autospec=True) can't spec the autouse fixture's mock.
     notify = create_autospec(real_notify)
-    with patch("knowledger.poller.notify", notify):
+    with patch("knowledger.notify.notify", notify):
         asyncio.run(poller._tick())
         asyncio.run(poller._tick())
 
     notify.assert_called_once()
     text = notify.call_args.args[2]
-    assert "Auto-upload is paused" in text
+    assert "Saving is paused" in text
     assert "session token has expired" in text
     assert [v.video_id for v in state.pending] == ["va"]  # left untouched
 
@@ -280,6 +287,7 @@ def test_run_poller_only_baseline_seeds_the_newly_added_channel(
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(),
+                "wake_ups": WakeUps(),
             },
         ),
     )
@@ -326,6 +334,7 @@ def test_run_poller_backward_compat_upgrade_reseeds_without_flooding_pending(
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(),
+                "wake_ups": WakeUps(),
             },
         ),
     )
@@ -401,6 +410,7 @@ def test_run_poller_still_fails_closed_on_a_corrupt_watch_list(tmp_path: Path) -
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(),
+                "wake_ups": WakeUps(),
             },
         ),
     )

@@ -22,6 +22,7 @@ import pytest
 from aiohttp.test_utils import TestClient, TestServer
 from telegram.ext import Application
 
+from knowledger.claude_access import WakeUps
 from knowledger.claude_client import ClaudeClient, TokenStatus
 from knowledger.config import (
     ClaudeSettings,
@@ -71,11 +72,18 @@ async def _post(
     payload: dict,
     client: ClaudeClient | None = None,
     telegram_app: FakeTelegramApp | None = None,
+    wake_ups: WakeUps | None = None,
 ) -> tuple[int, dict]:
     client = client if client is not None else ClaudeClient("initial-token")
     processor = QueueProcessor(Queue())
     telegram_app = telegram_app if telegram_app is not None else FakeTelegramApp()
-    app = build_aiohttp_app(client, processor, cast(Application, telegram_app), config)
+    app = build_aiohttp_app(
+        client,
+        processor,
+        cast(Application, telegram_app),
+        config,
+        wake_ups or WakeUps(),
+    )
     server = TestServer(app)
     async with (
         TestClient(server) as test_client,
@@ -163,6 +171,22 @@ def test_an_adopted_token_uploads_what_was_waiting(claude_http: FakeClaudeHttp) 
     assert json.loads(upload.body or "")["file_name"] == "Youtube - Ch - Waiting"
     [message] = telegram_app.bot.sent
     assert "Saved" in message
+
+
+def _woken(wake_ups: WakeUps) -> tuple[bool, bool]:
+    return wake_ups.poller.is_set(), wake_ups.blocked_list.is_set()
+
+
+def test_only_an_adopted_token_wakes_the_loops_that_fetch(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {"secret": "s3cr3t", "token": "new-token"}
+    wake_ups = WakeUps()
+    monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.VALID)
+    asyncio.run(_post(_config(), payload, wake_ups=wake_ups))
+    assert _woken(wake_ups) == (False, False)
+
+    monkeypatch.setattr(ClaudeClient, "check_token", lambda self: TokenStatus.INVALID)
+    asyncio.run(_post(_config(), payload, wake_ups=wake_ups))
+    assert _woken(wake_ups) == (True, True)
 
 
 def test_live_token_is_not_replaced(

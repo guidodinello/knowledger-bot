@@ -42,6 +42,7 @@ from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 LINK = "https://youtu.be/abc123"
 DOC_NAME = "Youtube - Some Channel - A made-up talk - 2026-01-01"
 PROJECTS = [{"uuid": "p1", "name": "Reviews"}, {"uuid": "p2", "name": "Archive"}]
+PROJECT_LIST = f"/organizations/{ORG_ID}/projects"
 DOCS = f"/organizations/{ORG_ID}/projects/p1/docs"
 OLD_DOC = {"uuid": "old-doc", "file_name": DOC_NAME}
 
@@ -668,6 +669,76 @@ def test_refresh_that_meets_an_odd_answer_leaves_the_upload_for_the_next_one(
 
     assert "1 queued upload(s) saved" in chat.send("/refresh")
     assert _uploaded_names(claude_http) == [DOC_NAME]
+
+
+def test_refresh_wakes_the_loops_only_once_the_token_works(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    wake_ups = chat.app.bot_data["wake_ups"]
+    claude_http.reply("GET", PROJECT_LIST, DEAD_TOKEN)
+    assert "session token has expired" in chat.send("/refresh")
+    assert not wake_ups.poller.is_set()
+    assert not wake_ups.blocked_list.is_set()
+
+    claude_http.reply("GET", PROJECT_LIST, http_response(body=PROJECTS))
+    chat.send("/refresh")
+    assert wake_ups.poller.is_set()
+    assert wake_ups.blocked_list.is_set()
+
+
+# --- The project list is refused, and not because of the token -----------------------
+
+LISTING_REFUSALS = [
+    pytest.param(FORBIDDEN_PROJECT, "claude.ai refused to list your projects", id="refused"),
+    pytest.param(CLOUDFLARE_BLOCK, "Something blocked the way to claude.ai", id="block"),
+]
+
+
+@pytest.mark.parametrize(("answer", "reason"), LISTING_REFUSALS)
+def test_refused_list_is_not_blamed_on_the_token(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+    reason: str,
+) -> None:
+    claude_http.reply("GET", PROJECT_LIST, answer)
+
+    without_a_saved_list = chat.send(LINK)
+    refresh = chat.send("/refresh")
+    (config.storage.data_dir / "projects_cache.json").write_text(json.dumps(PROJECTS))
+    with_a_saved_list = chat.send(LINK)
+
+    for text in (without_a_saved_list, refresh, with_a_saved_list):
+        assert reason in text
+        assert "token" not in text
+    assert "Which project?" in with_a_saved_list
+
+
+@pytest.mark.parametrize(("answer", "reason"), LISTING_REFUSALS)
+@pytest.mark.parametrize("bring_up", ["link", "subscribe"])
+def test_more_button_does_not_blame_the_token_for_a_refused_list(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Response,
+    reason: str,
+    bring_up: str,
+) -> None:
+    channel = ResolvedChannel("@made-up", "Made Up", "UC-made-up")
+    monkeypatch.setattr("knowledger.bot.resolve_subscription", lambda *_args: channel)
+    whitelist = replace(config.telegram, project_whitelist=frozenset({"Reviews"}))
+    chat = start_bot(replace(config, telegram=whitelist))
+    chat.send(LINK if bring_up == "link" else "/subscribe @made-up")
+    chat.app.bot_data["claude_client"].invalidate_projects()  # as a /refresh in between does
+    claude_http.reply("GET", PROJECT_LIST, answer)
+
+    text = chat.tap("More...")
+
+    assert reason in text
+    assert "token" not in text
 
 
 # --- A queue file with odd values ----------------------------------------------------

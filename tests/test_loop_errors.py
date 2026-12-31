@@ -16,6 +16,7 @@ from unittest.mock import patch
 import pytest
 
 from knowledger.bot import BotApp
+from knowledger.claude_access import WakeUps
 from knowledger.config import Config
 from knowledger.pending_transcripts import PendingTranscriptStore, run_pending_transcript_retrier
 from knowledger.persistence import PersistenceError
@@ -48,7 +49,7 @@ def _run(
     in the pause after a check."""
     steps = iter(between_checks)
 
-    async def pause(_seconds: float) -> None:
+    async def pause(_wake_up: asyncio.Event, _seconds: float) -> None:
         step = next(steps, None)
         if step is None:
             raise _EndOfTest
@@ -61,6 +62,7 @@ def _run(
             "queue": world.queue,
             "queue_processor": world.processor,
             "reported_failures": world.reported,
+            "wake_ups": WakeUps(),
             "pending_transcripts": PendingTranscriptStore(
                 path=world.config.storage.pending_transcripts_file,
             ),
@@ -68,7 +70,10 @@ def _run(
     )
     # The poller is off without a project.
     poller = replace(world.config.poller, auto_transcript_project="Proj")
-    with patch("asyncio.sleep", pause):
+    with (
+        patch("knowledger.poller.wait_for_next_check", pause),
+        patch("knowledger.pending_transcripts.wait_for_next_check", pause),
+    ):
         asyncio.run(start(cast(BotApp, app), replace(world.config, poller=poller)))
 
 
@@ -83,7 +88,7 @@ class Poller:
         loop.state.save()
 
     def fail_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        _raise_first_time(monkeypatch, self.world.client, "list_projects")
+        _raise_first_time(monkeypatch, self.world.client, "fetch_projects")
 
     def spoil_data_file(self) -> None:
         """A folder in its place, so that the next save fails."""

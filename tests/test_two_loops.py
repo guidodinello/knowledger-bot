@@ -49,22 +49,24 @@ class PausedUpload:
         self._resumed.set()
 
 
-def _all_holding_the_video(
+def _put_in_each_list(
     world: World,
     *,
     same_name: bool,
-) -> dict[str, QueueLoop | PollerLoop | BlockedListLoop]:
-    """One of each loop, all with VIDEO waiting."""
+) -> dict[str, tuple[QueueLoop | PollerLoop | BlockedListLoop, Callable[[], None]]]:
+    """Each loop, and what puts VIDEO in its list."""
     poller = PollerLoop(world)
     poller.put(VIDEO)
     [pending] = poller.state.pending
     poller_name = f"Youtube - Ch - Title {VIDEO} - {pending.published[:10]}"
     file_name = poller_name if same_name else None  # None: each loop has its own
     queue = QueueLoop(world)
-    queue.put(VIDEO, file_name=file_name)
     blocked_list = BlockedListLoop(world)
-    blocked_list.put(VIDEO, file_name=file_name)
-    return {"queue": queue, "poller": poller, "blocked-list": blocked_list}
+    return {
+        "queue": (queue, lambda: queue.put(VIDEO, file_name=file_name)),
+        "poller": (poller, lambda: None),  # it's there already, for the date in its name
+        "blocked-list": (blocked_list, lambda: blocked_list.put(VIDEO, file_name=file_name)),
+    }
 
 
 @pytest.mark.parametrize("same_name", [True, False], ids=["same-name", "different-names"])
@@ -75,16 +77,21 @@ def test_two_loops_with_the_same_video_save_it_once(
     second: str,
     same_name: bool,
 ) -> None:
-    """The second loop starts while the first one is halfway through its upload."""
-    loops = _all_holding_the_video(world, same_name=same_name)
+    """The second loop gets the video, and starts, while the first one is halfway through its
+    upload. Earlier, the poller would leave a video that is in the queue to the queue."""
+    lists = _put_in_each_list(world, same_name=same_name)
+    first_loop, put_in_first = lists[first]
+    second_loop, put_in_second = lists[second]
+    put_in_first()
     upload = PausedUpload(world)
 
     async def overlap() -> None:
         async with asyncio.timeout(2 * WAIT_SECONDS), asyncio.TaskGroup() as tasks:
             try:
-                tasks.create_task(loops[first].run_once())
+                tasks.create_task(first_loop.run_once())
                 await upload.reached()
-                late = tasks.create_task(loops[second].run_once())
+                put_in_second()
+                late = tasks.create_task(second_loop.run_once())
                 await asyncio.wait({late}, timeout=GRACE_SECONDS)
             finally:
                 upload.resume()
@@ -92,8 +99,8 @@ def test_two_loops_with_the_same_video_save_it_once(
     asyncio.run(overlap())
 
     assert world.client.saved == [f"text of {VIDEO}"]
-    assert loops[first].waiting == []
-    assert loops[second].waiting == []
+    assert first_loop.waiting == []
+    assert second_loop.waiting == []
 
 
 @pytest.mark.parametrize("make_loop", [QueueLoop, BlockedListLoop], ids=["queue", "blocked-list"])

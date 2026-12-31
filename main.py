@@ -113,6 +113,7 @@ async def main_async(config: Config) -> None:
                     processor=app.bot_data["queue_processor"],
                     telegram_app=app,
                     config=config,
+                    wake_ups=app.bot_data["wake_ups"],
                 )
                 tasks.append(tg.create_task(run_http_server(aiohttp_app, config.token_server)))
 
