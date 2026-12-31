@@ -27,6 +27,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.poller import PendingVideo, PollerState, run_poller
 from knowledger.queue import Queue
@@ -148,6 +149,9 @@ class World:
                 "queue": Queue(path=self.config.storage.queue_file),
                 "reported_failures": ReportedFailures(self.config.storage.reported_file),
                 "wake_ups": WakeUps(),
+                "pending_transcripts": PendingTranscriptStore(
+                    path=self.config.storage.pending_transcripts_file,
+                ),
             },
         )
         asyncio.run(run_poller(cast(BotApp, app), self.config))

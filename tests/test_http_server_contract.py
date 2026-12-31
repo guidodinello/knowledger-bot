@@ -33,6 +33,7 @@ from knowledger.config import (
     load_config,
 )
 from knowledger.http_server import build_aiohttp_app
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import QueueProcessor
 from knowledger.reported import ReportedFailures
@@ -76,7 +77,11 @@ async def _post(
     wake_ups: WakeUps | None = None,
 ) -> tuple[int, dict]:
     client = client if client is not None else ClaudeClient("initial-token")
-    processor = QueueProcessor(Queue(), ReportedFailures(config.storage.reported_file))
+    processor = QueueProcessor(
+        Queue(),
+        ReportedFailures(config.storage.reported_file),
+        PendingTranscriptStore(path=config.storage.pending_transcripts_file),
+    )
     telegram_app = telegram_app if telegram_app is not None else FakeTelegramApp()
     app = build_aiohttp_app(
         client,

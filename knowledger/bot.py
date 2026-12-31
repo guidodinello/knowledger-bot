@@ -39,7 +39,7 @@ from .pending_transcripts import (
     drop_video,
 )
 from .persistence import PersistenceError
-from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
+from .poller import UPLOAD_DELAY, Channel, PollerState, TranscriptPoller, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
 from .queue_processor import QueueProcessor
@@ -109,6 +109,7 @@ class BotData(TypedDict):
     pending_transcripts: PendingTranscriptStore
     reported_failures: ReportedFailures
     wake_ups: WakeUps
+    poller: TranscriptPoller | None  # None until it starts, or if it's off
 
 
 class PendingUpload(TypedDict):
@@ -370,6 +371,7 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
             "Couldn't reach Claude to reload your projects. Try /refresh again in a moment.",
         )
         return
+    context.bot_data["reported_failures"].listing_works()
     context.bot_data["wake_ups"].wake_all()
     await status.edit_text(f"{len(projects)} project(s) loaded. Retrying the queue…")
 
@@ -1024,8 +1026,9 @@ def _what_is_lost(entry: _Waiting) -> str:
 
 @_require_auth
 async def cmd_drop(update: Update, context: CustomContext, user: User) -> None:
-    """Offers what waits in the retry queue and in the blocked list. Not the poller's videos:
-    their fix is another project for the channel."""
+    """Offers what waits in the retry queue and in the blocked list, and a confirmed drop also
+    takes the video out of what a watched channel waits for. What only the poller waits for isn't
+    offered: the fix for that is another project for the channel."""
     if update.message is None:
         return
     waiting = _all_waiting(context)
@@ -1104,23 +1107,22 @@ async def handle_drop_confirmed(update: Update, context: CustomContext, user: Us
     key = query.data.removeprefix(
         _DROP_OVERWRITE_CONFIRMED_PREFIX if overwrite_mentioned else _DROP_CONFIRMED_PREFIX,
     )
+    project_id, _, video_id = key.partition(":")
     entry = _all_waiting(context).get(key)
-    if entry is None:
-        await _ask_to_drop(query, context, key)  # says that it isn't waiting any more
-        return
-    subject_line = await _drop_subject(context, key, entry)
+    subject_line = "" if entry is None else await _drop_subject(context, key, entry)
     result = await drop_video(
         context.bot_data["pending_transcripts"],
         context.bot_data["queue"],
         context.bot_data["queue_processor"],
         context.bot_data["reported_failures"],
-        entry.project_id,
-        entry.video_id,
+        context.bot_data["poller"],
+        project_id,
+        video_id,
         overwrite_mentioned=overwrite_mentioned,
     )
     logger.info("Asked to drop %s: %s", key, result.name if result else "nothing removed")
     if result is None:
-        await _ask_to_drop(query, context, key)
+        await _ask_to_drop(query, context, key)  # or says that it isn't waiting any more
         return
     await query.edit_message_text(
         f"{_DROP_ANSWERS[result]}\n{subject_line}",
@@ -1153,6 +1155,9 @@ def _may_get_captions(error: TranscriptUnavailable, upload_date: str | None) -> 
     return judge(error.reason, published, datetime.now(UTC)) is not Verdict.GIVE_UP
 
 
+_STILL_TRYING = "I'm still trying."
+
+
 async def _queue_for_retry(
     query: CallbackQuery,
     context: CustomContext,
@@ -1162,8 +1167,12 @@ async def _queue_for_retry(
 ) -> None:
     """Put a video whose transcript can't be fetched now in the blocked list, and say why."""
     explanation = esc(error.explanation)
+    is_covered = entry.overwrite_doc_uuid is None and context.bot_data["queue"].holds(
+        entry.project_id,
+        entry.video_id,
+    )
     try:
-        is_new = context.bot_data["pending_transcripts"].add(entry)
+        is_new = not is_covered and context.bot_data["pending_transcripts"].add(entry)
     except PersistenceError:
         logger.exception("Failed to persist pending transcript for %s", entry.file_name)
         await query.edit_message_text(
@@ -1176,7 +1185,7 @@ async def _queue_for_retry(
     headline = queued.capitalize() if entry.overwrite_doc_uuid is None else f"Overwrite {queued}"
     if not is_new:
         # The waiting entry keeps its date, so its time limit isn't a full one from now.
-        next_steps = "I'm still trying."
+        next_steps = _STILL_TRYING
     elif (limit := RULES[error.reason].give_up_after) is not None:
         next_steps = f"I'll keep trying for up to {fmt_days(limit)} and tell you how it ends."
         if error.reason is FailureReason.NO_CAPTIONS:
@@ -1254,12 +1263,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         context.bot_data["config"].storage.data_dir,
     )
     docs: list[Doc] | None
+    refusal: Refusal | None = None
     try:
         docs = await asyncio.to_thread(
             context.bot_data["claude_client"].list_docs,
             project_id,
         )
-    except AuthError:
+    except AuthError as e:
+        refusal = refusal_of(e)
         # Can't dedupe right now — fall through to fetch + service.upload, which lists
         # the documents again, hits the same AuthError and correctly returns
         # DeferredForAuth for the queuing logic below, instead of dead-ending here before
@@ -1327,6 +1338,16 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         )
         return
 
+    if context.bot_data["queue"].holds(project_id, metadata.video_id):
+        await query.edit_message_text(
+            f"⏳ Already queued for {bold(project_name)}\n{subject_line}\n\n{_STILL_TRYING}"
+            if refusal is None
+            else _refused_message(subject_line, refusal, newly_queued=False),
+            parse_mode=PARSE_MODE,
+            link_preview_options=NO_PREVIEW,
+        )
+        return
+
     await query.edit_message_text("Fetching the transcript…")
 
     logger.info("Fetching transcript for %s", file_name)
@@ -1368,6 +1389,15 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         video=Video(metadata.video_id, metadata.title, metadata.channel_name),
     )
 
+    def leave_blocked_list() -> None:
+        context.bot_data["pending_transcripts"].remove_plain(
+            project_id,
+            metadata.video_id,
+            context.bot_data["reported_failures"],
+        )
+
+    if isinstance(outcome, Uploaded | AlreadyExists):
+        leave_blocked_list()
     match outcome:
         case Uploaded():
             context.user_data.pop(f"video_{msg_id_str}", None)
@@ -1401,6 +1431,7 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             )
             try:
                 added = context.bot_data["queue"].enqueue(entry)
+                leave_blocked_list()
             except PersistenceError:
                 logger.exception("Failed to enqueue %s", file_name)
                 await query.edit_message_text(
@@ -1625,10 +1656,10 @@ def build_application(config: Config) -> BotApp:
     app.bot_data["queue"] = queue
     reported = ReportedFailures.load(config.storage.reported_file)
     app.bot_data["reported_failures"] = reported
-    app.bot_data["queue_processor"] = QueueProcessor(queue, reported)
-    app.bot_data["pending_transcripts"] = PendingTranscriptStore(
-        path=config.storage.pending_transcripts_file,
-    )
+    blocked_list = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
+    app.bot_data["pending_transcripts"] = blocked_list
+    app.bot_data["queue_processor"] = QueueProcessor(queue, reported, blocked_list)
+    app.bot_data["poller"] = None
     app.bot_data["wake_ups"] = WakeUps()
 
     app.add_handler(CommandHandler("start", cmd_start))

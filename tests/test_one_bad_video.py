@@ -160,7 +160,9 @@ class World:
     # What fetching each video raises; a video that isn't here has a transcript.
     errors: dict[str, Exception] = field(default_factory=dict)
     fetched: list[str] = field(default_factory=list)  # each request to YouTube
-    processor: QueueProcessor = field(init=False)  # one for every loop, as in the bot
+    # One of each for every loop, as in the bot.
+    processor: QueueProcessor = field(init=False)
+    blocked_list: PendingTranscriptStore = field(init=False)
 
     def __post_init__(self) -> None:
         self.restart()
@@ -168,7 +170,10 @@ class World:
     def restart(self) -> None:
         """What a new process finds: only the files."""
         self.reported = ReportedFailures.load(self.config.storage.reported_file)
-        self.processor = QueueProcessor(self.queue, self.reported)
+        self.blocked_list = PendingTranscriptStore(
+            path=self.config.storage.pending_transcripts_file,
+        )
+        self.processor = QueueProcessor(self.queue, self.reported, self.blocked_list)
 
     @property
     def config(self) -> Config:
@@ -204,6 +209,7 @@ class PollerLoop:
             state=self.state,
             default_project="Proj",
             reported=world.reported,
+            blocked_list=world.blocked_list,
             wake_up=asyncio.Event(),
         )
 
@@ -240,7 +246,7 @@ class PollerLoop:
 class BlockedListLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.store = PendingTranscriptStore(path=world.config.storage.pending_transcripts_file)
+        self.store = world.blocked_list
 
     def put(
         self,

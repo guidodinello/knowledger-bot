@@ -141,7 +141,7 @@ class Chatting:
                 self.config,
                 cast(ClaudeClient, FakeClaudeClient()),
                 self.queue,
-                QueueProcessor(self.queue, self.reported),
+                QueueProcessor(self.queue, self.reported, self.store),
                 self.store,
                 self.reported,
             ),

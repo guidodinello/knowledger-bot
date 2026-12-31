@@ -8,6 +8,7 @@ from telegram.ext import Application
 
 from knowledger.claude_client import ClaudeClient, Project
 from knowledger.config import ClaudeSettings, Config, LoggerConfig, TelegramSettings
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue
 from knowledger.reported import ReportedFailures
@@ -50,6 +51,7 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
         state=PollerState(path=tmp_path / "state.json"),
         default_project="proj",
         reported=ReportedFailures(tmp_path / "reported.json"),
+        blocked_list=PendingTranscriptStore(path=tmp_path / "pending.json"),
         wake_up=asyncio.Event(),
     )
 

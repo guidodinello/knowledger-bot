@@ -26,6 +26,7 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.notify import notify as real_notify
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError
 from knowledger.poller import (
     UPLOAD_DELAY,
@@ -108,6 +109,7 @@ def _poller(
         state=state,
         default_project=default_project,
         reported=ReportedFailures(tmp_path / "reported.json"),
+        blocked_list=PendingTranscriptStore(path=tmp_path / "pending.json"),
         wake_up=asyncio.Event(),
     )
 
@@ -289,6 +291,7 @@ def test_run_poller_only_baseline_seeds_the_newly_added_channel(
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
+                "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending.json"),
             },
         ),
     )
@@ -336,6 +339,7 @@ def test_run_poller_backward_compat_upgrade_reseeds_without_flooding_pending(
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
+                "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending.json"),
             },
         ),
     )
@@ -412,6 +416,7 @@ def test_run_poller_still_fails_closed_on_a_corrupt_watch_list(tmp_path: Path) -
                 "queue": Queue(path=tmp_path / "q.json"),
                 "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
+                "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending.json"),
             },
         ),
     )

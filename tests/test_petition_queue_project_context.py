@@ -23,8 +23,10 @@ from knowledger.config import (
     TelegramSettings,
     load_persisted_projects,
 )
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError
 from knowledger.queue import Queue
+from knowledger.reported import ReportedFailures
 from knowledger.telegram_format import subject
 from knowledger.upload_service import Refusal
 from knowledger.youtube import VideoMetadata
@@ -332,6 +334,8 @@ def test_dedup_check_auth_error_falls_through_to_queue(
             "config": _config(tmp_path),
             "claude_client": client,
             "queue": queue,
+            "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending.json"),
+            "reported_failures": ReportedFailures(tmp_path / "reported.json"),
         },
         user_data={
             "video_1": VideoMetadata(

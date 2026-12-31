@@ -5,6 +5,7 @@ The loops run for real, as in test_one_bad_video.py, with a clock that can be mo
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -17,7 +18,6 @@ from curl_cffi.requests.exceptions import RequestException
 
 from knowledger.pending_transcripts import DropResult, drop_video
 from knowledger.poller import Channel, PendingVideo, save_channels
-from knowledger.queue_processor import QueueProcessor
 from knowledger.reported import CheckProblem, ListedVideo, ListName, ReportedFailures
 from knowledger.transcript import (
     FailureReason,
@@ -433,6 +433,19 @@ def test_a_second_block_of_claude_is_reported_if_the_project_list_worked_in_betw
         _check(blocked_list)  # gets the project list
 
     assert len(world.app.bot.texts) == 2
+
+
+def test_the_project_list_of_the_queue_also_ends_a_block_of_claude(world: World) -> None:
+    queue = QueueLoop(world)
+    for video in "ab":
+        world.client.refuses_with = BLOCK
+        queue.put(video)
+        _check(queue)
+        world.clock.wait(days=2)
+        _check(queue)
+        assert f"Title {video}" in world.app.bot.texts[-1]
+        world.client.refuses_with = ForbiddenError("no")  # so it asks for the list
+        _check(queue)
 
 
 def test_a_video_is_named_once_when_the_block_comes_and_goes(
@@ -992,7 +1005,7 @@ def test_a_watched_video_dropped_from_the_retry_queue_is_not_reported(
     def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
         if video_id == "b":  # "a" is done, and in the queue
             [queued] = world.queue.peek()
-            assert asyncio.run(QueueProcessor(world.queue, world.reported).drop(queued.id))
+            assert asyncio.run(world.processor.drop(queued.id))
         return "the text"
 
     with patch("knowledger.poller.fetch_transcript", fetch):
@@ -1001,6 +1014,116 @@ def test_a_watched_video_dropped_from_the_retry_queue_is_not_reported(
     [text] = world.app.bot.texts
     assert "Title a" not in text
     assert "Title b" in text
+
+
+def test_both_kinds_of_request_for_a_queued_video(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """A plain one is covered by the queue. An overwrite is another request."""
+    QueueLoop(world).put("plain", "overwrite")
+    blocked_list.put("plain")
+    blocked_list.put("overwrite", overwrite_doc_uuid="old copy")
+    world.errors["overwrite"] = TranscriptTransportError("overwrite")
+
+    _check(blocked_list)
+
+    assert world.fetched == ["overwrite"]
+    assert blocked_list.waiting == ["overwrite"]
+    assert QueueLoop(world).waiting == ["plain", "overwrite"]
+
+
+@pytest.mark.parametrize("refusal", [None, AuthError("expired")], ids=["saved", "queued"])
+@pytest.mark.parametrize("overwrite", [None, "old copy"], ids=["plain", "overwrite"])
+def test_a_video_that_the_poller_is_done_with_leaves_only_an_overwrite_in_the_blocked_list(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+    refusal: AuthError | None,
+    overwrite: str | None,
+) -> None:
+    poller.put("v")
+    blocked_list.put("v", overwrite_doc_uuid=overwrite)
+    world.client.refuses_with = refusal
+
+    _check(poller)
+
+    assert poller.waiting == []
+    assert blocked_list.waiting == ([] if overwrite is None else ["v"])
+
+
+def test_a_drop_leaves_a_watched_video_whose_project_is_not_known(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    """Its channel isn't in the last list that could be read, and may have its own project."""
+    poller.put("v")
+    poller.state.in_doubt = {"c"}
+
+    asyncio.run(poller.poller.drop("p", "v"))
+    assert poller.waiting == ["v"]
+
+    poller.state.in_doubt = set()  # the default project is the right one then
+    asyncio.run(poller.poller.drop("p", "v"))
+    assert poller.waiting == []
+
+
+def test_a_drop_does_not_say_dropped_if_the_queue_saved_the_video_while_it_waited(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v")
+    fetching, saved = threading.Event(), threading.Event()
+
+    def fetch(*_args: object, **_kwargs: object) -> str:
+        QueueLoop(world).put("v")
+        fetching.set()
+        assert saved.wait(5)
+        raise TranscriptTransportError("v")
+
+    async def all_three() -> DropResult | None:
+        check = asyncio.create_task(blocked_list.run_once())
+        assert await asyncio.to_thread(fetching.wait, 5)
+        drop = asyncio.create_task(_drop(world, blocked_list))
+        await asyncio.sleep(0)
+        await QueueLoop(world).run_once()
+        saved.set()
+        await check
+        return await drop
+
+    with patch("knowledger.pending_transcripts.fetch_transcript", fetch):
+        assert asyncio.run(all_three()) is None
+
+    assert world.client.saved == ["text of v"]
+
+
+def test_a_drop_that_only_finds_the_watched_copy_takes_it_out_and_does_not_say_dropped(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """The queue may have saved the video while the drop waited, or the blocked list given up."""
+    poller.put("v")
+
+    assert asyncio.run(_drop(world, blocked_list, poller)) is None
+    assert poller.waiting == []
+
+
+async def _drop(
+    world: World,
+    blocked_list: BlockedListLoop,
+    poller: PollerLoop | None = None,
+) -> DropResult | None:
+    return await drop_video(
+        blocked_list.store,
+        world.queue,
+        world.processor,
+        world.reported,
+        poller.poller if poller is not None else None,
+        "p",
+        "v",
+        overwrite_mentioned=True,
+    )
 
 
 @pytest.mark.parametrize("refusal", [None, AuthError("expired")], ids=["saved", "moved"])
@@ -1038,16 +1161,7 @@ def test_a_drop_does_not_answer_with_an_upload_that_ended_before_it(
     async def send_message(_chat_id: int, text: str, **_options: object) -> None:
         if "Title bad" in text:
             QueueLoop(world).put("v", overwrite_doc_uuid="old copy")
-            result = await drop_video(
-                blocked_list.store,
-                world.queue,
-                world.processor,
-                world.reported,
-                "p",
-                "v",
-                overwrite_mentioned=True,
-            )
-            results.append(result)
+            results.append(await _drop(world, blocked_list))
 
     monkeypatch.setattr(world.app.bot, "send_message", send_message)
     _check(blocked_list)

@@ -109,7 +109,7 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
   | No captions, or the video no longer exists | when it gives up | 3 days after YouTube first says so |
   | YouTube won't play it (private, removed, or a stream that hasn't started) | after 3 days | after 14 days |
   | YouTube blocks the requests or doesn't answer | after 2 days | never |
-  | Something blocks the way to claude.ai | 2 days after the video's first failed upload, if it fails again | never |
+  | Something blocks the way to claude.ai | 2 days after the first time it kept the video from being saved, if it happens again | never |
   | The upload to claude.ai fails | 24 hours after the video's first failed upload, if it fails again | never |
   | An overwrite isn't finished, so the project may have no copy | after 6 hours | never |
   | The project is gone or refused, broken settings, or an unexpected error | at once | never |

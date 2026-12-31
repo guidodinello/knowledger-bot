@@ -18,6 +18,7 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import (
@@ -104,7 +105,11 @@ async def _drain(
 
 
 def _processor(data_dir: Path, queue: Queue) -> QueueProcessor:
-    return QueueProcessor(queue, ReportedFailures.load(data_dir / "reported.json"))
+    return QueueProcessor(
+        queue,
+        ReportedFailures.load(data_dir / "reported.json"),
+        PendingTranscriptStore(path=data_dir / "pending_transcripts.json"),
+    )
 
 
 def _config(data_dir: Path) -> Config:
@@ -426,7 +431,11 @@ def test_timer_keeps_going_after_a_failed_upload_and_a_failed_run(tmp_path: Path
     client = FakeClaudeClient()
     client.fail_upload_times = 1
 
-    processor = CrashesOnce(queue, ReportedFailures(tmp_path / "reported.json"))
+    processor = CrashesOnce(
+        queue,
+        ReportedFailures(tmp_path / "reported.json"),
+        PendingTranscriptStore(path=tmp_path / "pending_transcripts.json"),
+    )
     asyncio.run(_run_timer_until(lambda: queue.peek() == [], tmp_path, client, processor))
 
     assert [d["file_name"] for d in client.docs["p"]] == ["f1"]

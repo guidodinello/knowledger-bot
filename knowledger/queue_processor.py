@@ -35,6 +35,7 @@ from .waiting import EXPLANATIONS, RULES, Scope, WaitReason
 
 if TYPE_CHECKING:
     from .bot import BotApp
+    from .pending_transcripts import PendingTranscriptStore
 
 logger = get_logger(__name__)
 
@@ -63,9 +64,15 @@ class DrainResult:
 
 
 class QueueProcessor:
-    def __init__(self, queue: Queue, reported: ReportedFailures) -> None:
+    def __init__(
+        self,
+        queue: Queue,
+        reported: ReportedFailures,
+        blocked_list: PendingTranscriptStore,
+    ) -> None:
         self._queue = queue
         self._reported = reported
+        self._blocked_list = blocked_list
         # Held for one entry at a time and not for a whole run, so that the overwrite button
         # waits for one upload at most.
         self._lock = asyncio.Lock()
@@ -149,6 +156,8 @@ class QueueProcessor:
         projects: set[str] | None = None
         if any(reason not in _SAY_NOTHING_OF_THE_PROJECT for _, reason in failed):
             projects = await _fresh_project_ids(client)
+            if projects is not None:
+                self._reported.listing_works()
         now = datetime.now(UTC)
         still_queued = {entry.id for entry in self._queue.peek()}
         failures: list[Failure] = []
@@ -230,6 +239,12 @@ class QueueProcessor:
                     self._queue.ack(entry.id)
                     self._reported.forget(entry.listed)
                     self._reported.upload_works(entry.project_id)
+                    # Without its lock: a drop holds that one while it waits for this one.
+                    self._blocked_list.remove_plain(
+                        entry.project_id,
+                        entry.video_id,
+                        self._reported,
+                    )
                 case DeferredForAuth(refusal=Refusal.TOKEN):
                     self._queue.release(entry.id)
                 case DeferredForAuth(step=step, error=error) | RetryPending(step=step, error=error):

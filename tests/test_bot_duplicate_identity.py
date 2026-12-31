@@ -24,7 +24,9 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.history import UploadRecord, record_upload
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.queue import Queue
+from knowledger.reported import ReportedFailures
 from knowledger.youtube import VideoMetadata, build_doc_name
 
 CHANNEL = "On-Chain Mind"
@@ -98,6 +100,8 @@ def _run(
             "config": _config(tmp_path),
             "claude_client": client,
             "queue": Queue(path=tmp_path / "petition_queue.json"),
+            "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending.json"),
+            "reported_failures": ReportedFailures(tmp_path / "reported.json"),
         },
         user_data={"video_1": metadata},
     )

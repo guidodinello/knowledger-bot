@@ -35,6 +35,7 @@ from .claude_access import (
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
 from .notify import Failure, notify, report_check_problem, report_failures
+from .pending_transcripts import PendingTranscriptStore, VideoWork
 from .persistence import (
     CorruptDataError,
     PersistenceError,
@@ -42,6 +43,7 @@ from .persistence import (
     atomic_write_json_if_exists,
     load_json,
 )
+from .project_names import project_names
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
 from .queue_processor import queue_failure, refusal_reason
 from .reported import CheckProblem, ListedVideo, ListName, ReportedFailures, fingerprint
@@ -638,6 +640,7 @@ class TranscriptPoller:
         default_project: str,
         reported: ReportedFailures,
         *,
+        blocked_list: PendingTranscriptStore,
         wake_up: asyncio.Event,
         rows_left_out: bool = False,
     ) -> None:
@@ -652,6 +655,7 @@ class TranscriptPoller:
         # to a user — only fed to _resolve_project, which yields both.
         self._default_project = default_project
         self._reported = reported
+        self._blocked_list = blocked_list
         self._wake_up = wake_up
         self._failures: list[Failure] = []  # to report at the end of this check
         # The bot started without the bad rows of channels.json, and the file still has some.
@@ -683,11 +687,9 @@ class TranscriptPoller:
 
     async def _report_failures(self) -> None:
         failures, self._failures = self._failures, []
-        # What this check moved to the retry queue can be dropped or saved from there meanwhile.
-        queued = {entry.listed for entry in self._queue.peek()}
-        failures = [
-            f for f in failures if f.video.list_name is not ListName.QUEUE or f.video in queued
-        ]
+        # They can be dropped meanwhile, also from the retry queue.
+        waiting = {entry.listed for entry in (*self._state.pending, *self._queue.peek())}
+        failures = [failure for failure in failures if failure.video in waiting]
         await report_failures(self._app, self._config, self._reported, failures)
 
     async def _report_feeds(self) -> None:
@@ -753,7 +755,7 @@ class TranscriptPoller:
 
         Returns Refusal.TOKEN if the token turned out to be dead. The video is in the retry
         queue then too, but the next ones would only be fetched for nothing."""
-        project_id, project_name = project["uuid"], project["name"]
+        project_id = project["uuid"]
         if self._queue.holds(project_id, video.video_id):
             logger.info("The retry queue already has %s; leaving it to it", video.video_id)
             return None
@@ -768,8 +770,23 @@ class TranscriptPoller:
             return await self._handle_fetch_error(video, e, now)
         self._reported.fetch_works(video.listed)
 
-        file_name = build_doc_name(video.channel_name, video.title, video.published[:10])
+        work = self._blocked_list.work_on(project_id, video.video_id)
+        async with work.lock:
+            if video not in self._state.pending:
+                logger.info("%s was dropped while it was being fetched", video.video_id)
+                return None
+            return await self._save(project, video, transcript, work)
 
+    async def _save(
+        self,
+        project: Project,
+        video: PendingVideo,
+        transcript: str,
+        work: VideoWork,
+    ) -> PendingVideo | Refusal | None:
+        # With the lock of `work` held, so that a drop waits for the upload.
+        project_id, project_name = project["uuid"], project["name"]
+        file_name = build_doc_name(video.channel_name, video.title, video.published[:10])
         outcome = await asyncio.to_thread(
             self._service.upload,
             project_id,
@@ -777,6 +794,9 @@ class TranscriptPoller:
             file_name,
             video=Video(video.video_id, video.title, video.channel_name),
         )
+        if isinstance(outcome, Uploaded | AlreadyExists):
+            work.saved = True
+            self._blocked_list.remove_plain(project_id, video.video_id, self._reported)
         match outcome:
             case Uploaded():
                 self._reported.upload_works(project_id)
@@ -800,6 +820,7 @@ class TranscriptPoller:
                     file_name,
                     self._config,
                 )
+                self._blocked_list.remove_plain(project_id, video.video_id, self._reported)
                 if refusal is Refusal.TOKEN:
                     await report_dead_token(self._app, self._config, self._client, self._reported)
                     return refusal
@@ -835,6 +856,30 @@ class TranscriptPoller:
     def _waits_for_its_channel(self, video: PendingVideo, watched: Collection[str]) -> bool:
         """The default project may not be the one its channel uses."""
         return video.channel_id in self._state.in_doubt and video.channel_id not in watched
+
+    def _project_settings(self) -> dict[str, str]:
+        """By channel id. A channel with no `project` of its own uses the global default."""
+        return {
+            ch.channel_id: ch.project or self._default_project
+            for ch in self._channels
+            if ch.channel_id
+        }
+
+    async def drop(self, project_id: str, video_id: str) -> None:
+        """Stop waiting for a video, if it's for this project. Call it with the video's lock
+        held. It stays in `seen`, so its channel's feed doesn't bring it back."""
+        names = await project_names(self._client, self._config)
+        settings = self._project_settings()
+        for video in list(self._state.pending):
+            setting = settings.get(video.channel_id, self._default_project)
+            if (
+                video.video_id == video_id
+                and not self._waits_for_its_channel(video, settings)
+                and setting.lower() in (project_id.lower(), names.get(project_id, "").lower())
+            ):
+                self._state.pending.remove(video)
+                self._state.save()
+                self._reported.forget(video.listed)
 
     def _is_due(self, video: PendingVideo, now: datetime, watched: Collection[str]) -> bool:
         """False if its date can't be read: processing it will only report that."""
@@ -914,13 +959,8 @@ class TranscriptPoller:
         await self._report_feeds()
 
         # 2. Resolve each distinct configured project setting once per tick (cached on
-        # the client), then map each channel to its resolved project. A channel with no
-        # `project` override falls back to the global default.
-        channel_project_setting = {
-            ch.channel_id: ch.project or self._default_project
-            for ch in self._channels
-            if ch.channel_id
-        }
+        # the client), then map each channel to its resolved project.
+        channel_project_setting = self._project_settings()
         # The global default is always resolved, even when every channel overrides it —
         # it's the fallback for a pending video whose channel is no longer configured.
         settings = set(channel_project_setting.values()) | {self._default_project}
@@ -958,16 +998,13 @@ class TranscriptPoller:
 
         # 3. Process every pending video whose publish time is at least UPLOAD_DELAY
         # ago. Persist after each video so a crash/exception mid-batch can't discard
-        # already-confirmed progress on videos processed earlier in the same tick
-        # (state.pending is always the already-settled prefix plus the untouched
-        # remainder, never in-memory-only).
-        original_pending = list(self._state.pending)
-        settled: list[PendingVideo] = []
-        for i, video in enumerate(original_pending):
+        # already-confirmed progress on videos processed earlier in the same tick.
+        for video in list(self._state.pending):
+            if video not in self._state.pending:
+                continue  # dropped since the check started
             # One video's failure must not reach the next one, whatever it is.
             try:
                 if not _is_old_enough(video, now):
-                    settled.append(video)
                     continue
                 if self._waits_for_its_channel(video, channel_project_setting):
                     logger.info(
@@ -977,7 +1014,6 @@ class TranscriptPoller:
                         if self._refused_list is None
                         else "channels.json can't be used as it is",
                     )
-                    settled.append(video)
                     continue
                 # A pending video whose channel has since been removed from channels.json
                 # still gets uploaded, to the global default project — it was already
@@ -995,7 +1031,6 @@ class TranscriptPoller:
                             _gone_project_text(setting),
                             about=fingerprint(setting),
                         )
-                    settled.append(video)
                     continue
                 result = await self._process_video(project, video, now)
             except PersistenceError:
@@ -1004,11 +1039,12 @@ class TranscriptPoller:
                 logger.exception("Could not process %s; will retry", video.video_id)
                 self._note_failure(video, FailureReason.PROCESSING_CRASHED)
                 result = video
-            if isinstance(result, PendingVideo):
-                settled.append(result)
-            else:
+            kept = [result] if isinstance(result, PendingVideo) else []
+            if not kept:
                 self._reported.forget(video.listed)
-            self._state.pending = settled + original_pending[i + 1 :]
+            if video in self._state.pending:  # or it was dropped meanwhile, and stays out
+                i = self._state.pending.index(video)
+                self._state.pending[i : i + 1] = kept
             self._state.save()
             if result is Refusal.TOKEN:
                 break  # the videos after this one are still in state.pending
@@ -1056,6 +1092,20 @@ async def run_poller(app: BotApp, config: Config) -> None:
     # with the others: refusing would stop the chat and every good channel too. The first
     # check finds the bad row again and reports it.
     channels, bad_rows = load_usable_channels(config.poller.channels_path)
+    poller = TranscriptPoller(
+        app,
+        config,
+        client,
+        queue,
+        channels,
+        state,
+        default_project,
+        reported,
+        blocked_list=app.bot_data["pending_transcripts"],
+        wake_up=wake_ups.poller,
+        rows_left_out=bool(bad_rows),
+    )
+    app.bot_data["poller"] = poller  # for /drop, already while the channels are being read
     synced = await sync_channels(
         config.poller.channels_path,
         state,
@@ -1071,16 +1121,5 @@ async def run_poller(app: BotApp, config: Config) -> None:
             config.poller.channels_path,
         )
 
-    poller = TranscriptPoller(
-        app,
-        config,
-        client,
-        queue,
-        synced.channels,
-        state,
-        default_project,
-        reported,
-        wake_up=wake_ups.poller,
-        rows_left_out=bool(bad_rows),
-    )
+    poller._use_channels(synced)
     await poller.run()

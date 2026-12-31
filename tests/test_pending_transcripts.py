@@ -132,7 +132,7 @@ async def _drain(app, config, client, queue, store) -> None:
         config,
         cast(ClaudeClient, client),
         queue,
-        QueueProcessor(queue, reported),
+        QueueProcessor(queue, reported, store),
         store,
         reported,
     )

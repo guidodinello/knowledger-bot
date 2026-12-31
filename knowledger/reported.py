@@ -98,7 +98,8 @@ class ReportedFailures:
 
     A video isn't named again for the same reason, unless it left its list or, for a reason about
     getting its transcript, a fetch worked. A problem that several videos share is one message
-    while it lasts. The videos that message didn't name can still be reported later, if
+    while it lasts. A claude.ai block counts as over once claude.ai lists the projects, also if
+    uploads are still blocked. The videos that message didn't name can still be reported later, if
     the problem ends for the others and not for them.
 
     A report is marked before it's sent, so that two loops can't both send it. It's only
