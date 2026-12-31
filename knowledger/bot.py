@@ -42,7 +42,7 @@ from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
-from .queue_processor import DrainResult, QueueProcessor
+from .queue_processor import QueueProcessor
 from .subscriptions import (
     ResolvedChannel,
     SubscriptionError,
@@ -375,22 +375,6 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
         await status.edit_text(f"{len(projects)} project(s) loaded. " + ", ".join(parts) + ".")
     else:
         await status.edit_text(f"{len(projects)} project(s) loaded. Nothing was queued.")
-
-
-async def drain_queue(
-    telegram_app: BotApp,
-    config: Config,
-    client: ClaudeClient,
-    queue: Queue,
-    processor: QueueProcessor | None = None,
-) -> DrainResult:
-    """Attempt every currently-queued entry once via QueueProcessor. In the running
-    application, /refresh and the HTTP token-update drain always pass the SAME shared
-    processor (see build_application / bot_data["queue_processor"]) so overlapping
-    triggers cannot double-upload; a fresh throwaway processor is used only when none is
-    supplied (e.g. direct/manual calls in tests)."""
-    proc = processor if processor is not None else QueueProcessor(queue)
-    return await proc.drain(telegram_app, config, client)
 
 
 _INQUEUE_MAX_ENTRIES = 10  # per-section cap before a "+N more" trailer
