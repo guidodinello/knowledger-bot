@@ -55,6 +55,11 @@ write_stand_ins() {
     mkdir -p "$work/bin"
     cat >"$work/bin/docker" <<STUB
 #!/bin/sh
+# A call that doesn't come back for a minute, and ignores being asked to stop.
+hang() {
+    trap '' TERM
+    sleep 60
+}
 case "\$1 \$2" in
     "pull "*)
         [ -z "\${FAIL_PULL:-}" ] || exit 1
@@ -82,9 +87,15 @@ case "\$1 \$2" in
             esac
         done
         [ "\${FAIL_CLEANUP:-}" != remove ] || exit 1
+        [ "\${HANG_CLEANUP:-}" != remove ] || hang
+        [ -z "\${SLOW_REMOVE:-}" ] || sleep "\$SLOW_REMOVE"
         ;;
-    "ps -aq") [ "\${FAIL_CLEANUP:-}" != list ] || exit 1 ;;
+    "ps -aq")
+        [ "\${FAIL_CLEANUP:-}" != list ] || exit 1
+        [ "\${HANG_CLEANUP:-}" != list ] || hang
+        ;;
     "images "*)
+        [ "\${HANG_CLEANUP:-}" != images ] || hang
         case "\${FAIL_CLEANUP:-}" in
             images) exit 1 ;;
             # As if the two commands didn't write image ids the same way.
@@ -96,7 +107,10 @@ case "\$1 \$2" in
         ;;
     "container inspect" | "ps -a")
         case "\$*" in
-            *.Config.Image*) [ "\${FAIL_CLEANUP:-}" != inspect ] || exit 1 ;;
+            *.Config.Image*)
+                [ "\${FAIL_CLEANUP:-}" != inspect ] || exit 1
+                [ "\${HANG_CLEANUP:-}" != inspect ] || hang
+                ;;
         esac
         # The first time the script looks for a container, as if Docker had a hiccup.
         if [ -n "\${FAIL_FIRST_LOOKUP:-}" ] && mkdir "\$HOME/failed-lookup" 2>/dev/null; then
@@ -447,6 +461,36 @@ cleanup_fails() {
     check "it goes once Docker answers again" no "$(has_image "$bot:stale")"
 }
 
+cleanup_hangs() {
+    deploy other
+    local call
+    for call in list inspect images remove; do
+        build_variant up "$bot:stale"
+        deploy other "HANG_CLEANUP=$call" CALL_SECONDS=8
+        check_deploy_passes
+        check "$call hangs: the old image is still there" yes "$(has_image "$bot:stale")"
+        check "$call hangs: it says so" 1 "$(said "old images weren't removed")"
+    done
+    deploy other
+    check "it goes once Docker answers again" no "$(has_image "$bot:stale")"
+}
+
+cleanup_runs_out_of_time() {
+    local name left
+    for name in 1 2 3; do
+        build_variant up "$bot:stale-$name"
+    done
+    # Three removals of 10 seconds don't fit in 16.
+    deploy other SLOW_REMOVE=10 CLEANUP_SECONDS=16
+    check_deploy_passes
+    check "it says so" 1 "$(said "old images weren't removed")"
+    left="$(tags | tr ' ' '\n' | grep -c stale || true)"
+    check "some were removed and some are left" yes \
+        "$([[ "$left" -ge 1 && "$left" -le 2 ]] && echo yes || echo "no, $left left")"
+    deploy other
+    check "the next deploy removes the rest" "other up" "$(tags)"
+}
+
 failed_deploy_removes_nothing() {
     build_variant up "$bot:stale"
     deploy exits
@@ -507,6 +551,8 @@ main() {
         others_images_survive
         another_container_uses_an_old_image
         cleanup_fails
+        cleanup_hangs
+        cleanup_runs_out_of_time
         failed_deploy_removes_nothing
     )
     # At the same time, because most of each one is waiting.

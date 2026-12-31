@@ -10,10 +10,13 @@
 # always give `docker inspect` a --format, because the full output includes the secrets in .env.
 set -eu
 
-# scripts/rehearse_deploy.sh overrides these two.
+# scripts/rehearse_deploy.sh overrides the name and the times, except the interval.
 BOT="${BOT_NAME:-knowledger}"
 WATCH_SECONDS="${WATCH_SECONDS:-90}"
 WATCH_INTERVAL=2
+# The longest that removing old images may take, and that one Docker call in it may.
+CLEANUP_SECONDS="${CLEANUP_SECONDS:-300}"
+CALL_SECONDS="${CALL_SECONDS:-60}"
 
 # A new container is called $NEW until it has passed the watch, and only then becomes $BOT. So
 # $BOT is always one that worked, even if this script is killed halfway.
@@ -147,13 +150,24 @@ promote_new() {
     docker rm -f "$BOT-replaced" >/dev/null 2>&1 || :
 }
 
+# Docker for remove_old_images: a call is given up after $CALL_SECONDS, and none goes on past
+# $cleanup_end. One that ignores being asked to stop is killed. Its errors are thrown away:
+# they name images and containers, and these logs are public.
+cleanup_docker() {
+    now="$(date +%s)" || return 1
+    left=$((cleanup_end - now))
+    [ "$left" -gt 0 ] || return 1
+    [ "$left" -le "$CALL_SECONDS" ] || left="$CALL_SECONDS"
+    timeout -k 5 "$left" docker "$@" 2>/dev/null
+}
+
 # Removes the images of this bot that no container uses, so that they don't fill the disk. That
 # keeps the images of $BOT and $BOT-previous. An image is this bot's only if its repository is
 # exactly the one in $IMAGE.
 #
 # In any doubt it stays. `set -e` is off in here, because the caller has a `||`, so each step
-# that can fail returns. What Docker prints is thrown away: it names images and containers, and
-# these logs are public.
+# that can fail returns. It stops after $CLEANUP_SECONDS, and a later deploy goes on with the
+# rest.
 remove_old_images() {
     # Without a clear tag, $repo wouldn't be the repository.
     case "$IMAGE" in
@@ -164,13 +178,14 @@ remove_old_images() {
         "" | */*) return 1 ;;
     esac
 
+    cleanup_end=$(($(date +%s) + CLEANUP_SECONDS))
     # Every container on the server, running or not, so that no image in use is removed.
-    containers="$(docker ps -aq --no-trunc 2>/dev/null)" || return 1
+    containers="$(cleanup_docker ps -aq --no-trunc)" || return 1
     # Unquoted on purpose: one argument per container.
     # shellcheck disable=SC2086
-    used="$(docker container inspect --format '{{.Name}} {{.Image}} {{.Config.Image}}' \
-        $containers 2>/dev/null)" || return 1
-    images="$(docker images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}' 2>/dev/null)" ||
+    used="$(cleanup_docker container inspect --format '{{.Name}} {{.Image}} {{.Config.Image}}' \
+        $containers)" || return 1
+    images="$(cleanup_docker images --no-trunc --format '{{.ID}} {{.Repository}} {{.Tag}}')" ||
         return 1
 
     old=
@@ -208,7 +223,7 @@ EOF
     # By name, never by id or with -f, so that another name for the same image survives.
     # Unquoted on purpose: one image per word.
     for ref in $old; do
-        docker rmi "$ref" >/dev/null 2>&1 || failed=$((failed + 1))
+        cleanup_docker rmi "$ref" >/dev/null || failed=$((failed + 1))
     done
     [ "$failed" -eq 0 ]
 }

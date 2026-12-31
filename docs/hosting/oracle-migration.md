@@ -123,7 +123,8 @@ Once the new bot is confirmed, the deploy removes the bot's images that no conta
 server uses, so that they don't fill the disk. The images of the containers above stay. An image
 is the bot's only if its repository is the one being deployed, `ghcr.io/<owner>/knowledger`.
 Everything else on the server is left alone, and so is any image in doubt. The deploy says how
-many it removes and how many stay. If it can't remove them, it says so and still passes.
+many it removes and how many stay. If it can't remove them, it says so and still passes. It
+gives this up after 5 minutes, and the next deploy goes on with the rest.
 
 The deploy never removes an image without a tag, because it can't be sure whose it is. The bot's
 own can be left behind that way, for example when the same commit is built again. To see them
