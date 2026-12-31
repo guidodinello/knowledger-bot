@@ -29,9 +29,10 @@ from .claude_access import (
     WakeUps,
     look_before_fetching,
     report_dead_token,
+    report_refused_listing,
     wait_for_next_check,
 )
-from .claude_client import ClaudeClient, Project
+from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
 from .notify import (
     CheckProblem,
@@ -648,8 +649,9 @@ class TranscriptPoller:
         # The bot started without the bad rows of channels.json, and the file still has some.
         self._rows_left_out = rows_left_out
         self._refused_list: RefusedList | None = None  # as of the last check
-        # When YouTube last refused to play each pending video. In memory only.
-        self._last_unplayable: dict[str, datetime] = {}
+        # When the wait for the captions of each pending video starts, if later than its
+        # first_seen. In memory only.
+        self._captions_wait_from: dict[str, datetime] = {}
 
     def _note_failure(self, video: PendingVideo, reason: FailureReason, explanation: str) -> None:
         """Queue the failure for this check's message, unless the user already knows."""
@@ -689,7 +691,7 @@ class TranscriptPoller:
                 # only come after it airs. So the wait for them starts there.
                 waiting_since = max(
                     first_seen,
-                    self._last_unplayable.get(video.video_id, first_seen),
+                    self._captions_wait_from.get(video.video_id, first_seen),
                 )
                 if now - waiting_since < GIVE_UP_AFTER:
                     logger.info("Transcript not ready for %s; will retry", video.video_id)
@@ -703,7 +705,7 @@ class TranscriptPoller:
                 )
                 return None
             case TranscriptUnplayable():
-                self._last_unplayable[video.video_id] = now
+                self._captions_wait_from[video.video_id] = now
                 waited = now - datetime.fromisoformat(video.first_seen)
                 if waited >= UNPLAYABLE_GIVE_UP_AFTER:
                     await self._stop_waiting(
@@ -734,9 +736,7 @@ class TranscriptPoller:
         Returns Refusal.TOKEN if the token turned out to be dead. The video is in the retry
         queue then too, but the next ones would only be fetched for nothing."""
         project_id, project_name = project["uuid"], project["name"]
-        if any(
-            e.project_id == project_id and e.video_id == video.video_id for e in self._queue.peek()
-        ):
+        if self._queue.holds(project_id, video.video_id):
             logger.info("The retry queue already has %s; leaving it to it", video.video_id)
             return None
         try:
@@ -782,7 +782,7 @@ class TranscriptPoller:
                     self._config,
                 )
                 if refusal is Refusal.TOKEN:
-                    await report_dead_token(self._app, self._config, self._reported)
+                    await report_dead_token(self._app, self._config, self._client, self._reported)
                     return refusal
                 await notify(
                     self._app,
@@ -919,20 +919,32 @@ class TranscriptPoller:
         # it's the fallback for a pending video whose channel is no longer configured.
         settings = set(channel_project_setting.values()) | {self._default_project}
         now = datetime.now(UTC)
-        is_anything_due = any(
-            self._is_due(video, now, channel_project_setting) for video in self._state.pending
-        )
+        due = [v for v in self._state.pending if self._is_due(v, now, channel_project_setting)]
         refusal = await look_before_fetching(
             self._app,
             self._config,
             self._client,
             self._reported,
-            is_anything_due=is_anything_due,
+            is_anything_due=bool(due),
         )
+        projects: dict[str, Project | None] = {}
+        if refusal is None and due:  # only a due video needs its project
+            try:
+                projects = await self._resolve_projects(settings)
+            except AuthError as e:
+                refusal = await report_refused_listing(
+                    self._app,
+                    self._config,
+                    self._client,
+                    self._reported,
+                    e,
+                )
         if refusal is not None:
+            # One of these can be a stream that airs meanwhile, and nobody is looking. Its wait
+            # for captions can't run out before the bot has been able to ask for them. After a
+            # restart it isn't known which ones are streams, so this goes for all.
+            self._captions_wait_from |= {video.video_id: now for video in due}
             return
-        # Only a due video needs its project.
-        projects = await self._resolve_projects(settings) if is_anything_due else {}
 
         # 3. Process every pending video whose publish time is at least UPLOAD_DELAY
         # ago. Persist after each video so a crash/exception mid-batch can't discard
@@ -979,7 +991,7 @@ class TranscriptPoller:
                 settled.append(result)
             else:
                 self._reported.forget(_listed(video))
-                self._last_unplayable.pop(video.video_id, None)
+                self._captions_wait_from.pop(video.video_id, None)
             self._state.pending = settled + original_pending[i + 1 :]
             self._state.save()
             if result is Refusal.TOKEN:
@@ -989,8 +1001,8 @@ class TranscriptPoller:
     async def _resolve_projects(self, settings: set[str]) -> dict[str, Project | None]:
         """One _resolve_project call per distinct configured project setting, keyed by
         that setting so callers can look up by whatever channels.json holds.
-        Each call hits the client's cached project list, which look_before_fetching() has
-        just read, so none of them asks claude.ai."""
+        Each call uses the client's cached project list, which look_before_fetching() has just
+        read. claude.ai is only asked again if /refresh empties that cache in between."""
         return {
             setting: await asyncio.to_thread(_resolve_project, self._client, setting)
             for setting in settings

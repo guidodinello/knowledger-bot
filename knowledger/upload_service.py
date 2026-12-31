@@ -58,7 +58,8 @@ class Refusal(Enum):
     BLOCK = auto()  # Cloudflare or a proxy answered, and not claude.ai
 
 
-# How every message about a refusal starts.
+# How the messages about one refused upload start. A refused project list has its own words, in
+# claude_access.py.
 REFUSAL_HEADLINES = {
     Refusal.TOKEN: "Waiting on a valid token",
     Refusal.PROJECT: "claude.ai refused this project",

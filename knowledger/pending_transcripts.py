@@ -414,7 +414,7 @@ async def drain_pending_transcripts(
             if error is None:
                 continue
             if isinstance(error, Refusal):
-                await report_dead_token(app, config, reported)
+                await report_dead_token(app, config, client, reported)
                 break
             reason, explanation = error.reason, error.explanation
         # A setup reason is shared with the poller, which could report it too if the mark

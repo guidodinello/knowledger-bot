@@ -39,6 +39,14 @@ class QueueEntry:
     claimed_at: str | None = None  # ISO-8601 UTC, set while in_flight
 
 
+def _find(entries: list[QueueEntry], project_id: str, video_id: str) -> QueueEntry | None:
+    """Two entries are for the same upload if both ids match."""
+    return next(
+        (e for e in entries if e.project_id == project_id and e.video_id == video_id),
+        None,
+    )
+
+
 @dataclass(slots=True)
 class Queue:
     """Durable JSON-persisted upload queue with claim/ack/release semantics.
@@ -57,20 +65,13 @@ class Queue:
         None (without writing) if what is already queued for project_id+video_id covers it.
 
         An overwrite takes the place of a queued upload, or of an overwrite of another
-        document. A plain upload never does: the poller asks for one at every check with a
-        dead token, which must not cancel the overwrite the user asked for.
+        document. A plain upload never does: the same link sent again while the token is dead
+        asks for one, which must not cancel the overwrite the user asked for.
 
         The new entry has its own id, so if the old one is being uploaded right now,
         finishing it leaves the new one queued."""
         entries = self._load()
-        queued = next(
-            (
-                e
-                for e in entries
-                if e.project_id == entry.project_id and e.video_id == entry.video_id
-            ),
-            None,
-        )
+        queued = _find(entries, entry.project_id, entry.video_id)
         if queued is not None and entry.overwrite_doc_uuid in (None, queued.overwrite_doc_uuid):
             return None
         persisted = replace(entry, id=str(uuid4()), state=QueueState.PENDING, claimed_at=None)
@@ -83,6 +84,13 @@ class Queue:
     def peek(self) -> list[QueueEntry]:
         """Read all queued entries (pending and in_flight) without claiming them."""
         return self._load()
+
+    def find(self, project_id: str, video_id: str) -> QueueEntry | None:
+        """The one entry of this video for this project. It can be in_flight."""
+        return _find(self._load(), project_id, video_id)
+
+    def holds(self, project_id: str, video_id: str) -> bool:
+        return self.find(project_id, video_id) is not None
 
     def recover_abandoned(self) -> int:
         """Make every entry claimable, and return how many needed it. Call it only at

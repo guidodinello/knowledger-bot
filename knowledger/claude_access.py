@@ -34,9 +34,39 @@ LISTING_REFUSED_HEADLINES = {
 }
 
 
-async def report_dead_token(app: BotApp, config: Config, reported: ReportedFailures) -> None:
-    """One message, whichever loop finds out first."""
+async def report_dead_token(
+    app: BotApp,
+    config: Config,
+    client: ClaudeClient,
+    reported: ReportedFailures,
+) -> None:
+    """One message, whichever loop finds out first. None if a new token has arrived since the
+    request that was refused: it has already started another check."""
+    if not client.current_token_was_refused:
+        logger.info("The refused token has been replaced; not reporting it")
+        return
     await report_check_problem(app, config, reported, CheckProblem.TOKEN_DEAD, _DEAD_TOKEN_MESSAGE)
+
+
+async def report_refused_listing(
+    app: BotApp,
+    config: Config,
+    client: ClaudeClient,
+    reported: ReportedFailures,
+    error: AuthError,
+) -> Refusal:
+    refusal = refusal_of(error)
+    logger.warning("claude.ai refused the project list (%s); fetching nothing", refusal.name)
+    if refusal is Refusal.TOKEN:
+        await report_dead_token(app, config, client, reported)
+    else:
+        text = (
+            f"⚠️ {LISTING_REFUSED_HEADLINES[refusal]}\n\nSaving is paused. Nothing is lost, and "
+            "I'll try again by myself at every check."
+        )
+        problem = CheckProblem.CLAUDE_REFUSED
+        await report_check_problem(app, config, reported, problem, text, refusal)
+    return refusal
 
 
 async def look_before_fetching(
@@ -53,26 +83,19 @@ async def look_before_fetching(
     With nothing due it only asks if the user was told that the token is dead. Without that,
     the next dead token would look like the one already reported.
 
-    When claude.ai can't be reached, the check goes on with the last project list. With no list
-    either, the RequestException propagates, because asking again would be a second request."""
+    When claude.ai can't be reached, the check goes on with the last project list, unless the
+    token was dead the last time. With no list either, the RequestException propagates, because
+    asking again would be a second request."""
     if not is_anything_due and not reported.has_check_problem(CheckProblem.TOKEN_DEAD):
         return None
     try:
         await asyncio.to_thread(client.fetch_projects)
     except AuthError as e:
-        refusal = refusal_of(e)
-        logger.warning("claude.ai refused the project list (%s); fetching nothing", refusal.name)
-        if refusal is Refusal.TOKEN:
-            await report_dead_token(app, config, reported)
-        else:
-            text = (
-                f"⚠️ {LISTING_REFUSED_HEADLINES[refusal]}\n\nSaving is paused. Nothing is lost, and "
-                "I'll try again by myself at every check."
-            )
-            problem = CheckProblem.CLAUDE_REFUSED
-            await report_check_problem(app, config, reported, problem, text, refusal)
-        return refusal
+        return await report_refused_listing(app, config, client, reported, e)
     except RequestException:
+        if reported.has_check_problem(CheckProblem.TOKEN_DEAD):
+            logger.warning("Could not reach claude.ai, and the token was dead; fetching nothing")
+            return Refusal.TOKEN
         if not client.has_projects:
             raise
         logger.warning("Could not reach claude.ai; going on with the last project list")

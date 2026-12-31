@@ -45,6 +45,8 @@ from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
 
 class FakeClaudeClient:
+    current_token_was_refused = True  # when it raises an AuthError
+
     def __init__(self, projects: list[dict]) -> None:
         self.projects = projects
         self.uploads: list[tuple[str, str]] = []

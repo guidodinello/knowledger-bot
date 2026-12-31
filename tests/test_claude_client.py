@@ -4,6 +4,7 @@ conftest.py) and the real claude-client package in between."""
 import json
 import logging
 from collections.abc import Callable
+from contextlib import suppress
 from http import HTTPStatus
 from pathlib import Path
 
@@ -19,7 +20,7 @@ from knowledger.upload_service import (
     TranscriptUploadService,
     Uploaded,
 )
-from tests.conftest import API, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 
 TOKEN = "sk-ant-sid01-synthetic"
 PROJECT = f"/organizations/{ORG_ID}/projects/p1"
@@ -501,3 +502,114 @@ def test_fetching_the_projects_skips_the_cache_and_a_failure_keeps_it(
     assert client.has_projects
     assert client.list_projects() == second
     assert claude_http.calls("GET").count(f"{API}{path}") == 3
+
+
+# --- An empty project list ---------------------------------------------------------------
+
+PROJECT_LIST = f"/organizations/{ORG_ID}/projects"
+OLD_LIST = [{"uuid": "p1", "name": "Reviews"}]
+
+
+def _client_with_cache(path: Path) -> ClaudeClient:
+    return ClaudeClient(TOKEN, projects_persist_path=path)
+
+
+@pytest.mark.parametrize(
+    "empty",
+    [[], [{"uuid": "p1"}, {"name": "no id"}]],
+    ids=["empty", "none-usable"],
+)
+@pytest.mark.parametrize("forgets", ["nothing", "refresh", "restart"])
+def test_empty_project_list_does_not_replace_the_old_one(
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    empty: list[dict[str, str]],
+    forgets: str,
+) -> None:
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    claude_http.reply("GET", PROJECT_LIST, http_response(body=OLD_LIST))
+    path = tmp_path / "projects_cache.json"
+    client = _client_with_cache(path)
+    client.fetch_projects()
+    claude_http.reply("GET", PROJECT_LIST, http_response(body=empty))
+    if forgets == "refresh":
+        client.invalidate_projects()
+    elif forgets == "restart":
+        client = _client_with_cache(path)
+
+    assert client.fetch_projects() == OLD_LIST
+
+    assert client.list_projects() == OLD_LIST
+    assert json.loads(path.read_text()) == OLD_LIST
+    assert "no projects" in caplog.text
+
+
+@pytest.mark.parametrize("on_disk", [None, "[]", "[oops"], ids=["missing", "empty", "unusable"])
+def test_empty_project_list_stands_when_there_is_no_old_one(
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+    on_disk: str | None,
+) -> None:
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    claude_http.reply("GET", PROJECT_LIST, http_response(body=[]))
+    path = tmp_path / "projects_cache.json"
+    if on_disk is not None:
+        path.write_text(on_disk)
+    client = _client_with_cache(path)
+
+    assert client.fetch_projects() == []
+    assert client.has_projects
+
+
+# --- Whose refusal it was ----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("answer", "refused"),
+    [
+        pytest.param(http_response(HTTPStatus.UNAUTHORIZED, {}), True, id="401"),
+        pytest.param(INVALID_SESSION, True, id="invalid-session"),
+        pytest.param(FORBIDDEN, False, id="forbidden-project"),
+        pytest.param(UNRECOGNISED_403, False, id="block"),
+        pytest.param(http_response(body=[]), False, id="works"),
+    ],
+)
+def test_only_an_answer_about_the_token_refuses_it(
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+    refused: bool,
+) -> None:
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    claude_http.reply("GET", f"{PROJECT}/docs", answer)
+    client = ClaudeClient(TOKEN)
+
+    with suppress(AuthError):
+        client.list_docs("p1")
+
+    assert client.current_token_was_refused is refused
+
+
+def test_refusal_of_a_token_that_was_replaced_meanwhile_is_not_about_the_new_one(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    client = ClaudeClient(TOKEN)
+
+    def new_token_arrives(_body: str | None) -> Response:
+        client.update_token("sk-ant-sid01-another-synthetic")
+        return INVALID_SESSION
+
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    claude_http.reply("GET", f"{PROJECT}/docs", new_token_arrives)
+
+    with pytest.raises(AuthError):
+        client.list_docs("p1")
+
+    assert not client.current_token_was_refused
+
+
+def test_empty_token_counts_as_refused() -> None:
+    client = ClaudeClient("")
+    with pytest.raises(AuthError):
+        client.get_org_id()
+    assert client.current_token_was_refused

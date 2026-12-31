@@ -115,10 +115,8 @@ class QueueProcessor:
         AlreadyExists also means that another run finished the entry first."""
 
         def claim_requested() -> QueueEntry | None:
-            for e in self._queue.peek():
-                if e.project_id == project_id and e.video_id == video_id:
-                    return self._queue.claim_by_id(e.id)
-            return None
+            queued = self._queue.find(project_id, video_id)
+            return None if queued is None else self._queue.claim_by_id(queued.id)
 
         service = TranscriptUploadService(client, config.storage.data_dir)
         tried = await self._try_one(service, claim_requested)
@@ -224,7 +222,7 @@ async def check_queue(
         logger.info("Retry queue run: %s", result)
     # Not in drain(), because /refresh says it in its own answer.
     if result.failed_auth:
-        await report_dead_token(app, config, reported)
+        await report_dead_token(app, config, client, reported)
 
 
 async def run_queue_processor(app: BotApp, config: Config) -> None:

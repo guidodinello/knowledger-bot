@@ -79,6 +79,7 @@ from .transcript import (
     fetch_transcript,
 )
 from .upload_service import (
+    REFUSAL_HEADLINES,
     AlreadyExists,
     DeferredForAuth,
     Refusal,
@@ -1370,7 +1371,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             case AlreadyExists():
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth(refusal=Refusal.TOKEN):
-                headline = "⏳ Waiting on a valid token"
+                headline = f"⏳ {REFUSAL_HEADLINES[Refusal.TOKEN]}"
                 next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
             case DeferredForAuth() | RetryPending():
                 headline = "⏳ Couldn't replace it just now"

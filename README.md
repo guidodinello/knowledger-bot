@@ -64,7 +64,7 @@ curl -X POST http://localhost:8080/update-token \
   -d '{"token": "sk-ant-sid01-...", "secret": "your-secret"}'
 ```
 
-While the token is dead, the bot says so once and fetches no transcripts, because it couldn't save them. Everything that was waiting is retried right after a successful token update, with no command.
+While the token is dead, the background checks (watched channels, blocked transcripts and the retry queue) say so once and fetch no transcripts, because they couldn't save them. A link sent in chat still gets its transcript, which is queued, and each answer says that it's waiting on a valid token. Everything that was waiting is retried right after a successful token update, with no command.
 
 **A posted token is only adopted when the bot's current one has stopped working.** The endpoint probes the live token first and answers `{"outcome": "ignored", "reason": "current token still valid"}` if it's still good, leaving it untouched; a token that is taken up answers `{"outcome": "adopted"}`. Add `"force": true` to replace a working token deliberately. If the current token can't be verified at all (Claude unreachable, or Cloudflare blocking the request), the endpoint fails closed with `503` rather than risk replacing a token that may be fine.
 

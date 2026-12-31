@@ -49,6 +49,8 @@ class FakeTelegramApp:
 
 
 class FakeClaudeClient:
+    current_token_was_refused = True  # when it raises an AuthError
+
     def __init__(self) -> None:
         self.docs: dict[str, list[dict]] = {}
         self.upload_calls = 0

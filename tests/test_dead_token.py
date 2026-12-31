@@ -22,8 +22,20 @@ from knowledger.config import Config
 from knowledger.pending_transcripts import run_pending_transcript_retrier
 from knowledger.poller import run_poller
 from knowledger.queue_processor import run_queue_processor
-from knowledger.transcript import TranscriptUnexpectedError
-from tests.test_one_bad_video import BlockedListLoop, Loop, PollerLoop, QueueLoop, World
+from knowledger.transcript import (
+    TranscriptUnavailable,
+    TranscriptUnexpectedError,
+    TranscriptUnplayable,
+)
+from tests.test_one_bad_video import (
+    BlockedListLoop,
+    Clock,
+    Loop,
+    PollerLoop,
+    QueueLoop,
+    World,
+    _ago,
+)
 from tests.test_one_bad_video import blocked_list as blocked_list  # fixtures
 from tests.test_one_bad_video import loop as loop
 from tests.test_one_bad_video import poller as poller
@@ -165,6 +177,99 @@ def test_overwrite_met_by_a_token_that_just_died_waits_in_the_queue(
     assert len(_dead_token_messages(world)) == len(world.app.bot.sent) == 1
 
 
+def test_token_that_is_replaced_during_an_upload_is_not_reported_as_dead(
+    world: World,
+    poller: PollerLoop,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """claude.ai still answers for the old one, and the user has just sent the new one."""
+    queue = QueueLoop(world)
+    queue.put("v0")
+    poller.put("v1")
+    blocked_list.put("v2")
+
+    def upload(project_id: str, content: str, file_name: str) -> None:
+        raise AuthError("expired")  # and token_is_dead stays False
+
+    world.client.upload_content = upload
+
+    for each in (queue, poller, blocked_list):
+        each.check()
+
+    assert world.app.bot.sent == []
+    assert queue.waiting == ["v0", "v1", "v2"]
+
+
+@pytest.mark.parametrize(
+    ("refusal", "reason"),
+    [
+        pytest.param(AuthError("expired"), "session token has expired", id="dead"),
+        *LISTING_REFUSALS,
+    ],
+)
+def test_refusal_right_after_the_look_is_reported_like_one_during_it(
+    world: World,
+    poller: PollerLoop,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: AuthError,
+    reason: str,
+) -> None:
+    """/refresh can empty the cached project list at any moment, so the poller asks again."""
+    poller.put("v")
+
+    def list_projects() -> list[dict]:
+        world.client.refuses_with = refusal
+        raise refusal
+
+    monkeypatch.setattr(world.client, "fetch_projects", lambda: [])
+    monkeypatch.setattr(world.client, "list_projects", list_projects)
+
+    asyncio.run(poller.poller._check())
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert world.fetched == []
+    assert poller.waiting == ["v"]
+
+
+# --- A stream that airs while it's dead ----------------------------------------------
+
+
+@pytest.mark.parametrize("restarts", [False, True], ids=["same-process", "restart"])
+@pytest.mark.parametrize("refusal", [AuthError("expired"), BLOCK], ids=["dead", "block"])
+def test_stream_that_airs_during_a_long_outage_still_gets_time_for_its_captions(
+    world: World,
+    poller: PollerLoop,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: AuthError,
+    restarts: bool,
+) -> None:
+    """Nothing is fetched meanwhile, so nobody sees that it still can't be played."""
+    clock = Clock(monkeypatch)
+    poller.put("live", waiting_since=_ago(days=6))
+    world.errors["live"] = TranscriptUnplayable("live", "This live event will begin in 3 days.")
+    poller.check()
+    world.client.listing_fails_with = refusal
+    if restarts:
+        pending = poller.state.pending
+        poller = PollerLoop(world)
+        poller.state.pending = pending
+    for _ in range(4):
+        clock.wait(hours=24)
+        poller.check()
+    world.client.listing_fails_with = None
+    world.errors["live"] = TranscriptUnavailable("live")
+
+    clock.wait(hours=1)
+    poller.check()
+    assert poller.waiting == ["live"]
+
+    clock.wait(hours=72)
+    poller.check()
+    assert poller.waiting == []
+    assert "Still no captions after 3 days" in world.app.bot.texts[-1]
+
+
 # --- How often claude.ai is asked ----------------------------------------------------
 
 
@@ -201,6 +306,7 @@ def test_claude_that_cannot_be_reached_does_not_stop_the_check(world: World, loo
 
     loop.check()
 
+    assert world.fetched == ["v"]
     assert world.client.saved == ["text of v"]
 
 
@@ -260,11 +366,12 @@ def test_no_answer_from_claude_does_not_count_as_a_working_token(
     loop.check()
     world.client.token_is_dead = False
     world.client.listing_fails_with = answer
-    world.client.refuses_with = BLOCK
 
     loop.check()
 
     assert _accepted_messages(world) == []
+    assert world.fetched == []  # the token is still known to be dead
+    assert loop.waiting == ["v"]
 
 
 # --- When it works again -------------------------------------------------------------

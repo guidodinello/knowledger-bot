@@ -8,7 +8,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -53,6 +53,24 @@ def _ago(**kwargs: float) -> str:
     return (datetime.now(UTC) - timedelta(**kwargs)).isoformat()
 
 
+class Clock:
+    """The bot's idea of now. Saved dates don't move with it."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = self
+        self.ahead = timedelta(0)
+
+        class Now(datetime):
+            @classmethod
+            def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
+                return datetime.now(tz) + clock.ahead
+
+        monkeypatch.setattr("knowledger.poller.datetime", Now)
+
+    def wait(self, **kwargs: float) -> None:
+        self.ahead += timedelta(**kwargs)
+
+
 class FakeBot:
     def __init__(self) -> None:
         self.sent: list[tuple[int, str]] = []
@@ -85,6 +103,10 @@ class FakeClaudeClient:
         self.refuses_with: AuthError | None = None  # what every project answers
         self.listing_fails_with: Exception | None = None
         self.looks = 0  # requests for the project list
+
+    @property
+    def current_token_was_refused(self) -> bool:
+        return self.token_is_dead or type(self.refuses_with) is AuthError
 
     def list_projects(self) -> list[dict]:
         # Answers with a dead token too: a running bot has the list cached.
