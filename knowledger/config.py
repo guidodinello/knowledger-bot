@@ -124,6 +124,10 @@ class StorageSettings:
     def poller_state_file(self) -> Path:
         return self.data_dir / "poller_state.json"
 
+    @property
+    def reported_file(self) -> Path:
+        return self.data_dir / "reported.json"
+
 
 # Every commit title on main, newest first. deploy.yml writes it and the Dockerfile copies it
 # next to the package. CI's test image and local builds don't have it.

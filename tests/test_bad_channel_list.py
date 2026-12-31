@@ -27,10 +27,11 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.notify import ReportedFailures
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.poller import PendingVideo, PollerState, run_poller
 from knowledger.queue import Queue
+from knowledger.reported import ReportedFailures
 from knowledger.subscriptions import ResolvedChannel, add_subscription, remove_subscription
 
 GOOD = {"handle": "@good", "name": "Good", "channel_id": "UC-good"}
@@ -146,8 +147,11 @@ class World:
             bot_data={
                 "claude_client": self.claude,
                 "queue": Queue(path=self.config.storage.queue_file),
-                "reported_failures": ReportedFailures(),
+                "reported_failures": ReportedFailures(self.config.storage.reported_file),
                 "wake_ups": WakeUps(),
+                "pending_transcripts": PendingTranscriptStore(
+                    path=self.config.storage.pending_transcripts_file,
+                ),
             },
         )
         asyncio.run(run_poller(cast(BotApp, app), self.config))

@@ -1,6 +1,6 @@
 import asyncio
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Awaitable, Callable, Coroutine
 from datetime import UTC, datetime
 from functools import wraps
@@ -29,21 +29,21 @@ from telegram.ext import (
     filters,
 )
 
-from .claude_access import LISTING_REFUSED_HEADLINES, WakeUps
+from .claude_access import LISTING_REFUSALS, WakeUps
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
-from .notify import ReportedFailures
 from .pending_transcripts import (
-    HOW_TO_RESUME,
+    DropResult,
     PendingTranscript,
     PendingTranscriptStore,
-    refused_message,
+    drop_video,
 )
 from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
 from .queue_processor import QueueProcessor
+from .reported import ListedVideo, ReportedFailures
 from .subscriptions import (
     ResolvedChannel,
     SubscriptionError,
@@ -68,14 +68,13 @@ from .telegram_format import (
     italic,
     link,
     subject,
+    truncate,
     video_link,
 )
 from .transcript import (
-    SETUP_REASONS,
-    UNPLAYABLE_GIVE_UP_AFTER,
+    FailureReason,
     TranscriptError,
     TranscriptUnavailable,
-    TranscriptUnplayable,
     fetch_transcript,
 )
 from .upload_service import (
@@ -89,6 +88,7 @@ from .upload_service import (
     Video,
     refusal_of,
 )
+from .waiting import EXPLANATIONS, RULES, Scope, Verdict, judge, parse_date
 from .youtube import (
     YOUTUBE_URL_PATTERN,
     VideoMetadata,
@@ -189,14 +189,14 @@ def _listing_refused_text(refusal: Refusal) -> str:
     """Only asks for a new token when the token is what was refused."""
     if refusal is Refusal.TOKEN:
         return _AUTH_EXPIRED
-    return f"{LISTING_REFUSED_HEADLINES[refusal]}. Try again in a few minutes."
+    return f"{EXPLANATIONS[LISTING_REFUSALS[refusal]]}. Try again in a few minutes."
 
 
 def _stale_list_warning(refusal: Refusal) -> str:
     cause = (
         "Your session token has expired"
         if refusal is Refusal.TOKEN
-        else LISTING_REFUSED_HEADLINES[refusal]
+        else EXPLANATIONS[LISTING_REFUSALS[refusal]]
     )
     return (
         f"⚠️ {cause}, so this is the last project list I saw. "
@@ -280,6 +280,7 @@ _COMMANDS: list[tuple[str, str, str]] = [
     ("subscribed", "", "list watched channels"),
     ("unsubscribe", "", "stop watching a channel"),
     ("inqueue", "", "what's waiting to upload"),
+    ("drop", "", "stop trying to save a video that's waiting"),
     ("refresh", "", "reload projects and retry what's waiting"),
     ("version", "", "show the running build and latest changes"),
     ("help", "", "show this message"),
@@ -369,6 +370,7 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
             "Couldn't reach Claude to reload your projects. Try /refresh again in a moment.",
         )
         return
+    context.bot_data["reported_failures"].listing_works()
     context.bot_data["wake_ups"].wake_all()
     await status.edit_text(f"{len(projects)} project(s) loaded. Retrying the queue…")
 
@@ -399,7 +401,22 @@ async def cmd_refresh(update: Update, context: CustomContext, user: User) -> Non
 
 
 _INQUEUE_MAX_ENTRIES = 10  # per-section cap before a "+N more" trailer
-_STUCK_MARKER = "🛑 "  # prefix for entries with upload_attempts > 0; matches the stuck alert
+_STUCK_MARKER = "🛑 "  # prefix for entries whose wait is worth a warning
+
+
+def _wait_status(
+    reported: ReportedFailures,
+    video: ListedVideo,
+    saved_date: str,
+) -> tuple[str, str]:
+    """A waiting video's marker, and its last problem to go after its date. Both empty if it
+    has had none."""
+    reason = reported.last_problem(video)
+    if reason is None:
+        return "", ""
+    verdict = reported.verdict(video, reason, saved_date, datetime.now(UTC))
+    marker = "" if verdict is Verdict.KEEP else _STUCK_MARKER
+    return marker, f" — last problem: {EXPLANATIONS[reason]}"
 
 
 def _section_header(emoji: str, label: str, summary: str) -> str:
@@ -420,25 +437,26 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
     footers: list[str] = []  # standing facts that are true even when nothing is queued
     problems: list[str] = []  # subsystems whose state we couldn't read at all
 
-    # 🔁 Retry queue — QueueEntry: has upload_attempts. /refresh runs it directly, and
-    # wakes the loops of the other two sections.
+    reported = context.bot_data["reported_failures"]
+
+    # 🔁 Retry queue. /refresh runs it directly, and wakes the loops of the other two sections.
     queue: Queue = context.bot_data["queue"]
     retry_entries = queue.peek()
     if retry_entries:
-        block = [_section_header("🔁", "Retry queue", f"{len(retry_entries)} queued")]
+        block = [
+            _section_header("🔁", "Retry queue", f"{len(retry_entries)} queued"),
+            "Retrying automatically; /refresh tries now.",
+        ]
         entry_lines = []
         for e in retry_entries:
-            marker = _STUCK_MARKER if e.upload_attempts else ""
+            marker, problem = _wait_status(reported, e.listed, e.queued_at)
             title = video_link(e.video_title, e.video_id)
-            attempts = f" — {e.upload_attempts} failed attempts" if e.upload_attempts else ""
-            detail = f"queued {fmt_ts(e.queued_at)}"
-            if e.upload_attempts:
-                detail += " — retrying by itself, /refresh tries now"
-            entry_lines.append([f"• {marker}{title}{attempts}", f"  {italic(detail)}"])
+            detail = f"queued {fmt_ts(e.queued_at)}{problem}"
+            entry_lines.append([f"• {marker}{title}", f"  {italic(detail)}"])
         block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
         sections.append(block)
 
-    # ⏳ Poller pending — PendingVideo: has upload_attempts and channel_name.
+    # ⏳ Poller pending
     state_path = context.bot_data["config"].storage.poller_state_file
     try:
         state = PollerState.load(state_path)
@@ -450,17 +468,16 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
             block = [_section_header("⏳", "Poller", f"{len(state.pending)} waiting to upload")]
             entry_lines = []
             for v in state.pending:
-                marker = _STUCK_MARKER if v.upload_attempts else ""
+                marker, problem = _wait_status(reported, v.listed, v.first_seen)
                 title = video_link(v.title, v.video_id)
-                attempts = f" — {v.upload_attempts} failed attempts" if v.upload_attempts else ""
-                detail = f"  {italic(f'seen {fmt_ts(v.first_seen)}')}"
-                entry_lines.append([f"• {marker}{title} — {esc(v.channel_name)}{attempts}", detail])
+                detail = f"  {italic(f'seen {fmt_ts(v.first_seen)}{problem}')}"
+                entry_lines.append([f"• {marker}{title} — {esc(v.channel_name)}", detail])
             block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
             sections.append(block)
         if state.seen:
             footers.append(f"{len(state.seen)} videos seen since the poller started.")
 
-    # 📥 Transcripts to retry — PendingTranscript: has channel_name, no upload_attempts.
+    # 📥 Transcripts to retry
     try:
         pending_transcripts = context.bot_data["pending_transcripts"].load()
     except PersistenceError:
@@ -474,21 +491,13 @@ async def cmd_inqueue(update: Update, context: CustomContext, user: User) -> Non
                 # not one of the entries.
                 "Retrying automatically; nothing to do.",
             ]
-            block.extend(
-                blockquote(
-                    cap_entries(
-                        [
-                            [
-                                f"• {video_link(t.video_title, t.video_id)} — "
-                                f"{esc(t.channel_name)}",
-                                f"  {italic(f'queued {fmt_ts(t.queued_at)}')}",
-                            ]
-                            for t in pending_transcripts
-                        ],
-                        _INQUEUE_MAX_ENTRIES,
-                    ),
-                ),
-            )
+            entry_lines = []
+            for t in pending_transcripts:
+                marker, problem = _wait_status(reported, t.listed, t.queued_at)
+                title = video_link(t.video_title, t.video_id)
+                detail = f"  {italic(f'queued {fmt_ts(t.queued_at)}{problem}')}"
+                entry_lines.append([f"• {marker}{title} — {esc(t.channel_name)}", detail])
+            block.extend(blockquote(cap_entries(entry_lines, _INQUEUE_MAX_ENTRIES)))
             sections.append(block)
 
     # Empty state (UH35): say the useful thing once instead of printing three headers
@@ -958,6 +967,215 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
     )
 
 
+_DROP_PREFIX = "drop:"  # asks before dropping; routes the callbacks of both steps
+_DROP_CONFIRMED_PREFIX = "drop!:"
+# The same, after a question that mentioned an unfinished overwrite.
+_DROP_OVERWRITE_CONFIRMED_PREFIX = "drop!!:"
+_DROP_KEEP = "drop:keep"
+_DROP_MAX_BUTTONS = 50  # Telegram allows 100 in a message
+_DROP_ANSWERS = {
+    DropResult.DROPPED: "🗑 Dropped",
+    DropResult.DROPPED_WITH_TRANSCRIPT: "🗑 Dropped, with its transcript",
+    DropResult.SAVED: "Too late to drop it: I was saving it, and it's saved now.",
+}
+
+type _Waiting = QueueEntry | PendingTranscript
+
+
+def _all_waiting(context: CustomContext) -> dict[str, _Waiting]:
+    """One entry for each project and video, by what identifies it in a button. For a video in
+    both lists it's the retry queue's, because more is lost with that one.
+
+    Telegram allows 64 bytes in a button, and an id has at most 36 + 1 + 11."""
+    entries = (*context.bot_data["pending_transcripts"].load(), *context.bot_data["queue"].peek())
+    return {f"{entry.project_id}:{entry.video_id}": entry for entry in entries}
+
+
+def _is_unfinished_overwrite(entry: _Waiting) -> bool:
+    return isinstance(entry, QueueEntry) and entry.overwrite_doc_uuid is not None
+
+
+async def _projects_to_name(context: CustomContext) -> dict[str, str]:
+    """The project's name for each video that waits for several projects, by the button's id."""
+    waiting = _all_waiting(context)
+    times = Counter(entry.video_id for entry in waiting.values())
+    repeated = {key: e.project_id for key, e in waiting.items() if times[e.video_id] > 1}
+    if not repeated:
+        return {}
+    names = await project_names(context.bot_data["claude_client"], context.bot_data["config"])
+    return {key: names.get(project_id, project_id) for key, project_id in repeated.items()}
+
+
+async def _drop_subject(context: CustomContext, key: str, entry: _Waiting) -> str:
+    text = subject(entry.video_title, entry.channel_name, entry.video_id)
+    project = (await _projects_to_name(context)).get(key)
+    return text if project is None else f"{text}\nProject: {bold(project)}"
+
+
+def _what_is_lost(entry: _Waiting) -> str:
+    if isinstance(entry, PendingTranscript):
+        return "I never got its transcript, so nothing else is lost."
+    if _is_unfinished_overwrite(entry):
+        return (
+            "This is a replacement that isn't finished. The old copy may already be deleted, so "
+            "you could end up with none."
+        )
+    return "I have its transcript, and YouTube may not give it again."
+
+
+@_require_auth
+async def cmd_drop(update: Update, context: CustomContext, user: User) -> None:
+    """Offers what waits in the retry queue and in the blocked list. Not the poller's videos:
+    those are the channel's request, and the fix for them is another project for the channel."""
+    if update.message is None:
+        return
+    waiting = _all_waiting(context)
+    if not waiting:
+        await update.message.reply_text("There's nothing to drop.")
+        return
+    projects = await _projects_to_name(context)
+
+    def label(key: str, entry: _Waiting) -> str:
+        title = truncate(entry.video_title)
+        return f"{title} → {truncate(projects[key])}" if key in projects else title
+
+    keyboard = [
+        [InlineKeyboardButton(label(key, entry), callback_data=f"{_DROP_PREFIX}{key}")]
+        for key, entry in list(waiting.items())[:_DROP_MAX_BUTTONS]
+    ]
+    more = len(waiting) - len(keyboard)
+    await update.message.reply_text(
+        "Which video should I stop trying to save?"
+        + (f" ({more} more not shown.)" if more else ""),
+        reply_markup=InlineKeyboardMarkup(keyboard),
+    )
+
+
+@_require_auth
+async def handle_drop_selection(update: Update, context: CustomContext, user: User) -> None:
+    """Say what would be lost, and ask."""
+    query = update.callback_query
+    if query is None or query.data is None:
+        return
+    await query.answer()
+
+    if query.data == _DROP_KEEP:
+        await query.edit_message_text("Nothing was dropped.")
+        return
+    await _ask_to_drop(query, context, query.data.removeprefix(_DROP_PREFIX))
+
+
+async def _ask_to_drop(query: CallbackQuery, context: CustomContext, key: str) -> None:
+    entry = _all_waiting(context).get(key)
+    if entry is None:
+        await query.edit_message_text(
+            "It isn't waiting any more: it was saved, dropped or given up on.\n"
+            f"https://youtu.be/{key.partition(':')[2]}",
+            link_preview_options=NO_PREVIEW,
+        )
+        return
+    prefix = (
+        _DROP_OVERWRITE_CONFIRMED_PREFIX
+        if _is_unfinished_overwrite(entry)
+        else _DROP_CONFIRMED_PREFIX
+    )
+    keyboard = [
+        [
+            InlineKeyboardButton("Keep it", callback_data=_DROP_KEEP),
+            InlineKeyboardButton("Drop it", callback_data=f"{prefix}{key}"),
+        ],
+    ]
+    await query.edit_message_text(
+        f"Stop trying to save this video?\n{await _drop_subject(context, key, entry)}\n\n"
+        f"{_what_is_lost(entry)}",
+        parse_mode=PARSE_MODE,
+        reply_markup=InlineKeyboardMarkup(keyboard),
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+def _also_followed(context: CustomContext, video_id: str) -> str:
+    """A drop leaves what a watched channel waits for, so its answer has to say it."""
+    try:
+        state = PollerState.load(context.bot_data["config"].storage.poller_state_file)
+    except PersistenceError:
+        logger.exception("Failed to read poller state")
+        return ""
+    for video in state.pending:
+        if video.video_id == video_id:
+            return (
+                f"\n\nYou follow {esc(video.channel_name)}, which is also waiting for this video, "
+                "so I may still save it from there."
+            )
+    return ""
+
+
+@_require_auth
+async def handle_drop_confirmed(update: Update, context: CustomContext, user: User) -> None:
+    """Waits for whatever is working on the video, and then says what really happened to it."""
+    query = update.callback_query
+    if query is None or query.data is None:
+        return
+    await query.answer()
+    await query.edit_message_text("Dropping…")  # no buttons, so nothing else can be tapped
+
+    overwrite_mentioned = query.data.startswith(_DROP_OVERWRITE_CONFIRMED_PREFIX)
+    key = query.data.removeprefix(
+        _DROP_OVERWRITE_CONFIRMED_PREFIX if overwrite_mentioned else _DROP_CONFIRMED_PREFIX,
+    )
+    entry = _all_waiting(context).get(key)
+    if entry is None:
+        await _ask_to_drop(query, context, key)  # says that it isn't waiting any more
+        return
+    subject_line = await _drop_subject(context, key, entry)
+    result = await drop_video(
+        context.bot_data["pending_transcripts"],
+        context.bot_data["queue"],
+        context.bot_data["queue_processor"],
+        context.bot_data["reported_failures"],
+        entry.project_id,
+        entry.video_id,
+        overwrite_mentioned=overwrite_mentioned,
+    )
+    logger.info("Asked to drop %s: %s", key, result.name if result else "nothing removed")
+    if result is None:
+        await _ask_to_drop(query, context, key)
+        return
+    await query.edit_message_text(
+        f"{_DROP_ANSWERS[result]}\n{subject_line}"
+        + ("" if result is DropResult.SAVED else _also_followed(context, entry.video_id)),
+        parse_mode=PARSE_MODE,
+        link_preview_options=NO_PREVIEW,
+    )
+
+
+# What to do about a queued video when the token is dead, and what happens then.
+_HOW_TO_RESUME = (
+    "Update your Claude session token and I'll save it by myself. /refresh does it right away."
+)
+
+
+def _refused_message(subject_line: str, refusal: Refusal, *, newly_queued: bool) -> str:
+    """Only promises that a new token will help when the token is what was refused."""
+    next_steps = _HOW_TO_RESUME if refusal is Refusal.TOKEN else "I'll try again by myself."
+    queued = "The transcript is queued." if newly_queued else "The transcript was already queued."
+    return f"⏳ {REFUSAL_HEADLINES[refusal]}\n{subject_line}\n\n{queued} {next_steps}"
+
+
+def _may_get_captions(error: TranscriptUnavailable, upload_date: str | None) -> bool:
+    """Whether the video is so recent that its captions may still come. So is one whose date
+    isn't known: YouTube often refuses the date together with the transcript."""
+    if error.reason is not FailureReason.NO_CAPTIONS:
+        return False
+    published = parse_date(upload_date) if upload_date else None
+    if published is None:
+        return True
+    return judge(error.reason, published, datetime.now(UTC)) is not Verdict.GIVE_UP
+
+
+_STILL_TRYING = "I'm still trying."
+
+
 async def _queue_for_retry(
     query: CallbackQuery,
     context: CustomContext,
@@ -967,8 +1185,12 @@ async def _queue_for_retry(
 ) -> None:
     """Put a video whose transcript can't be fetched now in the blocked list, and say why."""
     explanation = esc(error.explanation)
+    is_covered = entry.overwrite_doc_uuid is None and context.bot_data["queue"].holds(
+        entry.project_id,
+        entry.video_id,
+    )
     try:
-        is_new = context.bot_data["pending_transcripts"].add(entry)
+        is_new = not is_covered and context.bot_data["pending_transcripts"].add(entry)
     except PersistenceError:
         logger.exception("Failed to persist pending transcript for %s", entry.file_name)
         await query.edit_message_text(
@@ -981,20 +1203,23 @@ async def _queue_for_retry(
     headline = queued.capitalize() if entry.overwrite_doc_uuid is None else f"Overwrite {queued}"
     if not is_new:
         # The waiting entry keeps its date, so its time limit isn't a full one from now.
-        next_steps = "I'm still trying."
-    elif isinstance(error, TranscriptUnplayable):
-        limit = fmt_days(UNPLAYABLE_GIVE_UP_AFTER)
-        next_steps = f"I'll keep trying for up to {limit} and tell you how it ends."
+        next_steps = _STILL_TRYING
+    elif (limit := RULES[error.reason].give_up_after) is not None:
+        next_steps = f"I'll keep trying for up to {fmt_days(limit)} and tell you how it ends."
+        if error.reason is FailureReason.NO_CAPTIONS:
+            next_steps = f"They can take a day or more after it's published. {next_steps}"
     else:
         next_steps = "I'll keep retrying and confirm when it lands."
 
     # This message is the report, so the retrier doesn't need to send its own. That isn't so
-    # when others have to hear it too: everyone for a setup problem, and maybe another chat
-    # for an entry that was already waiting.
+    # when others have to hear it too: everyone for a problem that every video has, and maybe
+    # another chat for an entry that was already waiting. It isn't so for a block either, where
+    # the news will be that it lasts.
     reported = context.bot_data["reported_failures"]
-    is_the_report = is_new and error.reason not in SETUP_REASONS
-    if is_the_report:
-        reported.add(entry.listed, error.reason)
+    if is_new:
+        reported.note(entry.listed, error.reason, datetime.now(UTC))
+    is_the_report = is_new and RULES[error.reason].scope is Scope.VIDEO
+    marks = reported.mark(error.reason, entry.listed) if is_the_report else frozenset()
     try:
         await query.edit_message_text(
             f"⏳ {headline} for {bold(project_name)}\n{entry.subject_line}\n\n"
@@ -1003,9 +1228,9 @@ async def _queue_for_retry(
             link_preview_options=NO_PREVIEW,
         )
     except Exception:
-        if is_the_report:
-            reported.discard(entry.listed, error.reason)
+        reported.undelivered(marks)
         raise
+    reported.delivered(marks)
 
 
 @_require_auth
@@ -1056,12 +1281,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         context.bot_data["config"].storage.data_dir,
     )
     docs: list[Doc] | None
+    refusal: Refusal | None = None
     try:
         docs = await asyncio.to_thread(
             context.bot_data["claude_client"].list_docs,
             project_id,
         )
-    except AuthError:
+    except AuthError as e:
+        refusal = refusal_of(e)
         # Can't dedupe right now — fall through to fetch + service.upload, which lists
         # the documents again, hits the same AuthError and correctly returns
         # DeferredForAuth for the queuing logic below, instead of dead-ending here before
@@ -1129,6 +1356,16 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         )
         return
 
+    if context.bot_data["queue"].holds(project_id, metadata.video_id):
+        await query.edit_message_text(
+            f"⏳ Already queued for {bold(project_name)}\n{subject_line}\n\n{_STILL_TRYING}"
+            if refusal is None
+            else _refused_message(subject_line, refusal, newly_queued=False),
+            parse_mode=PARSE_MODE,
+            link_preview_options=NO_PREVIEW,
+        )
+        return
+
     await query.edit_message_text("Fetching the transcript…")
 
     logger.info("Fetching transcript for %s", file_name)
@@ -1139,14 +1376,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             proxy=context.bot_data["config"].transcript.proxy,
             cookies_path=context.bot_data["config"].transcript.youtube_cookies_path,
         )
-    except TranscriptUnavailable as e:
-        await query.edit_message_text(
-            f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to save.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
     except TranscriptError as e:
+        if isinstance(e, TranscriptUnavailable) and not _may_get_captions(e, metadata.upload_date):
+            await query.edit_message_text(
+                f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to save.",
+                parse_mode=PARSE_MODE,
+                link_preview_options=NO_PREVIEW,
+            )
+            return
         if update.effective_chat is None:
             return
         entry = PendingTranscript(
@@ -1170,6 +1407,18 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         video=Video(metadata.video_id, metadata.title, metadata.channel_name),
     )
 
+    def leave_blocked_list() -> None:
+        try:
+            context.bot_data["pending_transcripts"].remove_plain(
+                project_id,
+                metadata.video_id,
+                context.bot_data["reported_failures"],
+            )
+        except PersistenceError:  # the answer to the user matters more
+            logger.exception("Couldn't take %s out of the blocked list", metadata.video_id)
+
+    if isinstance(outcome, Uploaded | AlreadyExists):
+        leave_blocked_list()
     match outcome:
         case Uploaded():
             context.user_data.pop(f"video_{msg_id_str}", None)
@@ -1213,8 +1462,9 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
                     "later. Wait a few minutes and send the link again.",
                 )
                 return
+            leave_blocked_list()
             await query.edit_message_text(
-                refused_message(subject_line, refusal, newly_queued=added is not None),
+                _refused_message(subject_line, refusal, newly_queued=added is not None),
                 parse_mode=PARSE_MODE,
                 link_preview_options=NO_PREVIEW,
             )
@@ -1272,15 +1522,17 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
             proxy=context.bot_data["config"].transcript.proxy,
             cookies_path=context.bot_data["config"].transcript.youtube_cookies_path,
         )
-    except TranscriptUnavailable as e:
-        await query.edit_message_text(
-            f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to "
-            "overwrite the existing copy with.",
-            parse_mode=PARSE_MODE,
-            link_preview_options=NO_PREVIEW,
-        )
-        return
     except TranscriptError as e:
+        metadata: VideoMetadata | None = context.user_data.get(f"video_{msg_id_str}")
+        upload_date = metadata.upload_date if metadata else None
+        if isinstance(e, TranscriptUnavailable) and not _may_get_captions(e, upload_date):
+            await query.edit_message_text(
+                f"{subject_line}\n\n{esc(e.explanation)}, so there's nothing to "
+                "overwrite the existing copy with.",
+                parse_mode=PARSE_MODE,
+                link_preview_options=NO_PREVIEW,
+            )
+            return
         if update.effective_chat is None:
             return
         entry = PendingTranscript(
@@ -1356,7 +1608,7 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
             case DeferredForAuth(refusal=Refusal.TOKEN):
                 headline = f"⏳ {REFUSAL_HEADLINES[Refusal.TOKEN]}"
-                next_steps = f"The replacement is queued. {HOW_TO_RESUME}"
+                next_steps = f"The replacement is queued. {_HOW_TO_RESUME}"
             case DeferredForAuth() | RetryPending():
                 headline = "⏳ Couldn't replace it just now"
                 next_steps = "It's queued and will retry automatically."
@@ -1423,11 +1675,11 @@ def build_application(config: Config) -> BotApp:
             "y" if recovered == 1 else "ies",
         )
     app.bot_data["queue"] = queue
-    app.bot_data["queue_processor"] = QueueProcessor(queue)
-    app.bot_data["pending_transcripts"] = PendingTranscriptStore(
-        path=config.storage.pending_transcripts_file,
-    )
-    app.bot_data["reported_failures"] = ReportedFailures()
+    reported = ReportedFailures.load(config.storage.reported_file)
+    app.bot_data["reported_failures"] = reported
+    blocked_list = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
+    app.bot_data["pending_transcripts"] = blocked_list
+    app.bot_data["queue_processor"] = QueueProcessor(queue, reported, blocked_list)
     app.bot_data["wake_ups"] = WakeUps()
 
     app.add_handler(CommandHandler("start", cmd_start))
@@ -1438,10 +1690,11 @@ def build_application(config: Config) -> BotApp:
     app.add_handler(CommandHandler("subscribe", cmd_subscribe))
     app.add_handler(CommandHandler("subscribed", cmd_subscribed))
     app.add_handler(CommandHandler("unsubscribe", cmd_unsubscribe))
+    app.add_handler(CommandHandler("drop", cmd_drop))
     app.add_handler(
         MessageHandler(filters.TEXT & filters.Regex(YOUTUBE_URL_PATTERN), handle_youtube_url),
     )
-    # Both prefixed handlers must be registered before the catch-all project picker,
+    # The prefixed handlers must be registered before the catch-all project picker,
     # which matches any callback data.
     app.add_handler(CallbackQueryHandler(handle_duplicate_choice, pattern=r"^(skip|overwrite):"))
     app.add_handler(
@@ -1449,6 +1702,13 @@ def build_application(config: Config) -> BotApp:
     )
     app.add_handler(
         CallbackQueryHandler(handle_unsubscribe_selection, pattern=f"^{_UNSUBSCRIBE_PREFIX}"),
+    )
+    app.add_handler(CallbackQueryHandler(handle_drop_selection, pattern=f"^{_DROP_PREFIX}"))
+    app.add_handler(
+        CallbackQueryHandler(
+            handle_drop_confirmed,
+            pattern=f"^({_DROP_CONFIRMED_PREFIX}|{_DROP_OVERWRITE_CONFIRMED_PREFIX})",
+        ),
     )
     app.add_handler(CallbackQueryHandler(handle_project_selection))
     app.add_error_handler(handle_error)

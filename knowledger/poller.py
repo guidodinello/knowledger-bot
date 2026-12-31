@@ -16,7 +16,6 @@ from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
-from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -26,24 +25,17 @@ from defusedxml import ElementTree as ET
 from logger import get_logger
 
 from .claude_access import (
+    LISTING_REFUSALS,
     WakeUps,
+    listing_refused,
     look_before_fetching,
     report_dead_token,
-    report_refused_listing,
     wait_for_next_check,
 )
 from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config, ProxyConfig
-from .notify import (
-    CheckProblem,
-    ListedVideo,
-    NewFailure,
-    ReportedFailures,
-    notify,
-    report_check_problem,
-    report_failures,
-)
-from .pending_transcripts import refused_message
+from .notify import Failure, notify, report_check_problem, report_failures
+from .pending_transcripts import PendingTranscriptStore
 from .persistence import (
     CorruptDataError,
     PersistenceError,
@@ -52,17 +44,12 @@ from .persistence import (
     load_json,
 )
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
-from .queue_processor import MAX_UPLOAD_ATTEMPTS
-from .telegram_format import bold, cap_entries, esc, fmt_days, subject
+from .queue_processor import queue_failure, refusal_reason
+from .reported import CheckProblem, ListedVideo, ListName, ReportedFailures, fingerprint
+from .telegram_format import bold, cap_entries, cap_message, esc, fmt_days, subject
 from .transcript import (
-    EXPLANATIONS,
-    UNPLAYABLE_GIVE_UP_AFTER,
     FailureReason,
     TranscriptError,
-    TranscriptSetupError,
-    TranscriptTransportError,
-    TranscriptUnavailable,
-    TranscriptUnplayable,
     fetch_transcript,
 )
 from .upload_service import (
@@ -74,6 +61,7 @@ from .upload_service import (
     Uploaded,
     Video,
 )
+from .waiting import EXPLANATIONS, Reason, Verdict, WaitReason, farewell, judge
 from .youtube import build_doc_name
 
 if TYPE_CHECKING:
@@ -88,18 +76,13 @@ ATOM_NS = "{http://www.w3.org/2005/Atom}"
 YT_NS = "{http://www.youtube.com/xml/schemas/2015}"
 
 UPLOAD_DELAY = timedelta(hours=24)  # wait for YouTube's polished captions to replace the draft
-GIVE_UP_AFTER = timedelta(hours=72)  # measured from first detection, not publish time
 
-_MAX_ROWS_PER_MESSAGE = 10
+_MAX_ROWS_PER_MESSAGE = 10  # also channels
 
 
 def _video_subject(video: PendingVideo) -> str:
     """Every notification about a pending video names it the same way."""
     return subject(video.title, video.channel_name, video.video_id)
-
-
-def _listed(video: PendingVideo) -> ListedVideo:
-    return ListedVideo("poller", video.video_id)
 
 
 # Priority order: a channel page carries its OWN id as "externalId" / the canonical
@@ -127,8 +110,12 @@ class PendingVideo:
     title: str
     channel_name: str
     published: str  # ISO-8601, tz-aware (from the feed)
-    first_seen: str  # ISO-8601 UTC, when the poller first enqueued it
-    upload_attempts: int = 0  # consecutive non-auth upload failures, for the stuck-video alert
+    first_seen: str  # ISO-8601 UTC, when the poller first enqueued it; its wait counts from here
+    upload_attempts: int = 0  # failed uploads; only the previous version reads it
+
+    @property
+    def listed(self) -> ListedVideo:
+        return ListedVideo(ListName.POLLER, self.video_id)
 
 
 @dataclass(slots=True)
@@ -140,9 +127,6 @@ class PollerState:
     # Channel ids that channels.json may still have although the loaded list doesn't show
     # them: the file was refused, and they haven't been in a usable one since. In memory only.
     in_doubt: set[str] = field(default_factory=set)
-    # When the first read of each channel still unread started failing, by lowercase handle.
-    # In memory only.
-    unread_since: dict[str, datetime] = field(default_factory=dict)
 
     @classmethod
     def load(cls, path: Path) -> PollerState:
@@ -419,6 +403,7 @@ def _baseline_seed(
     channels: list[Channel],
     state: PollerState,
     proxy: ProxyConfig | None,
+    unread_since: dict[str, datetime],
 ) -> set[str]:
     """Mark every current feed video of the given channels as seen WITHOUT enqueueing it,
     so the poller only ever processes videos published after a channel starts being
@@ -426,7 +411,8 @@ def _baseline_seed(
     whenever a channel is newly added to channels.json (just that channel).
 
     If earlier reads of a channel failed, only what was published before the first failure
-    is marked: what came later is left for detection to enqueue.
+    is marked: what came later is left for detection to enqueue. `unread_since` has the date of
+    that failure, by lowercase handle.
 
     Returns the ids of the channels whose feed was actually read. A channel whose fetch
     failed is deliberately left out: marking it seeded anyway would make the next tick
@@ -442,9 +428,9 @@ def _baseline_seed(
             logger.warning("Baseline fetch failed for %s", ch.handle, exc_info=True)
             continue
         # An empty feed is a successful read (a channel with no videos yet) — seeded.
-        unread_since = state.unread_since.get(ch.handle.lower())
+        since = unread_since.get(ch.handle.lower())
         for video in videos:
-            if unread_since is None or _published_before(video, unread_since):
+            if since is None or _published_before(video, since):
                 state.seen.add(video.video_id)
         seeded.add(ch.channel_id)
     logger.info("Baseline-seeded %d of %d channels", len(seeded), len(channels))
@@ -471,6 +457,7 @@ async def sync_channels(
     state: PollerState,
     proxy: ProxyConfig | None,
     current: list[Channel],
+    reported: ReportedFailures,
 ) -> SyncedChannels:
     """Load the watch list, backfill any missing `channel_id`, and baseline-seed channels
     that have never been seeded. This is the poller's startup sequence, re-run at the top
@@ -519,14 +506,28 @@ async def sync_channels(
         ch for ch in channels if ch.channel_id and ch.channel_id not in state.baseline_seeded
     ]
     if unseeded:
-        state.baseline_seeded |= await asyncio.to_thread(_baseline_seed, unseeded, state, proxy)
-    # A channel that has been read, or has left the list, starts afresh. A channel without an
-    # id is unread too.
-    unread = [ch.handle.lower() for ch in channels if ch.channel_id not in state.baseline_seeded]
-    state.unread_since = {handle: state.unread_since.get(handle, started) for handle in unread}
+        since = reported.feeds_fail_since
+        state.baseline_seeded |= await asyncio.to_thread(
+            _baseline_seed,
+            unseeded,
+            state,
+            proxy,
+            since,
+        )
     # A prune alone changes state without producing anything to seed — still persist it.
     if unseeded or pruned:
         state.save()
+    # A channel that has been read, or has left the list, starts afresh. A channel without an
+    # id is unread too. After the state: a channel must not lose its date and still be unread.
+    if refused is None:  # or a channel whose row is broken for a while would lose its date
+        reported.keep_only_feeds([ch.handle for ch in channels])
+    for ch in channels:
+        if ch.channel_id not in state.baseline_seeded:
+            reported.feed_fails(ch.handle, started)
+        elif ch in unseeded:
+            reported.feed_works(ch.handle)
+    # Now, because a restart before the next successful read has to find the date.
+    reported.save()
     return SyncedChannels(channels, is_from_file=refused is None, refused=refused)
 
 
@@ -608,6 +609,14 @@ def _refused_list_message(refused: RefusedList, *, rows_left_out: bool) -> str:
     return "\n".join(lines)
 
 
+def _gone_project_text(setting: str) -> str:
+    return (
+        f"“{setting}” isn't a project in your Claude account. To save these videos in another one, "
+        "/unsubscribe from the channel and /subscribe to it again. If it's the default project, "
+        "change AUTO_TRANSCRIPT_PROJECT"
+    )
+
+
 _CHECK_FAILED_MESSAGE = (
     "⚠️ I couldn't finish checking for new videos. Nothing is lost, and I'll try again at the "
     "next check.\n\nIf it keeps failing, I won't repeat this message. The logs have the cause."
@@ -630,6 +639,7 @@ class TranscriptPoller:
         default_project: str,
         reported: ReportedFailures,
         *,
+        blocked_list: PendingTranscriptStore,
         wake_up: asyncio.Event,
         rows_left_out: bool = False,
     ) -> None:
@@ -644,32 +654,77 @@ class TranscriptPoller:
         # to a user — only fed to _resolve_project, which yields both.
         self._default_project = default_project
         self._reported = reported
+        self._blocked_list = blocked_list
         self._wake_up = wake_up
-        self._new_failures: list[NewFailure] = []  # to report at the end of this check
+        self._failures: list[Failure] = []  # to report at the end of this check
         # The bot started without the bad rows of channels.json, and the file still has some.
         self._rows_left_out = rows_left_out
         self._refused_list: RefusedList | None = None  # as of the last check
-        # When the wait for the captions of each pending video starts, if later than its
-        # first_seen. In memory only.
-        self._captions_wait_from: dict[str, datetime] = {}
 
-    def _note_failure(self, video: PendingVideo, reason: FailureReason, explanation: str) -> None:
-        """Queue the failure for this check's message, unless the user already knows."""
-        # A setup reason is shared with the blocked list, which could report it too if the
-        # mark waited until the message is sent.
-        if self._reported.add(_listed(video), reason):
-            self._new_failures.append(
-                NewFailure(_listed(video), _video_subject(video), reason, explanation),
-            )
+    def _note_failure(
+        self,
+        video: PendingVideo,
+        reason: Reason,
+        explanation: str | None = None,
+        about: str = "",
+    ) -> None:
+        """Remember why the video still waits, for /inqueue and for this check's message."""
+        self._note(
+            Failure(
+                video.listed,
+                _video_subject(video),
+                video.first_seen,
+                reason,
+                explanation or EXPLANATIONS[reason],
+                about,
+            ),
+        )
 
-    async def _report_new_failures(self) -> None:
-        failures, self._new_failures = self._new_failures, []
-        send = partial(notify, self._app, self._config)
-        await report_failures(self._app, self._config, self._reported, failures, send)
+    def _note(self, failure: Failure) -> None:
+        self._reported.note(failure.video, failure.reason, datetime.now(UTC))
+        self._failures.append(failure)
 
-    async def _stop_waiting(self, video: PendingVideo, why: str) -> None:
-        logger.info("Giving up on %s", video.video_id)
-        await notify(self._app, self._config, f"{_video_subject(video)}\n\n{why}")
+    async def _report_failures(self) -> None:
+        failures, self._failures = self._failures, []
+        # What this check moved to the retry queue can be dropped or saved from there meanwhile.
+        queued = {entry.listed for entry in self._queue.peek()}
+        failures = [
+            f for f in failures if f.video.list_name is not ListName.QUEUE or f.video in queued
+        ]
+        await report_failures(self._app, self._config, self._reported, failures)
+
+    async def _report_feeds(self) -> None:
+        """One message for the channels that have been unreadable for too long."""
+        now = datetime.now(UTC)
+        fail_since = self._reported.feeds_fail_since
+        reason = WaitReason.FEED_FAILING
+        channels: dict[str, str] = {}  # by lowercase handle, as shown in the message
+        for ch in self._channels:
+            handle = ch.handle.lower()
+            since = fail_since.get(handle)
+            if (
+                since is not None
+                and judge(reason, since, now) is Verdict.WARN
+                and not self._reported.is_reported(reason, about=handle)
+            ):
+                shown = f"• {bold(ch.name)} ({esc(ch.handle)}) — for {fmt_days(now - since)}"
+                channels[handle] = shown
+        if not channels:
+            return
+        marks = {m for handle in channels for m in self._reported.mark(reason, about=handle)}
+        one = len(channels) == 1
+        lines = [
+            f"⚠️ I can't read the feed of {'a watched channel' if one else 'some channels'}",
+            "",
+            *cap_entries([[shown] for shown in channels.values()], _MAX_ROWS_PER_MESSAGE),
+            "",
+            "I won't see new videos there until it works, and I'll keep trying. If the channel "
+            "was deleted or changed its handle, /unsubscribe from it.",
+        ]
+        if await notify(self._app, self._config, cap_message("\n".join(lines))):
+            self._reported.delivered(marks)
+        else:
+            self._reported.undelivered(marks)
 
     async def _handle_fetch_error(
         self,
@@ -677,50 +732,16 @@ class TranscriptPoller:
         error: TranscriptError,
         now: datetime,
     ) -> PendingVideo | None:
-        """Returns the video to keep it pending, or None to give up on it.
-
-        Only an authoritative "no transcript" and an unplayable video may age into giving
-        up. A transient failure must stay retryable indefinitely, or a temporary block
-        during the 72h window would get permanently misclassified as no captions."""
-        if not isinstance(error, TranscriptSetupError):
-            self._reported.setup_works()
-        match error:
-            case TranscriptUnavailable():
-                first_seen = datetime.fromisoformat(video.first_seen)
-                # A scheduled stream spends its first days unplayable, and its captions can
-                # only come after it airs. So the wait for them starts there.
-                waiting_since = max(
-                    first_seen,
-                    self._captions_wait_from.get(video.video_id, first_seen),
-                )
-                if now - waiting_since < GIVE_UP_AFTER:
-                    logger.info("Transcript not ready for %s; will retry", video.video_id)
-                    return video
-                waited = fmt_days(GIVE_UP_AFTER)
-                await self._stop_waiting(
-                    video,
-                    f"Still no captions after {waited}, so I've stopped waiting for them."
-                    if error.reason is FailureReason.NO_CAPTIONS
-                    else f"{esc(error.explanation)}. I waited {waited}, so I've stopped trying.",
-                )
-                return None
-            case TranscriptUnplayable():
-                self._captions_wait_from[video.video_id] = now
-                waited = now - datetime.fromisoformat(video.first_seen)
-                if waited >= UNPLAYABLE_GIVE_UP_AFTER:
-                    await self._stop_waiting(
-                        video,
-                        f"{esc(error.explanation)}. I waited "
-                        f"{fmt_days(UNPLAYABLE_GIVE_UP_AFTER)}, so I've stopped trying.",
-                    )
-                    return None
-                # Said only after a while: every scheduled stream starts out like this.
-                if waited >= GIVE_UP_AFTER:
-                    self._note_failure(video, error.reason, error.explanation)
-            case TranscriptTransportError():
-                logger.info("Transcript request failed for %s; will retry", video.video_id)
-            case _:
-                self._note_failure(video, error.reason, error.explanation)
+        """Returns the video to keep it pending, or None to give up on it."""
+        self._reported.fetch_fails(error.reason)
+        verdict = self._reported.verdict(video.listed, error.reason, video.first_seen, now)
+        if verdict is Verdict.GIVE_UP:
+            logger.info("Giving up on %s: %s", video.video_id, error.reason.name)
+            text = f"{_video_subject(video)}\n\n{esc(farewell(error.reason, error.explanation))}"
+            await notify(self._app, self._config, text)
+            return None
+        logger.info("No transcript for %s (%s); will retry", video.video_id, error.reason.name)
+        self._note_failure(video, error.reason, error.explanation)
         return video
 
     async def _process_video(
@@ -748,7 +769,7 @@ class TranscriptPoller:
             )
         except TranscriptError as e:
             return await self._handle_fetch_error(video, e, now)
-        self._reported.fetch_works(_listed(video))
+        self._reported.fetch_works(video.listed)
 
         file_name = build_doc_name(video.channel_name, video.title, video.published[:10])
 
@@ -761,6 +782,8 @@ class TranscriptPoller:
         )
         match outcome:
             case Uploaded():
+                self._reported.upload_works(project_id)
+                self._blocked_list.remove_plain(project_id, video.video_id, self._reported)
                 logger.info("Auto-uploaded %s to project %s", file_name, project_id)
                 await notify(
                     self._app,
@@ -784,39 +807,19 @@ class TranscriptPoller:
                 if refusal is Refusal.TOKEN:
                     await report_dead_token(self._app, self._config, self._client, self._reported)
                     return refusal
-                await notify(
-                    self._app,
-                    self._config,
-                    refused_message(
-                        _video_subject(video),
-                        refusal,
-                        newly_queued=added is not None,
-                    ),
-                )
+                if added is not None:
+                    self._note(queue_failure(added, refusal_reason(refusal)))
                 return None
             case RetryPending(step=step, error=error):
-                # Covers both a failed doc listing and a failed upload — previously
-                # only upload failures counted toward the stuck-video alert; a
-                # transient listing failure silently retried unnoticed. Folding both
-                # into the same retry-classification closes that gap.
+                # Covers both a failed doc listing and a failed upload.
                 logger.warning(
                     "Upload attempt failed for %s while %s: %s; will retry",
                     file_name,
                     step,
                     error,
                 )
-                attempts = video.upload_attempts + 1
-                if attempts % MAX_UPLOAD_ATTEMPTS == 0:
-                    await notify(
-                        self._app,
-                        self._config,
-                        f"🛑 Stuck after {attempts} attempts — the upload to "
-                        f"{bold(project_name)} keeps failing.\n{_video_subject(video)}\n\n"
-                        "It stays queued and keeps retrying; check the logs if it "
-                        "doesn't clear.",
-                    )
-                self._reported.discard(_listed(video), FailureReason.PROCESSING_CRASHED)
-                return replace(video, upload_attempts=attempts)
+                self._note_failure(video, WaitReason.UPLOAD_FAILING)
+                return replace(video, upload_attempts=video.upload_attempts + 1)
 
     def _use_channels(self, synced: SyncedChannels) -> None:
         self._channels = synced.channels
@@ -829,7 +832,7 @@ class TranscriptPoller:
         self,
         problem: CheckProblem,
         text: str,
-        details: RefusedList | None = None,
+        details: str = "",
     ) -> None:
         await report_check_problem(self._app, self._config, self._reported, problem, text, details)
 
@@ -864,7 +867,10 @@ class TranscriptPoller:
             self._reported.discard_check_problem(CheckProblem.CHECK_FAILED)
         if self._refused_list is not None:
             text = _refused_list_message(self._refused_list, rows_left_out=self._rows_left_out)
-            await self._report_check_problem(CheckProblem.LIST_REFUSED, text, self._refused_list)
+            # The message is different after a restart, which leaves the bad rows out.
+            details = fingerprint(repr((self._refused_list, self._rows_left_out)))
+            await self._report_check_problem(CheckProblem.LIST_REFUSED, text, details)
+        self._reported.save()
 
     async def _tick(self) -> None:
         # 0. Re-read the watch list so channels added since the last tick (via
@@ -875,6 +881,7 @@ class TranscriptPoller:
             self._state,
             self._config.transcript.proxy,
             self._channels,
+            self._reported,
         )
         self._use_channels(synced)
 
@@ -899,13 +906,16 @@ class TranscriptPoller:
                     ch.handle,
                     exc_info=True,
                 )
+                self._reported.feed_fails(ch.handle, datetime.now(UTC))
                 continue
+            self._reported.feed_works(ch.handle)
             for video in videos:
                 if video.video_id not in self._state.seen:
                     self._state.seen.add(video.video_id)
                     self._state.pending.append(video)
                     logger.info("Detected new video %s (%s)", video.video_id, video.channel_name)
         self._state.save()
+        await self._report_feeds()
 
         # 2. Resolve each distinct configured project setting once per tick (cached on
         # the client), then map each channel to its resolved project. A channel with no
@@ -919,8 +929,9 @@ class TranscriptPoller:
         # it's the fallback for a pending video whose channel is no longer configured.
         settings = set(channel_project_setting.values()) | {self._default_project}
         now = datetime.now(UTC)
+        self._reported.keep_only(ListName.POLLER, {v.listed for v in self._state.pending})
         due = [v for v in self._state.pending if self._is_due(v, now, channel_project_setting)]
-        refusal = await look_before_fetching(
+        look = await look_before_fetching(
             self._app,
             self._config,
             self._client,
@@ -928,23 +939,26 @@ class TranscriptPoller:
             is_anything_due=bool(due),
         )
         projects: dict[str, Project | None] = {}
-        if refusal is None and due:  # only a due video needs its project
+        if look.refusal is None and due:  # only a due video needs its project
             try:
                 projects = await self._resolve_projects(settings)
             except AuthError as e:
-                refusal = await report_refused_listing(
+                look = await listing_refused(
                     self._app,
                     self._config,
                     self._client,
                     self._reported,
                     e,
                 )
-        if refusal is not None:
-            # One of these can be a stream that airs meanwhile, and nobody is looking. Its wait
-            # for captions can't run out before the bot has been able to ask for them. After a
-            # restart it isn't known which ones are streams, so this goes for all.
-            self._captions_wait_from |= {video.video_id: now for video in due}
+        if look.refusal is not None:
+            if look.refusal is not Refusal.TOKEN:
+                for video in due:
+                    self._note_failure(video, LISTING_REFUSALS[look.refusal])
+                await self._report_failures()
             return
+        for setting, project in projects.items():
+            if project is not None:
+                self._reported.project_found(fingerprint(setting))
 
         # 3. Process every pending video whose publish time is at least UPLOAD_DELAY
         # ago. Persist after each video so a crash/exception mid-batch can't discard
@@ -976,7 +990,15 @@ class TranscriptPoller:
                 project = projects.get(setting)
                 if project is None:
                     # Misconfigured project name (typo, wrong org) — leave it pending,
-                    # don't drop it; _resolve_project already logged the error.
+                    # don't drop it; _resolve_project already logged the error. An old list
+                    # can't tell whether the project exists.
+                    if look.fresh_projects is not None:
+                        self._note_failure(
+                            video,
+                            WaitReason.PROJECT_GONE,
+                            _gone_project_text(setting),
+                            about=fingerprint(setting),
+                        )
                     settled.append(video)
                     continue
                 result = await self._process_video(project, video, now)
@@ -984,19 +1006,17 @@ class TranscriptPoller:
                 raise  # fatal: see _check()
             except Exception:
                 logger.exception("Could not process %s; will retry", video.video_id)
-                reason = FailureReason.PROCESSING_CRASHED
-                self._note_failure(video, reason, EXPLANATIONS[reason])
+                self._note_failure(video, FailureReason.PROCESSING_CRASHED)
                 result = video
             if isinstance(result, PendingVideo):
                 settled.append(result)
             else:
-                self._reported.forget(_listed(video))
-                self._captions_wait_from.pop(video.video_id, None)
+                self._reported.forget(video.listed)
             self._state.pending = settled + original_pending[i + 1 :]
             self._state.save()
             if result is Refusal.TOKEN:
                 break  # the videos after this one are still in state.pending
-        await self._report_new_failures()
+        await self._report_failures()
 
     async def _resolve_projects(self, settings: set[str]) -> dict[str, Project | None]:
         """One _resolve_project call per distinct configured project setting, keyed by
@@ -1045,6 +1065,7 @@ async def run_poller(app: BotApp, config: Config) -> None:
         state,
         config.transcript.proxy,
         channels,
+        reported,
     )
     if not synced.channels:
         # Not fatal any more: every tick re-reads the file, so a watch list that is
@@ -1063,6 +1084,7 @@ async def run_poller(app: BotApp, config: Config) -> None:
         state,
         default_project,
         reported,
+        blocked_list=app.bot_data["pending_transcripts"],
         wake_up=wake_ups.poller,
         rows_left_out=bool(bad_rows),
     )

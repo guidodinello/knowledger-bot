@@ -1,13 +1,13 @@
 from collections import defaultdict
-from collections.abc import Awaitable, Callable, Hashable
-from dataclasses import dataclass, field
-from enum import Enum, auto
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from logger import get_logger
 from telegram import Bot
 
 from .config import Config
+from .reported import CheckProblem, ListedVideo, ReportedFailures
 from .telegram_format import (
     NO_PREVIEW,
     PARSE_MODE,
@@ -17,7 +17,8 @@ from .telegram_format import (
     esc,
     fmt_days,
 )
-from .transcript import SETUP_REASONS, UNPLAYABLE_GIVE_UP_AFTER, FailureReason
+from .transcript import SETUP_REASONS
+from .waiting import EXPLANATIONS, RULES, Reason, Scope, Verdict, parse_date
 
 if TYPE_CHECKING:
     from .bot import BotApp
@@ -88,132 +89,70 @@ async def notify_chat(app: BotApp, chat_id: int, text: str) -> bool:
     return True
 
 
-@dataclass(frozen=True, slots=True)
-class ListedVideo:
-    """A video in one retry list. The same video can wait in the poller's list and in the
-    blocked list of several projects, and each of those is reported on its own."""
-
-    list_name: str
-    video_id: str
-
-
-class CheckProblem(Enum):
-    """A problem that belongs to no video."""
-
-    LIST_REFUSED = auto()  # channels.json, or some of its rows, can't be used
-    CHECK_FAILED = auto()  # the poller's check stopped halfway
-    TOKEN_DEAD = auto()
-    CLAUDE_REFUSED = auto()  # the project list was refused, and not because of the token
-
-
-@dataclass(slots=True)
-class ReportedFailures:
-    """What the user has already been told, so that a failure repeating at every check is
-    one message and not one per check. In memory only: after a restart, a problem that is
-    still there is reported once more.
-
-    One instance is shared by the three loops and the chat handlers. A setup problem
-    belongs to no video, so it is reported once for all of them."""
-
-    _marks: set[tuple[ListedVideo | None, FailureReason]] = field(default_factory=set)
-    # Apart from the marks above, because a fetch that works says nothing about these.
-    _check_problems: dict[CheckProblem, Hashable] = field(default_factory=dict)
-
-    def add_check_problem(self, problem: CheckProblem, details: Hashable = None) -> bool:
-        """Mark as reported. False if it already was with the same details."""
-        if problem in self._check_problems and self._check_problems[problem] == details:
-            return False
-        self._check_problems[problem] = details
-        return True
-
-    def has_check_problem(self, problem: CheckProblem) -> bool:
-        return problem in self._check_problems
-
-    def discard_check_problem(self, problem: CheckProblem) -> None:
-        """It's solved, or its message reached nobody."""
-        self._check_problems.pop(problem, None)
-
-    @staticmethod
-    def _mark_for(
-        video: ListedVideo,
-        reason: FailureReason,
-    ) -> tuple[ListedVideo | None, FailureReason]:
-        return (None if reason in SETUP_REASONS else video, reason)
-
-    def add(self, video: ListedVideo, reason: FailureReason) -> bool:
-        """Mark as reported. False if it already was, so there's nothing to send."""
-        mark = self._mark_for(video, reason)
-        if mark in self._marks:
-            return False
-        self._marks.add(mark)
-        return True
-
-    def discard(self, video: ListedVideo, reason: FailureReason) -> None:
-        self._marks.discard(self._mark_for(video, reason))
-
-    def setup_works(self) -> None:
-        """A fetch got as far as asking YouTube, whatever the answer was."""
-        self._marks = {mark for mark in self._marks if mark[1] not in SETUP_REASONS}
-
-    def fetch_works(self, video: ListedVideo) -> None:
-        """Keeps PROCESSING_CRASHED: when the step after the fetch crashes at every check,
-        the fetch works at every check."""
-        self.setup_works()
-        self._marks = {
-            mark
-            for mark in self._marks
-            if mark[0] != video or mark[1] is FailureReason.PROCESSING_CRASHED
-        }
-
-    def forget(self, video: ListedVideo) -> None:
-        """The video left its list."""
-        self._marks = {mark for mark in self._marks if mark[0] != video}
-
-
 async def report_check_problem(
     app: BotApp,
     config: Config,
     reported: ReportedFailures,
     problem: CheckProblem,
     text: str,
-    details: Hashable = None,
+    details: str = "",
 ) -> None:
     """One message until it's solved, or until its details change. A message that reached
     nobody is sent again at the next check.
 
     Marked before sending, so that loops that find the same problem together send it once."""
-    if reported.add_check_problem(problem, details) and not await notify(app, config, text):
+    if not reported.add_check_problem(problem, details):
+        return
+    if await notify(app, config, text):
+        reported.delivered({problem})
+    else:
         reported.discard_check_problem(problem)
 
 
 @dataclass(frozen=True, slots=True)
-class NewFailure:
-    """A failure marked in ReportedFailures whose message is still to be sent."""
+class Failure:
+    """One video that couldn't be saved in this check."""
 
     video: ListedVideo
     subject_line: str  # HTML, from telegram_format.subject()
-    reason: FailureReason
-    explanation: str  # plain text
+    saved_date: str  # when it joined its list, as the file has it
+    reason: Reason
+    explanation: str  # plain text with no final period
+    about: str = ""  # which project, for the reasons about one
+    chat_id: int | None = None  # who asked for it; None if it wasn't a chat
 
 
-def _videos_message(failures: list[NewFailure]) -> str:
-    by_explanation: dict[tuple[FailureReason, str], list[list[str]]] = defaultdict(list)
+def _waiting_time(failure: Failure, now: datetime) -> str:
+    """Only for the reasons that are reported late: for the others it says nothing useful. It
+    doesn't say how long the problem has lasted, which the date can't tell."""
+    since = parse_date(failure.saved_date)
+    if since is None:
+        return " — I can't read since when it waits"
+    return f" — waiting for {fmt_days(now - since)}" if RULES[failure.reason].warn_after else ""
+
+
+def _videos_message(failures: list[Failure], now: datetime) -> str:
+    by_explanation: dict[tuple[Reason, str], list[Failure]] = defaultdict(list)
     for failure in failures:
-        key = (failure.reason, failure.explanation)
-        by_explanation[key].append([f"• {failure.subject_line}"])
+        by_explanation[failure.reason, failure.explanation].append(failure)
     one = len(failures) == 1
     lines = [f"⚠️ I couldn't save {'this video' if one else 'these videos'}"]
-    for (reason, explanation), entries in by_explanation.items():
-        limit = (
-            f" I'll keep trying for up to {fmt_days(UNPLAYABLE_GIVE_UP_AFTER)}."
-            if reason is FailureReason.UNPLAYABLE
-            else ""
-        )
-        lines += ["", f"{esc(explanation)}.{limit}"]
+    has_no_limit = False
+    for (reason, explanation), group in by_explanation.items():
+        limit = RULES[reason].give_up_after
+        if limit is None or any(parse_date(f.saved_date) is None for f in group):
+            has_no_limit = True
+            keep_trying = ""
+        else:
+            keep_trying = f" I'll keep trying for up to {fmt_days(limit)}."
+        entries = [[f"• {f.subject_line}{_waiting_time(f, now)}"] for f in group]
+        lines += ["", f"{esc(explanation)}.{keep_trying}"]
         lines += cap_entries(entries, _MAX_VIDEOS_PER_EXPLANATION)
-    if any(reason is not FailureReason.UNPLAYABLE for reason, _ in by_explanation):
+    if has_no_limit:
         subject_and_verb = "It stays" if one else "They stay"
         lines += ["", f"{subject_and_verb} queued and I'll keep trying."]
+    if len(failures) > _MAX_VIDEOS_PER_EXPLANATION:
+        lines.append("See /inqueue for everything that waits.")
     return "\n".join(lines)
 
 
@@ -221,19 +160,43 @@ async def report_failures(
     app: BotApp,
     config: Config,
     reported: ReportedFailures,
-    failures: list[NewFailure],
-    send: Callable[[str], Awaitable[bool]],
+    failures: list[Failure],
 ) -> None:
-    """One message for all the videos that started failing in a check, through `send`. A
-    setup problem isn't about one chat's videos, so it goes to every user instead.
+    """Report the failures of a check that waited long enough and that the user doesn't know
+    about, in as few messages as possible. A message that reached nobody is sent again by the
+    next check.
 
-    A message that reached nobody is unmarked, so the next check reports it again."""
-    setup = [f for f in failures if f.reason in SETUP_REASONS]
-    videos = [f for f in failures if f.reason not in SETUP_REASONS]
-    for failure in setup:
-        text = f"⚠️ {esc(failure.explanation)}. Nothing is lost, and I'll carry on once it's fixed."
-        if not await notify(app, config, text):
-            reported.discard(failure.video, failure.reason)
-    if videos and not await send(cap_message(_videos_message(videos))):
-        for failure in videos:
-            reported.discard(failure.video, failure.reason)
+    A problem of one video goes to the chat that asked for it. The ones that several videos
+    share, whoever asked for them, go to every user."""
+    now = datetime.now(UTC)
+    new = [
+        f
+        for f in failures
+        if reported.verdict(f.video, f.reason, f.saved_date, now) is not Verdict.KEEP
+        and not reported.is_reported(f.reason, f.video, f.about)
+    ]
+    messages: list[tuple[list[Failure], str, int | None]] = []  # None: every user
+    # Broken settings are not about the videos that ran into them, so these aren't named.
+    for reason in dict.fromkeys(f.reason for f in new if f.reason in SETUP_REASONS):
+        text = f"⚠️ {esc(EXPLANATIONS[reason])}. Nothing is lost, and I'll carry on once it's fixed."
+        messages.append(([f for f in new if f.reason is reason], text, None))
+    by_chat: dict[int | None, list[Failure]] = defaultdict(list)
+    for failure in new:
+        if failure.reason not in SETUP_REASONS:
+            is_about_one = RULES[failure.reason].scope is Scope.VIDEO
+            by_chat[failure.chat_id if is_about_one else None].append(failure)
+    for chat_id, group in by_chat.items():
+        messages.append((group, cap_message(_videos_message(group, now)), chat_id))
+
+    # All of them before the first message goes out, because the other loops run meanwhile.
+    marked = [
+        ({m for f in group for m in reported.mark(f.reason, f.video, f.about)}, text, chat_id)
+        for group, text, chat_id in messages
+    ]
+    for marks, text, chat_id in marked:
+        if await (
+            notify(app, config, text) if chat_id is None else notify_chat(app, chat_id, text)
+        ):
+            reported.delivered(marks)
+        else:
+            reported.undelivered(marks)

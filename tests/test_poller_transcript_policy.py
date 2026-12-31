@@ -8,14 +8,18 @@ from telegram.ext import Application
 
 from knowledger.claude_client import ClaudeClient, Project
 from knowledger.config import ClaudeSettings, Config, LoggerConfig, TelegramSettings
-from knowledger.notify import ReportedFailures
-from knowledger.poller import GIVE_UP_AFTER, PendingVideo, PollerState, TranscriptPoller
+from knowledger.pending_transcripts import PendingTranscriptStore
+from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue
+from knowledger.reported import ReportedFailures
 from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
 
 # _process_video is handed the resolved project, not the raw setting — the whole point
 # of the resolution being done once per tick in _tick.
 _PROJECT: Project = {"uuid": "proj-id", "name": "Proj"}
+
+
+NO_CAPTIONS_WAIT = timedelta(days=3)
 
 
 def _config() -> Config:
@@ -46,7 +50,8 @@ def _poller(tmp_path, client=None, queue=None) -> TranscriptPoller:
         channels=[],
         state=PollerState(path=tmp_path / "state.json"),
         default_project="proj",
-        reported=ReportedFailures(),
+        reported=ReportedFailures(tmp_path / "reported.json"),
+        blocked_list=PendingTranscriptStore(path=tmp_path / "pending.json"),
         wake_up=asyncio.Event(),
     )
 
@@ -60,7 +65,7 @@ def notify():
 def test_transport_error_never_ages_into_give_up_even_past_the_window(tmp_path) -> None:
     """A transcript request that keeps getting blocked must stay retryable forever —
     it must never be reclassified as 'no captions' just because time has passed."""
-    old_enough = datetime.now(UTC) - GIVE_UP_AFTER - timedelta(hours=1)
+    old_enough = datetime.now(UTC) - NO_CAPTIONS_WAIT - timedelta(hours=1)
     video = _video(old_enough)
     poller = _poller(tmp_path)  # client unused: fetch fails before any client call
 
@@ -72,13 +77,16 @@ def test_transport_error_never_ages_into_give_up_even_past_the_window(tmp_path) 
 
 
 def test_unavailable_gives_up_after_window(tmp_path, notify: AsyncMock) -> None:
-    old_enough = datetime.now(UTC) - GIVE_UP_AFTER - timedelta(hours=1)
-    video = _video(old_enough)
+    now = datetime.now(UTC)
+    video = _video(now)
     poller = _poller(tmp_path)
 
     with patch("knowledger.poller.fetch_transcript", side_effect=TranscriptUnavailable("v")):
-        result = asyncio.run(poller._process_video(_PROJECT, video, datetime.now(UTC)))
+        first = asyncio.run(poller._process_video(_PROJECT, video, now))
+        later = now + NO_CAPTIONS_WAIT + timedelta(hours=1)
+        result = asyncio.run(poller._process_video(_PROJECT, video, later))
 
+    assert first == video
     assert result is None  # given up
     notify.assert_called_once()
     assert "Still no captions after" in notify.call_args.args[2]

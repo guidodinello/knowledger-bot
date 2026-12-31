@@ -2,7 +2,8 @@
 when a handler crashes."""
 
 import asyncio
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -26,11 +27,11 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.notify import ReportedFailures
 from knowledger.pending_transcripts import PendingTranscriptStore, drain_pending_transcripts
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue
 from knowledger.queue_processor import QueueProcessor
+from knowledger.reported import ReportedFailures
 from knowledger.transcript import (
     FailureReason,
     TranscriptError,
@@ -41,6 +42,7 @@ from knowledger.transcript import (
     TranscriptUnplayable,
 )
 from knowledger.youtube import VideoMetadata
+from tests.test_one_bad_video import Clock
 
 
 class FakeQuery:
@@ -94,7 +96,7 @@ class Chatting:
         self.query = FakeQuery(data)
         self.config = _config(tmp_path)
         self.store = PendingTranscriptStore(path=self.config.storage.pending_transcripts_file)
-        self.reported = ReportedFailures()
+        self.reported = ReportedFailures(self.config.storage.reported_file)
         self.queue = Queue(path=self.config.storage.queue_file)
         self.context = SimpleNamespace(
             bot_data={
@@ -139,7 +141,7 @@ class Chatting:
                 self.config,
                 cast(ClaudeClient, FakeClaudeClient()),
                 self.queue,
-                QueueProcessor(self.queue),
+                QueueProcessor(self.queue, self.reported, self.store),
                 self.store,
                 self.reported,
             ),
@@ -217,6 +219,53 @@ def test_retryable_failure_is_queued_explained_and_not_repeated(
     assert chatting.retry() == []
 
 
+@pytest.mark.parametrize("days", [0, 2, None], ids=["today", "two-days-ago", "unknown"])
+def test_recent_video_without_captions_is_tried_again(
+    chatting: Chatting,
+    fetch_fails,
+    days: int | None,
+) -> None:
+    """YouTube can take a day or more to add them. The date is often unknown, because YouTube
+    refuses it together with the transcript."""
+    published = None if days is None else f"{datetime.now(UTC) - timedelta(days=days):%Y-%m-%d}"
+    videos = chatting.context.user_data
+    videos["video_1"] = replace(videos["video_1"], upload_date=published)
+    fetch_fails(TranscriptUnavailable("v1"))
+
+    answer = chatting.ask()
+
+    assert "This video has no captions" in answer
+    assert "a day or more" in answer
+    assert "for up to 3 days" in answer
+    assert [e.video_id for e in chatting.store.load()] == ["v1"]
+    assert chatting.retry() == []
+
+
+def test_recent_video_that_is_gone_is_a_final_answer(chatting: Chatting, fetch_fails) -> None:
+    videos = chatting.context.user_data
+    videos["video_1"] = replace(videos["video_1"], upload_date=f"{datetime.now(UTC):%Y-%m-%d}")
+    fetch_fails(TranscriptUnavailable("v1", FailureReason.VIDEO_GONE))
+
+    assert "nothing to" in chatting.ask()
+    assert chatting.store.load() == []
+
+
+def test_request_that_stays_blocked_for_two_days_gets_its_warning(
+    chatting: Chatting,
+    fetch_fails,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The answer in the chat said that it's blocked, and not that it would last."""
+    fetch_fails(TranscriptTransportError("v1"))
+    chatting.ask()
+    assert chatting.retry() == []
+
+    Clock(monkeypatch).wait(days=2)
+
+    assert [chat_id for chat_id, _ in chatting.retry()] == [1, 2]
+    assert chatting.retry() == []
+
+
 def test_setup_problem_found_in_a_chat_is_still_announced_to_everyone(
     chatting: Chatting,
     fetch_fails,
@@ -252,7 +301,7 @@ def test_answer_in_one_chat_does_not_hide_the_failure_from_the_chat_that_is_wait
 ) -> None:
     fetch_fails(TranscriptTransportError("v1"))
     chatting.ask(chat_id=1)
-    fetch_fails(TranscriptUnplayable("v1", "This video is private"))
+    fetch_fails(TranscriptUnexpectedError("v1"))
     chatting.ask(chat_id=2)
 
     assert [chat_id for chat_id, _ in chatting.retry()] == [1]

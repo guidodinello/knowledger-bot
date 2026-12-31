@@ -1,7 +1,6 @@
 import http.cookiejar
 import warnings
 from dataclasses import dataclass
-from datetime import timedelta
 from enum import Enum, auto
 from pathlib import Path
 
@@ -30,9 +29,6 @@ logger = get_logger(__name__)
 
 # For each connection attempt and each silence while reading, not for the whole request.
 REQUEST_TIMEOUT_SECONDS = 20
-
-# How long the retry lists keep trying a TranscriptUnplayable video.
-UNPLAYABLE_GIVE_UP_AFTER = timedelta(days=14)
 
 # Tried after the video's original language, before falling back to any track at all.
 FALLBACK_LANGUAGES = ("en", "es")
@@ -118,7 +114,7 @@ class TranscriptTransportError(TranscriptError):
 class TranscriptUnplayable(TranscriptError):
     """YouTube won't play the video now. A scheduled stream will play later and a private
     or removed one may never, and only YouTube's wording tells them apart. So retry, but
-    give up after UNPLAYABLE_GIVE_UP_AFTER."""
+    not forever: see waiting.RULES."""
 
     def __init__(self, video_id: str, youtube_words: str | None) -> None:
         super().__init__(video_id, FailureReason.UNPLAYABLE)

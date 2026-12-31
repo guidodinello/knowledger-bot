@@ -7,17 +7,20 @@ Everybody else only adds entries, with Queue.enqueue()."""
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
+from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
 from .claude_access import report_dead_token
-from .claude_client import ClaudeClient
+from .claude_client import AuthError, ClaudeClient
 from .config import Config
-from .notify import ReportedFailures, notify, notify_chat
+from .notify import Failure, notify_chat, report_failures
 from .persistence import PersistenceError
 from .queue import Queue, QueueEntry
-from .telegram_format import cap_message, subject
+from .reported import ListName, ReportedFailures
+from .telegram_format import subject
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
@@ -28,13 +31,28 @@ from .upload_service import (
     UploadOutcome,
     Video,
 )
+from .waiting import EXPLANATIONS, RULES, Scope, WaitReason
 
 if TYPE_CHECKING:
     from .bot import BotApp
+    from .pending_transcripts import PendingTranscriptStore
 
 logger = get_logger(__name__)
 
-MAX_UPLOAD_ATTEMPTS = 5  # non-auth upload failures before alerting; also the re-alert cooldown
+# What the user can do about each of these. The others pass, or the message says it already.
+_ADVICE = {
+    WaitReason.PROJECT_GONE: (
+        ". To save it in another project, /drop it and send its link again. If a watched channel "
+        "uses that project, /unsubscribe from the channel and /subscribe to it again"
+    ),
+    WaitReason.PROJECT_REFUSED: ". If you no longer have access to it, /drop the video",
+}
+# Replaced by OVERWRITE_UNFINISHED, which can't wait as long as they can.
+_SLOW_REASONS = frozenset({WaitReason.CLAUDE_BLOCKED, WaitReason.UPLOAD_FAILING})
+# With one of these, the project list would be refused too.
+_SAY_NOTHING_OF_THE_PROJECT = frozenset(
+    {WaitReason.CLAUDE_BLOCKED, WaitReason.OVERWRITE_UNFINISHED},
+)
 
 
 @dataclass(slots=True)
@@ -46,8 +64,15 @@ class DrainResult:
 
 
 class QueueProcessor:
-    def __init__(self, queue: Queue) -> None:
+    def __init__(
+        self,
+        queue: Queue,
+        reported: ReportedFailures,
+        blocked_list: PendingTranscriptStore,
+    ) -> None:
         self._queue = queue
+        self._reported = reported
+        self._blocked_list = blocked_list
         # Held for one entry at a time and not for a whole run, so that the overwrite button
         # waits for one upload at most.
         self._lock = asyncio.Lock()
@@ -60,11 +85,15 @@ class QueueProcessor:
     ) -> DrainResult:
         """Try every queued entry once. Stop at the first sign of a dead token, or when two
         entries in a row are blocked on the way to claude.ai: one could be blocked for what
-        it contains, but two mean that the rest would be blocked too."""
+        it contains, but two mean that the rest would be blocked too.
+
+        Reports the entries that have been failing for too long, but not a dead token."""
         service = TranscriptUploadService(client, config.storage.data_dir)
         result = DrainResult()
         attempted: set[str] = set()
         last_was_blocked = False
+        failed: list[tuple[QueueEntry, WaitReason]] = []
+        self._reported.keep_only(ListName.QUEUE, {entry.listed for entry in self._queue.peek()})
 
         def claim_next() -> QueueEntry | None:
             return self._queue.claim(exclude=frozenset(attempted))
@@ -85,20 +114,63 @@ class QueueProcessor:
                     if entry.overwrite_doc_uuid is not None:
                         await _confirm(telegram_app, entry)
                 case DeferredForAuth(refusal=Refusal.TOKEN):
-                    result.failed_auth = 1 + self._count_not_in(attempted)
+                    rest = self._not_in(attempted)
+                    result.failed_auth = 1 + len(rest)
+                    # The message about the token says that nothing is lost. The old copy of an
+                    # overwrite may be.
+                    failed += [
+                        (e, WaitReason.OVERWRITE_UNFINISHED)
+                        for e in (entry, *rest)
+                        if e.overwrite_doc_uuid is not None
+                    ]
                     break
                 case DeferredForAuth() | RetryPending():
                     result.failed_other += 1
-                    await _alert_if_stuck(telegram_app, config, entry)
+                    failed.append((entry, _reason(outcome)))
             if is_blocked and last_was_blocked:
                 logger.warning("Two entries in a row were blocked; leaving the rest for later")
-                result.failed_other += self._count_not_in(attempted)
+                rest = self._not_in(attempted)
+                result.failed_other += len(rest)
+                failed += [(e, WaitReason.CLAUDE_BLOCKED) for e in rest]
                 break
             last_was_blocked = is_blocked
+        await self._report(telegram_app, config, client, failed)
         return result
 
-    def _count_not_in(self, attempted: set[str]) -> int:
-        return sum(e.id not in attempted for e in self._queue.peek())
+    def _not_in(self, attempted: set[str]) -> list[QueueEntry]:
+        return [e for e in self._queue.peek() if e.id not in attempted]
+
+    async def _report(
+        self,
+        telegram_app: BotApp,
+        config: Config,
+        client: ClaudeClient,
+        failed: list[tuple[QueueEntry, WaitReason]],
+    ) -> None:
+        """Note why each entry is still here, and tell the user about the new problems."""
+        if not failed:
+            self._reported.save()
+            return
+        # Whether claude.ai answers 403 or 404 for a project that is gone isn't known, so the
+        # project list decides. One request for all the entries, and only after a failure.
+        projects: set[str] | None = None
+        if any(reason not in _SAY_NOTHING_OF_THE_PROJECT for _, reason in failed):
+            projects = await _fresh_project_ids(client)
+            if projects is not None:
+                self._reported.listing_works()
+        now = datetime.now(UTC)
+        still_queued = {entry.id for entry in self._queue.peek()}
+        failures: list[Failure] = []
+        for entry, reason in failed:
+            if entry.id not in still_queued:
+                continue
+            if projects is not None and entry.project_id not in projects:
+                reason = WaitReason.PROJECT_GONE
+            failure = queue_failure(entry, reason)
+            self._reported.note(failure.video, failure.reason, now)
+            failures.append(failure)
+        await report_failures(telegram_app, config, self._reported, failures)
+        self._reported.save()
 
     async def process_now(
         self,
@@ -109,8 +181,8 @@ class QueueProcessor:
         project_id: str,
         video_id: str,
     ) -> UploadOutcome:
-        """Try one entry that was just queued. The caller tells the user how it went, except
-        when it's stuck. If it fails, it stays queued.
+        """Try one entry that was just queued. The caller tells the user how it went. If it
+        fails, it stays queued, and it's reported by the same rule as in drain().
 
         AlreadyExists also means that another run finished the entry first."""
 
@@ -125,10 +197,21 @@ class QueueProcessor:
         entry, outcome = tried
         match outcome:
             case DeferredForAuth(refusal=Refusal.PROJECT | Refusal.BLOCK) | RetryPending():
-                await _alert_if_stuck(telegram_app, config, entry)
+                await self._report(telegram_app, config, client, [(entry, _reason(outcome))])
             case _:
                 pass
         return outcome
+
+    async def drop(self, entry_id: str) -> QueueEntry | None:
+        """Remove an entry for good, with its transcript. None if it isn't there any more, which
+        includes the case where it was being uploaded and that has just worked."""
+        async with self._lock:
+            self._queue.recover_abandoned()
+            entry = self._queue.claim_by_id(entry_id)
+            if entry is not None:
+                self._queue.ack(entry.id)
+                self._reported.forget(entry.listed)
+            return entry
 
     async def _try_one(
         self,
@@ -138,8 +221,8 @@ class QueueProcessor:
         """Claim an entry, upload it, and finish or release it. None if there's nothing to
         claim.
 
-        A dead token isn't the entry's fault. Anything else that may be about this entry
-        alone counts as a failed attempt, so that it ends in a message.
+        A dead token isn't the entry's fault. Anything else counts as a failed attempt. Only the
+        previous version reads that count, but it needs it after going back.
 
         A PersistenceError propagates and can leave the entry claimed, as a crash does.
         Whoever runs next recovers it."""
@@ -154,6 +237,16 @@ class QueueProcessor:
             match outcome:
                 case Uploaded() | AlreadyExists():
                     self._queue.ack(entry.id)
+                    self._reported.forget(entry.listed)
+                    self._reported.upload_works(entry.project_id)
+                    # Nobody is told that a plain one was there already, so the blocked list has to.
+                    if isinstance(outcome, Uploaded) or entry.overwrite_doc_uuid is not None:
+                        # Without the video's lock: a drop holds it while it waits for this one.
+                        self._blocked_list.remove_plain(
+                            entry.project_id,
+                            entry.video_id,
+                            self._reported,
+                        )
                 case DeferredForAuth(refusal=Refusal.TOKEN):
                     self._queue.release(entry.id)
                 case DeferredForAuth(step=step, error=error) | RetryPending(step=step, error=error):
@@ -197,17 +290,47 @@ async def _confirm(telegram_app: BotApp, entry: QueueEntry) -> None:
     await notify_chat(telegram_app, entry.chat_id, text)
 
 
-async def _alert_if_stuck(telegram_app: BotApp, config: Config, entry: QueueEntry) -> None:
-    """Every MAX_UPLOAD_ATTEMPTS failed attempts, so a genuinely broken entry doesn't fail
-    invisibly forever. `entry` is as it was before this attempt."""
-    attempts = entry.upload_attempts + 1
-    if attempts % MAX_UPLOAD_ATTEMPTS != 0:
-        return
-    text = (
-        f"🛑 Stuck after {attempts} attempts — the upload keeps failing.\n{_subject(entry)}\n\n"
-        "It stays queued and keeps retrying; check the logs if it doesn't clear."
+def _reason(outcome: DeferredForAuth | RetryPending) -> WaitReason:
+    match outcome:
+        case DeferredForAuth(refusal=refusal):
+            return refusal_reason(refusal)
+        case RetryPending():
+            return WaitReason.UPLOAD_FAILING
+
+
+def refusal_reason(refusal: Refusal) -> WaitReason:
+    """For the upload of one video. A dead token isn't a reason of its own: it's reported once
+    for everything."""
+    return WaitReason.PROJECT_REFUSED if refusal is Refusal.PROJECT else WaitReason.CLAUDE_BLOCKED
+
+
+def queue_failure(entry: QueueEntry, reason: WaitReason) -> Failure:
+    explanation = EXPLANATIONS[reason] + _ADVICE.get(reason, "")
+    if entry.overwrite_doc_uuid is not None:
+        explanation += (
+            ". The old copy it replaces may already be deleted, so the project may have no copy "
+            "of it"
+        )
+        if reason in _SLOW_REASONS:
+            reason = WaitReason.OVERWRITE_UNFINISHED
+    return Failure(
+        entry.listed,
+        _subject(entry),
+        entry.queued_at,
+        reason,
+        explanation,
+        about=entry.project_id if RULES[reason].scope is Scope.PROJECT else "",
     )
-    await notify(telegram_app, config, cap_message(text))
+
+
+async def _fresh_project_ids(client: ClaudeClient) -> set[str] | None:
+    """None if claude.ai doesn't say."""
+    try:
+        projects = await asyncio.to_thread(client.fetch_projects)
+    except AuthError, RequestException:
+        logger.warning("Could not check whether a project still exists", exc_info=True)
+        return None
+    return {project["uuid"] for project in projects}
 
 
 async def check_queue(

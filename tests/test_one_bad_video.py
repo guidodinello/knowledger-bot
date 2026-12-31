@@ -27,7 +27,6 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.notify import ReportedFailures
 from knowledger.pending_transcripts import (
     PendingTranscript,
     PendingTranscriptStore,
@@ -37,6 +36,7 @@ from knowledger.persistence import PersistenceError
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue, build_auth_fallback_entry
 from knowledger.queue_processor import QueueProcessor, check_queue
+from knowledger.reported import ReportedFailures
 from knowledger.transcript import (
     FailureReason,
     TranscriptSetupError,
@@ -65,7 +65,8 @@ class Clock:
             def now(cls, tz: tzinfo | None = None) -> datetime:  # type: ignore[override]
                 return datetime.now(tz) + clock.ahead
 
-        monkeypatch.setattr("knowledger.poller.datetime", Now)
+        for module in ("bot", "notify", "pending_transcripts", "poller", "queue_processor"):
+            monkeypatch.setattr(f"knowledger.{module}.datetime", Now)
 
     def wait(self, **kwargs: float) -> None:
         self.ahead += timedelta(**kwargs)
@@ -103,6 +104,11 @@ class FakeClaudeClient:
         self.refuses_with: AuthError | None = None  # what every project answers
         self.listing_fails_with: Exception | None = None
         self.looks = 0  # requests for the project list
+        self.projects = [
+            {"uuid": "p", "name": "Proj"},
+            {"uuid": "p1", "name": "One"},
+            {"uuid": "p2", "name": "Two"},
+        ]
 
     @property
     def current_token_was_refused(self) -> bool:
@@ -110,7 +116,7 @@ class FakeClaudeClient:
 
     def list_projects(self) -> list[dict]:
         # Answers with a dead token too: a running bot has the list cached.
-        return [{"uuid": "p", "name": "Proj"}]
+        return self.projects
 
     def fetch_projects(self) -> list[dict]:
         self.looks += 1
@@ -147,16 +153,27 @@ class FakeClaudeClient:
 @dataclass(slots=True)
 class World:
     tmp_path: Path
+    clock: Clock
     app: FakeApp = field(default_factory=FakeApp)
     client: FakeClaudeClient = field(default_factory=FakeClaudeClient)
-    reported: ReportedFailures = field(default_factory=ReportedFailures)
+    reported: ReportedFailures = field(init=False)
     # What fetching each video raises; a video that isn't here has a transcript.
     errors: dict[str, Exception] = field(default_factory=dict)
     fetched: list[str] = field(default_factory=list)  # each request to YouTube
-    processor: QueueProcessor = field(init=False)  # one for every loop, as in the bot
+    # One of each for every loop, as in the bot.
+    processor: QueueProcessor = field(init=False)
+    blocked_list: PendingTranscriptStore = field(init=False)
 
     def __post_init__(self) -> None:
-        self.processor = QueueProcessor(self.queue)
+        self.restart()
+
+    def restart(self) -> None:
+        """What a new process finds: only the files."""
+        self.reported = ReportedFailures.load(self.config.storage.reported_file)
+        self.blocked_list = PendingTranscriptStore(
+            path=self.config.storage.pending_transcripts_file,
+        )
+        self.processor = QueueProcessor(self.queue, self.reported, self.blocked_list)
 
     @property
     def config(self) -> Config:
@@ -182,7 +199,7 @@ class World:
 class PollerLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.state = PollerState(path=world.config.storage.poller_state_file)
+        self.state = PollerState.load(world.config.storage.poller_state_file)
         self.poller = TranscriptPoller(
             app=cast(Application, world.app),
             config=world.config,
@@ -192,6 +209,7 @@ class PollerLoop:
             state=self.state,
             default_project="Proj",
             reported=world.reported,
+            blocked_list=world.blocked_list,
             wake_up=asyncio.Event(),
         )
 
@@ -208,6 +226,7 @@ class PollerLoop:
             )
             for v in video_ids
         ]
+        self.state.save()  # or a restart before the first check would find nothing
 
     def set_waiting_since(self, when: str) -> None:
         self.state.pending = [replace(v, first_seen=when) for v in self.state.pending]
@@ -227,7 +246,7 @@ class PollerLoop:
 class BlockedListLoop:
     def __init__(self, world: World) -> None:
         self.world = world
-        self.store = PendingTranscriptStore(path=world.config.storage.pending_transcripts_file)
+        self.store = world.blocked_list
 
     def put(
         self,
@@ -320,8 +339,8 @@ Loop = PollerLoop | BlockedListLoop
 
 
 @pytest.fixture
-def world(tmp_path: Path):
-    world = World(tmp_path)
+def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    world = World(tmp_path, Clock(monkeypatch))
     with (
         patch("knowledger.poller.fetch_transcript", world.fetch),
         patch("knowledger.pending_transcripts.fetch_transcript", world.fetch),
@@ -453,33 +472,47 @@ def test_bad_cookies_file_is_one_message_and_loses_nothing(world: World, loop: L
 
 
 REFUSALS = [
-    pytest.param(ForbiddenError("no"), "claude.ai refused this project", id="project"),
+    pytest.param(
+        ForbiddenError("no"),
+        "claude.ai refused this project",
+        timedelta(0),
+        id="project",
+    ),
     pytest.param(
         CloudflareChallengeError("no", status_code=403),
         "Something blocked the way to claude.ai",
+        timedelta(days=2),
         id="block",
     ),
 ]
 
 
-@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+@pytest.mark.parametrize(("refusal", "reason", "said_after"), REFUSALS)
 def test_refusal_that_is_not_about_the_token_does_not_ask_for_one(
     world: World,
     loop: Loop,
     refusal: AuthError,
     reason: str,
+    said_after: timedelta,
 ) -> None:
     loop.put("v")
     world.client.refuses_with = refusal
 
     loop.check()
 
+    queue = QueueLoop(world)
+    assert queue.waiting == ["v"]
+    assert len(world.app.bot.texts) == (0 if said_after else 1)
+
+    world.clock.ahead += said_after
+    queue.check()
+    queue.check()
+
     [text] = world.app.bot.texts
     assert reason in text
     assert "Title v" in text
-    assert "The transcript is queued" in text
+    assert "It stays queued and I'll keep trying." in text
     assert "token" not in text
-    assert QueueLoop(world).waiting == ["v"]
 
 
 def test_persistence_error_is_still_fatal(world: World, loop: Loop) -> None:
@@ -492,19 +525,26 @@ def test_persistence_error_is_still_fatal(world: World, loop: Loop) -> None:
     assert world.client.saved == []
 
 
-def test_temporary_block_stays_quiet_however_long_it_lasts(world: World, loop: Loop) -> None:
+def test_blocked_video_is_never_given_up_on(world: World, loop: Loop) -> None:
+    """A block must not be mistaken for a video without captions."""
     loop.put("v", waiting_since=_ago(days=90))
     world.errors["v"] = TranscriptTransportError("v")
 
-    loop.check()
+    for _ in range(3):
+        loop.check()
+        world.clock.wait(days=30)
 
     assert loop.waiting == ["v"]
-    assert world.app.bot.sent == []
+    [text] = world.app.bot.texts
+    assert "YouTube blocked the transcript request" in text
+    assert "I'll keep trying" in text
 
 
 def test_video_that_no_longer_exists_leaves_with_a_message(world: World, loop: Loop) -> None:
-    loop.put("gone", waiting_since=_ago(days=4))
+    loop.put("gone")
     world.errors["gone"] = TranscriptUnavailable("gone", FailureReason.VIDEO_GONE)
+    loop.check()
+    world.clock.wait(days=3)
 
     loop.check()
 
@@ -561,7 +601,7 @@ def test_many_failures_still_fit_with_their_closing_line(world: World, loop: Loo
 
     text = world.app.bot.texts[0]
     assert "+55 more" in text
-    assert text.endswith("I'll keep trying.")
+    assert text.endswith("I'll keep trying.\nSee /inqueue for everything that waits.")
 
 
 def test_video_whose_upload_failed_is_saved_once_uploads_work(world: World, loop: Loop) -> None:
@@ -633,18 +673,6 @@ def test_unreadable_publish_date_does_not_stop_the_others(
 
 
 # --- The blocked list ----------------------------------------------------------------
-
-
-def test_unplayable_request_is_reported_at_the_first_failure(
-    world: World,
-    blocked_list: BlockedListLoop,
-) -> None:
-    blocked_list.put("private", waiting_since=_ago(minutes=5))
-    world.errors["private"] = TranscriptUnplayable("private", PRIVATE)
-
-    blocked_list.check()
-
-    assert len(world.app.bot.sent) == 1
 
 
 @pytest.mark.parametrize("queued_at", ["now", ""])
@@ -731,23 +759,31 @@ def test_blocked_overwrite_is_confirmed_once(world: World, blocked_list: Blocked
     assert "Saved — the transcript came through" in text
 
 
-@pytest.mark.parametrize(("refusal", "reason"), REFUSALS)
+@pytest.mark.parametrize(("refusal", "reason", "said_after"), REFUSALS)
 def test_blocked_overwrite_that_is_refused_says_why(
     world: World,
     blocked_list: BlockedListLoop,
     refusal: AuthError,
     reason: str,
+    said_after: timedelta,
 ) -> None:
     blocked_list.put("v", overwrite_doc_uuid="old copy")
     world.client.refuses_with = refusal
 
     blocked_list.check()
 
-    [text] = world.app.bot.texts
-    assert reason in text
-    assert "token" not in text
     [entry] = world.queue.peek()
     assert (entry.overwrite_doc_uuid, entry.upload_attempts) == ("old copy", 1)
+
+    if said_after:  # sooner than for a new video, which has nothing to lose
+        assert world.app.bot.texts == []
+        world.clock.wait(hours=6)
+        QueueLoop(world).check()
+
+    [text] = world.app.bot.texts
+    assert reason in text
+    assert "may have no copy" in text
+    assert "token" not in text
 
 
 @pytest.mark.parametrize(
@@ -876,13 +912,19 @@ def test_poller_does_not_cancel_an_overwrite_that_is_waiting(
     assert queue.waiting == ["v"]
 
 
-def test_upload_that_keeps_failing_ends_in_a_message(world: World, poller: PollerLoop) -> None:
-    poller.put("v")
+def test_upload_that_keeps_failing_ends_in_one_message(world: World, loop: Loop) -> None:
+    """However many checks fail before that: what counts is the time."""
+    loop.put("v", waiting_since=_ago(days=1))
     world.client.uploads_fail = True
 
-    for _ in range(30):  # more than enough; how many it takes isn't this test's business
-        poller.check()
+    for _ in range(30):
+        loop.check()
+    assert world.app.bot.texts == []
 
-    stuck = [text for text in world.app.bot.texts if "keeps failing" in text]
-    assert stuck
-    assert "Title v" in stuck[0]
+    world.clock.wait(hours=24)
+    loop.check()
+    loop.check()
+
+    [text] = world.app.bot.texts
+    assert "The upload to claude.ai keeps failing" in text
+    assert "Title v" in text

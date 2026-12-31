@@ -8,6 +8,7 @@ import threading
 from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 
@@ -29,7 +30,6 @@ from knowledger.transcript import (
 )
 from tests.test_one_bad_video import (
     BlockedListLoop,
-    Clock,
     Loop,
     PollerLoop,
     QueueLoop,
@@ -43,8 +43,13 @@ from tests.test_one_bad_video import world as world
 
 BLOCK = CloudflareChallengeError("no", status_code=403)
 LISTING_REFUSALS = [
-    pytest.param(BLOCK, "Something blocked the way to claude.ai", id="block"),
-    pytest.param(ForbiddenError("no"), "claude.ai refused", id="refused"),
+    pytest.param(
+        BLOCK,
+        "Something blocked the way to claude.ai",
+        timedelta(days=2),
+        id="block",
+    ),
+    pytest.param(ForbiddenError("no"), "claude.ai refused", timedelta(0), id="refused"),
 ]
 
 
@@ -201,9 +206,9 @@ def test_token_that_is_replaced_during_an_upload_is_not_reported_as_dead(
 
 
 @pytest.mark.parametrize(
-    ("refusal", "reason"),
+    ("refusal", "reason", "said_after"),
     [
-        pytest.param(AuthError("expired"), "session token has expired", id="dead"),
+        pytest.param(AuthError("expired"), "session token has expired", timedelta(0), id="dead"),
         *LISTING_REFUSALS,
     ],
 )
@@ -213,6 +218,7 @@ def test_refusal_right_after_the_look_is_reported_like_one_during_it(
     monkeypatch: pytest.MonkeyPatch,
     refusal: AuthError,
     reason: str,
+    said_after: timedelta,
 ) -> None:
     """/refresh can empty the cached project list at any moment, so the poller asks again."""
     poller.put("v")
@@ -225,6 +231,10 @@ def test_refusal_right_after_the_look_is_reported_like_one_during_it(
     monkeypatch.setattr(world.client, "list_projects", list_projects)
 
     asyncio.run(poller.poller._check())
+    if said_after:
+        assert world.app.bot.texts == []
+        world.clock.ahead += said_after
+        asyncio.run(poller.poller._check())
 
     [text] = world.app.bot.texts
     assert reason in text
@@ -239,34 +249,33 @@ def test_refusal_right_after_the_look_is_reported_like_one_during_it(
 @pytest.mark.parametrize("refusal", [AuthError("expired"), BLOCK], ids=["dead", "block"])
 def test_stream_that_airs_during_a_long_outage_still_gets_time_for_its_captions(
     world: World,
-    poller: PollerLoop,
-    monkeypatch: pytest.MonkeyPatch,
+    loop: Loop,
     refusal: AuthError,
     restarts: bool,
 ) -> None:
     """Nothing is fetched meanwhile, so nobody sees that it still can't be played."""
-    clock = Clock(monkeypatch)
-    poller.put("live", waiting_since=_ago(days=6))
+    clock = world.clock
+    loop.put("live", waiting_since=_ago(days=6))
     world.errors["live"] = TranscriptUnplayable("live", "This live event will begin in 3 days.")
-    poller.check()
+    loop.check()
     world.client.listing_fails_with = refusal
     if restarts:
-        pending = poller.state.pending
-        poller = PollerLoop(world)
-        poller.state.pending = pending
+        world.reported.save()
+        world.restart()
+        loop = type(loop)(world)
     for _ in range(4):
         clock.wait(hours=24)
-        poller.check()
+        loop.check()
     world.client.listing_fails_with = None
     world.errors["live"] = TranscriptUnavailable("live")
 
     clock.wait(hours=1)
-    poller.check()
-    assert poller.waiting == ["live"]
+    loop.check()
+    assert loop.waiting == ["live"]
 
     clock.wait(hours=72)
-    poller.check()
-    assert poller.waiting == []
+    loop.check()
+    assert loop.waiting == []
     assert "Still no captions after 3 days" in world.app.bot.texts[-1]
 
 
@@ -330,16 +339,20 @@ def test_claude_unreachable_right_after_a_restart_is_asked_once_and_nothing_is_f
 # --- A block isn't a dead token ------------------------------------------------------
 
 
-@pytest.mark.parametrize(("refusal", "reason"), LISTING_REFUSALS)
+@pytest.mark.parametrize(("refusal", "reason", "said_after"), LISTING_REFUSALS)
 def test_refused_project_list_fetches_nothing_and_does_not_blame_the_token(
     world: World,
     loop: Loop,
     refusal: AuthError,
     reason: str,
+    said_after: timedelta,
 ) -> None:
     loop.put("v")
     world.client.listing_fails_with = refusal
 
+    loop.check()
+    assert len(world.app.bot.texts) == (0 if said_after else 1)
+    world.clock.ahead += said_after
     for _ in range(3):
         loop.check()
 

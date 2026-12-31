@@ -18,15 +18,15 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.notify import ReportedFailures
+from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import (
-    MAX_UPLOAD_ATTEMPTS,
     DrainResult,
     QueueProcessor,
     run_queue_processor,
 )
+from knowledger.reported import ReportedFailures
 
 
 class FakeBot:
@@ -58,6 +58,9 @@ class FakeClaudeClient:
         self.fail_list_times = 0
         self.fail_list_auth_times = 0
         self.crash_upload_times = 0
+
+    def fetch_projects(self):
+        return [{"uuid": "p", "name": "Proj"}]
 
     def list_docs(self, project_id):
         if self.fail_list_auth_times > 0:
@@ -97,8 +100,16 @@ async def _drain(
     The fakes are cast to the real types drain expects: they satisfy the subset of the
     interface it actually uses (bot.send_message / list_docs / upload_content / delete_doc),
     but aren't nominal subclasses of Application / ClaudeClient."""
-    proc = processor if processor is not None else QueueProcessor(queue)
+    proc = processor if processor is not None else _processor(config.storage.data_dir, queue)
     return await proc.drain(cast(Application, app), config, cast(ClaudeClient, client))
+
+
+def _processor(data_dir: Path, queue: Queue) -> QueueProcessor:
+    return QueueProcessor(
+        queue,
+        ReportedFailures.load(data_dir / "reported.json"),
+        PendingTranscriptStore(path=data_dir / "pending_transcripts.json"),
+    )
 
 
 def _config(data_dir: Path) -> Config:
@@ -192,43 +203,6 @@ def test_dead_token_while_listing_keeps_the_entry_until_the_token_works(tmp_path
     assert [d["file_name"] for d in client.docs.get("p", [])] == ["f1"]
 
 
-def test_alert_fires_once_at_threshold_then_recovers(tmp_path: Path) -> None:
-    queue = Queue(path=tmp_path / "q.json")
-    queue.enqueue(_entry("v3", "f3"))
-    client = FakeClaudeClient()
-    client.fail_upload_times = MAX_UPLOAD_ATTEMPTS
-    app = FakeTelegramApp()
-    config = _config(tmp_path)
-
-    for _ in range(MAX_UPLOAD_ATTEMPTS):
-        asyncio.run(_drain(app, config, client, queue))
-    assert len(app.bot.sent) == 1
-    assert f"Stuck after {MAX_UPLOAD_ATTEMPTS} attempts" in app.bot.sent[0][1]
-
-    result = asyncio.run(_drain(app, config, client, queue))
-    assert result.uploaded == 1
-
-
-def test_stuck_alert_survives_a_video_title_containing_braces(tmp_path: Path) -> None:
-    """The alert used to be built as a template string with a literal `{attempts}`
-    placeholder that `_release_with_alert` then `.format()`ed. Because the video title
-    was interpolated into that template first, any title containing a brace raised
-    KeyError/IndexError inside format() — losing the very alert meant to surface a
-    permanently stuck entry."""
-    queue = Queue(path=tmp_path / "q.json")
-    queue.enqueue(_entry("v4", "f4", video_title="Ranking every {city} in 2026 {}"))
-    client = FakeClaudeClient()
-    client.fail_upload_times = MAX_UPLOAD_ATTEMPTS
-    app = FakeTelegramApp()
-    config = _config(tmp_path)
-
-    for _ in range(MAX_UPLOAD_ATTEMPTS):
-        asyncio.run(_drain(app, config, client, queue))
-
-    assert len(app.bot.sent) == 1
-    assert "Ranking every {city} in 2026 {}" in app.bot.sent[0][1]
-
-
 def test_overwrite_deletes_old_doc_then_uploads(tmp_path: Path) -> None:
     queue = Queue(path=tmp_path / "q.json")
     client = FakeClaudeClient()
@@ -305,7 +279,7 @@ def test_two_concurrent_drains_upload_an_entry_once(tmp_path: Path) -> None:
     queue.enqueue(_entry("v8", "f8"))
     client = FakeClaudeClient()
     app = FakeTelegramApp()
-    processor = QueueProcessor(queue)
+    processor = _processor(tmp_path, queue)
 
     async def _run_both() -> tuple:
         return await asyncio.gather(
@@ -423,7 +397,7 @@ async def _run_timer_until(
     app.bot_data = {
         "queue_processor": processor,
         "claude_client": client,
-        "reported_failures": ReportedFailures(),
+        "reported_failures": ReportedFailures(tmp_path / "reported.json"),
     }
     config = replace(_config(tmp_path), poller=PollerSettings(poll_interval=0))
     timer = asyncio.create_task(run_queue_processor(cast(Application, app), config))
@@ -457,9 +431,12 @@ def test_timer_keeps_going_after_a_failed_upload_and_a_failed_run(tmp_path: Path
     client = FakeClaudeClient()
     client.fail_upload_times = 1
 
-    asyncio.run(
-        _run_timer_until(lambda: queue.peek() == [], tmp_path, client, CrashesOnce(queue)),
+    processor = CrashesOnce(
+        queue,
+        ReportedFailures(tmp_path / "reported.json"),
+        PendingTranscriptStore(path=tmp_path / "pending_transcripts.json"),
     )
+    asyncio.run(_run_timer_until(lambda: queue.peek() == [], tmp_path, client, processor))
 
     assert [d["file_name"] for d in client.docs["p"]] == ["f1"]
 
@@ -470,7 +447,9 @@ def test_timer_stops_the_bot_when_the_queue_file_cannot_be_used(tmp_path: Path) 
 
     with pytest.raises(CorruptDataError):
         asyncio.run(
-            _run_timer_until(lambda: False, tmp_path, FakeClaudeClient(), QueueProcessor(queue)),
+            _run_timer_until(
+                lambda: False, tmp_path, FakeClaudeClient(), _processor(tmp_path, queue)
+            ),
         )
 
 
@@ -516,7 +495,7 @@ def test_entry_that_could_not_be_finished_is_finished_by_the_next_run(
     queue.enqueue(_entry("v1", "f1"))
     client = FakeClaudeClient()
     app = FakeTelegramApp()
-    processor = QueueProcessor(queue)
+    processor = _processor(tmp_path, queue)
     with monkeypatch.context() as disk:
         disk.setattr(Queue, "ack", _full_disk)
         with pytest.raises(PersistenceIOError):

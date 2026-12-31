@@ -8,6 +8,7 @@ faked at the HTTP level. Only the calls to YouTube are replaced. A video counts 
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -32,10 +33,22 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.pending_transcripts import (
+    PendingTranscript,
+    PendingTranscriptStore,
+    drain_pending_transcripts,
+)
 from knowledger.persistence import PersistenceIOError
+from knowledger.poller import Channel, PendingVideo, PollerState, run_poller, save_channels
 from knowledger.queue import Queue, QueueEntry
-from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
 from knowledger.subscriptions import ResolvedChannel
+from knowledger.transcript import (
+    TranscriptError,
+    TranscriptUnavailable,
+    TranscriptUnexpectedError,
+    TranscriptUnplayable,
+)
+from knowledger.waiting import WaitReason
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 
@@ -146,6 +159,12 @@ class Chat:
 
     def tap(self, label: str) -> str:
         """Tap the newest button called `label`, and return how its message reads in the end."""
+        message_id, update = self.tap_update(label)
+        self.runner.run(self.app.process_update(update))
+        return self.telegram.messages[message_id].text
+
+    def tap_update(self, label: str) -> tuple[int, Update]:
+        """What Telegram sends for that tap, and the id of the message with the button."""
         message_id, data = next(
             (message_id, message.buttons[label])
             for message_id, message in reversed(self.telegram.messages.items())
@@ -158,8 +177,7 @@ class Chat:
             "data": data,
             "message": _telegram_message(message_id),
         }
-        self._deliver({"callback_query": query})
-        return self.telegram.messages[message_id].text
+        return message_id, self._update({"callback_query": query})
 
     def buttons(self) -> list[str]:
         """The buttons under the bot's newest message."""
@@ -169,8 +187,10 @@ class Chat:
         return {"id": self.user_id, "is_bot": False, "first_name": f"User {self.user_id}"}
 
     def _deliver(self, content: dict[str, object]) -> None:
-        update = Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
-        self.runner.run(self.app.process_update(update))
+        self.runner.run(self.app.process_update(self._update(content)))
+
+    def _update(self, content: dict[str, object]) -> Update:
+        return Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
 
 
 @pytest.fixture(autouse=True)
@@ -411,7 +431,7 @@ GONE_DOCS = f"/organizations/{ORG_ID}/projects/gone/docs"
         pytest.param(http_response(body="<html>not JSON"), id="not-json"),
     ],
 )
-def test_project_that_cannot_be_read_does_not_block_the_others_and_ends_in_a_message(
+def test_project_that_cannot_be_read_does_not_block_the_others(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
@@ -426,11 +446,31 @@ def test_project_that_cannot_be_read_does_not_block_the_others_and_ends_in_a_mes
     [entry] = Queue(path=config.storage.queue_file).peek()
     assert (entry.video_id, entry.state, entry.upload_attempts) == ("a", "pending", 1)
 
-    for _ in range(MAX_UPLOAD_ATTEMPTS - 1):
+
+@pytest.mark.parametrize(
+    "answer",
+    [http_response(HTTPStatus.NOT_FOUND, {"error": {}}), FORBIDDEN_PROJECT],
+    ids=["not-found", "forbidden"],
+)
+def test_entry_whose_project_is_gone_is_said_once_and_can_be_dropped(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+) -> None:
+    """Whichever way claude.ai answers for a deleted project."""
+    _write_queue(config, _saved_entry("a", project_id="gone"))
+    claude_http.reply("GET", GONE_DOCS, answer)
+    chat = start_bot(config)
+    for _ in range(3):
         chat.send("/refresh")
-    stuck = [m.text for m in chat.telegram.messages.values() if "Stuck after" in m.text]
-    assert len(stuck) == 1
-    assert "Title a" in stuck[0]
+    restarted = start_bot(config)
+    restarted.send("/refresh")
+
+    texts = [m.text for m in chat.telegram.messages.values()]
+    [message] = [text for text in texts if "isn't in your Claude account" in text]
+    assert "Title a" in message
+    assert "/drop" in message
 
 
 def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
@@ -444,23 +484,21 @@ def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
 
 
 @pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, CLOUDFLARE_BLOCK], ids=["project", "block"])
-def test_tapping_overwrite_can_be_the_attempt_that_reports_it_as_stuck(
+def test_tapping_overwrite_can_be_the_attempt_that_reports_it(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
     answer: Response,
 ) -> None:
-    failing = {"overwrite_doc_uuid": "old-doc", "upload_attempts": MAX_UPLOAD_ATTEMPTS - 1}
-    _write_queue(config, _saved_entry("abc123", **failing))
+    """It was already waiting, since long ago."""
+    _write_queue(config, _saved_entry("abc123", overwrite_doc_uuid="old-doc"))
     chat = start_bot(config)
     _ask_to_overwrite(chat, claude_http)
     claude_http.reply("GET", DOCS, answer)
 
     chat.tap("Overwrite")
 
-    assert any(
-        f"Stuck after {MAX_UPLOAD_ATTEMPTS}" in m.text for m in chat.telegram.messages.values()
-    )
+    assert any("may have no copy" in m.text for m in chat.telegram.messages.values())
 
 
 ODD_ANSWERS = [
@@ -596,6 +634,7 @@ def test_overwrite_blocked_after_its_delete_is_finished_by_the_next_run(
 )
 def test_upload_refused_for_another_reason_is_not_blamed_on_the_token(
     chat: Chat,
+    config: Config,
     claude_http: FakeClaudeHttp,
     monkeypatch: pytest.MonkeyPatch,
     answer: Response,
@@ -613,6 +652,7 @@ def test_upload_refused_for_another_reason_is_not_blamed_on_the_token(
     def disk_full(*_args: object) -> None:
         raise PersistenceIOError(Path("q.json"), "disk full")
 
+    _write_queue(config)  # or it would be waiting already
     monkeypatch.setattr(Queue, "enqueue", disk_full)
     chat.send(LINK)
     lost = chat.tap("Reviews")
@@ -850,6 +890,752 @@ def test_more_button_shows_every_project(
     assert chat.buttons() == ["Reviews", "Archive"]
 
 
+# --- /drop ---------------------------------------------------------------------------
+
+
+def _blocked_store(
+    config: Config,
+    *video_ids: str,
+    project_id: str = "0123abcd-0123-4567-89ab-0123456789ab",  # as long as a real one
+    overwrite_doc_uuid: str | None = None,
+) -> PendingTranscriptStore:
+    store = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
+    for video_id in video_ids:
+        store.add(
+            PendingTranscript(
+                chat_id=1,
+                project_id=project_id,
+                video_id=video_id,
+                file_name="Doc",
+                video_title=f"Title {video_id}",
+                queued_at="2026-01-01T00:00:00+00:00",
+                channel_name="Some Channel",
+                overwrite_doc_uuid=overwrite_doc_uuid,
+            ),
+        )
+    return store
+
+
+async def _check_blocked_list(chat: Chat, config: Config) -> None:
+    data = chat.app.bot_data
+    await drain_pending_transcripts(
+        chat.app,
+        config,
+        data["claude_client"],
+        data["queue"],
+        data["queue_processor"],
+        data["pending_transcripts"],
+        data["reported_failures"],
+    )
+
+
+def _drop_during_a_check(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tapped: str = "a",
+    working_on: str = "a",
+    fails_with: Exception | None = None,
+    others_fail_with: Exception | None = None,
+) -> tuple[str, Message]:
+    """Tap "Drop it" for one video while the check is fetching the transcript of another, or
+    of the same one. Returns the bot's answer, and how that message read before the fetch
+    ended."""
+    fetching, tap_seen = threading.Event(), threading.Event()
+
+    def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
+        if video_id == working_on:
+            fetching.set()
+            assert tap_seen.wait(5)
+        error = fails_with if video_id == working_on else others_fail_with
+        if error is not None:
+            raise error
+        return "the text"
+
+    monkeypatch.setattr("knowledger.pending_transcripts.fetch_transcript", fetch)
+    chat.send("/drop")
+    chat.tap(f"Title {tapped}")
+    message_id, update = chat.tap_update("Drop it")
+
+    async def both() -> Message:
+        check = asyncio.create_task(_check_blocked_list(chat, config))
+        assert await asyncio.to_thread(fetching.wait, 5)
+        tap = asyncio.create_task(chat.app.process_update(update))
+        await asyncio.wait({tap}, timeout=0.2)
+        meanwhile = replace(chat.telegram.messages[message_id])
+        tap_seen.set()
+        await asyncio.gather(check, tap)
+        return meanwhile
+
+    meanwhile = chat.runner.run(both())
+    return chat.telegram.messages[message_id].text, meanwhile
+
+
+# --- One plain request waits in one place --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("docs", "words"),
+    [
+        (http_response(body=[]), "⏳ Already queued for <b>Reviews</b>"),
+        (DEAD_TOKEN, "The transcript was already queued. Update your Claude session token"),
+    ],
+    ids=["live-token", "dead-token"],
+)
+def test_a_link_whose_transcript_is_queued_is_not_fetched_again(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    docs: Response,
+    words: str,
+) -> None:
+    fetched: list[str] = []
+
+    def fetch(video_id: str, **_kwargs: object) -> str:
+        fetched.append(video_id)
+        raise TranscriptUnexpectedError(video_id)
+
+    monkeypatch.setattr("knowledger.bot.fetch_transcript", fetch)
+    _write_queue(config, _saved_entry("abc123"))
+    claude_http.reply("GET", DOCS, docs)
+    chat.send(LINK)
+
+    assert words in chat.tap("Reviews")
+
+    assert fetched == []
+    assert _blocked_store(config).load() == []
+
+
+def test_a_link_that_gets_queued_while_it_is_fetched_joins_no_other_list(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The poller can queue it meanwhile."""
+
+    def fetch(video_id: str, **_kwargs: object) -> str:
+        _write_queue(config, _saved_entry(video_id))
+        raise TranscriptUnexpectedError(video_id)
+
+    monkeypatch.setattr("knowledger.bot.fetch_transcript", fetch)
+    chat.send(LINK)
+
+    assert "⏳ Already queued for <b>Reviews</b>" in chat.tap("Reviews")
+
+    assert _blocked_store(config).load() == []
+
+
+def test_an_overwrite_that_cannot_be_fetched_waits_next_to_a_queued_upload(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fetch(video_id: str, **_kwargs: object) -> str:
+        raise TranscriptUnexpectedError(video_id)
+
+    monkeypatch.setattr("knowledger.bot.fetch_transcript", fetch)
+    _write_queue(config, _saved_entry("abc123"))
+    _ask_to_overwrite(chat, claude_http)
+
+    assert "Overwrite queued" in chat.tap("Overwrite")
+
+    [entry] = _blocked_store(config).load()
+    assert entry.overwrite_doc_uuid == "old-doc"
+
+
+@pytest.mark.parametrize("answer", [CREATED, DEAD_TOKEN], ids=["saved", "queued"])
+@pytest.mark.parametrize("overwrite", [None, "old-doc"], ids=["plain", "overwrite"])
+def test_a_link_that_gets_its_transcript_leaves_only_an_overwrite_in_the_blocked_list(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+    overwrite: str | None,
+) -> None:
+    store = _blocked_store(config, "abc123", project_id="p1", overwrite_doc_uuid=overwrite)
+    claude_http.reply("POST", DOCS, answer)
+    chat.send(LINK)
+
+    chat.tap("Reviews")
+
+    assert len(store.load()) == (0 if overwrite is None else 1)
+    assert len(Queue(path=config.storage.queue_file).peek()) == (0 if answer is CREATED else 1)
+
+
+@pytest.mark.parametrize(
+    ("answer", "words"),
+    [(CREATED, "✅ Saved to <b>Reviews</b>"), (DEAD_TOKEN, "The transcript is queued.")],
+    ids=["saved", "queued"],
+)
+def test_a_blocked_list_that_cannot_be_written_does_not_change_the_answer(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    answer: Response,
+    words: str,
+) -> None:
+    def disk_full(*_args: object) -> None:
+        raise PersistenceIOError(Path("p.json"), "disk full")
+
+    monkeypatch.setattr(PendingTranscriptStore, "remove_plain", disk_full)
+    claude_http.reply("POST", DOCS, answer)
+    chat.send(LINK)
+
+    assert words in chat.tap("Reviews")
+
+
+def test_a_copy_that_was_there_already_is_said_by_the_blocked_list(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The queue says nothing then, so the request that is still in the blocked list has to."""
+    monkeypatch.setattr(
+        "knowledger.pending_transcripts.fetch_transcript",
+        lambda *_args, **_kwargs: "the text",
+    )
+    _write_queue(config, _saved_entry("a"))
+    store = _blocked_store(config, "a", project_id="p1")
+    claude_http.reply("GET", DOCS, http_response(body=[{"uuid": "x", "file_name": "Doc a"}]))
+    chat.runner.run(_check_blocked_list(chat, config))  # leaves it to the queue
+    chat.send("/refresh")
+    assert "Already in" not in _texts(chat)
+    claude_http.reply("GET", DOCS, http_response(body=[{"uuid": "x", "file_name": "Doc"}]))
+
+    chat.runner.run(_check_blocked_list(chat, config))
+
+    assert "Already in <b>Reviews</b>" in _texts(chat)
+    assert store.load() == []
+
+
+def test_an_overwrite_that_had_landed_ends_the_plain_request_too(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+    store = _blocked_store(config, "a", project_id="p1")
+    claude_http.reply("GET", DOCS, http_response(body=[{"uuid": "x", "file_name": "Doc a"}]))
+
+    chat.send("/refresh")
+
+    assert "✅ Saved, after waiting in the queue" in _texts(chat)
+    assert store.load() == []
+
+
+def test_refresh_ends_a_block_of_claude(chat: Chat) -> None:
+    """Its project list worked, so the next block is news."""
+    reported = chat.app.bot_data["reported_failures"]
+    reported.mark(WaitReason.CLAUDE_BLOCKED)
+
+    chat.send("/refresh")
+
+    assert not reported.is_reported(WaitReason.CLAUDE_BLOCKED)
+
+
+# --- /drop, and a followed channel that waits for the same video ---------------------
+
+
+@dataclass(slots=True)
+class Watching:
+    """The real poller, on one channel. Each check() is a whole one."""
+
+    chat: Chat
+    config: Config
+    answers: dict[str, str | TranscriptError]  # from YouTube, by video
+    feed: list[PendingVideo] = field(default_factory=list)
+    _task: asyncio.Task[None] | None = None
+    _idle: asyncio.Event = field(default_factory=asyncio.Event)
+    _go: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def check(self) -> None:
+        self._idle.clear()
+        if self._task is None:
+            self._task = asyncio.create_task(run_poller(self.chat.app, self.config))
+        self._go.set()
+        await self._idle.wait()
+
+    async def wait_for_next_check(self, *_args: object) -> None:
+        self._go.clear()
+        self._idle.set()
+        await self._go.wait()
+
+    @property
+    def waiting(self) -> list[str]:
+        """What a restart would find."""
+        state = PollerState.load(self.config.storage.poller_state_file)
+        return [video.video_id for video in state.pending]
+
+
+def _watched(video_id: str) -> PendingVideo:
+    return PendingVideo(
+        channel_id="c",
+        video_id=video_id,
+        title=f"Title {video_id}",
+        channel_name="Some Channel",
+        published="2026-01-01T00:00:00+00:00",
+        first_seen=datetime.now(UTC).isoformat(),
+    )
+
+
+@pytest.fixture
+def watch(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Callable[..., Watching]:
+    """Watch a channel that is already waiting for "b" and "a". Only "a" was also sent in chat."""
+
+    def start(answer: str | TranscriptError, project: str | None = None) -> Watching:
+        poller = PollerSettings(
+            auto_transcript_project="Reviews",
+            channels_path=config.storage.data_dir / "channels.json",
+        )
+        answers = {"b": TranscriptUnavailable("b"), "a": answer}
+        watching = Watching(chat, replace(config, poller=poller), answers)
+        save_channels(poller.channels_path, [Channel("@c", "Some Channel", "c", project)])
+        PollerState(
+            config.storage.poller_state_file,
+            seen={"a", "b"},
+            pending=[_watched("b"), _watched("a")],
+            baseline_seeded={"c"},
+        ).save()
+        _blocked_store(config, "a", project_id="p1")
+
+        def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
+            result = watching.answers[video_id]
+            if isinstance(result, TranscriptError):
+                raise result
+            return result
+
+        monkeypatch.setattr("knowledger.poller.fetch_transcript", fetch)
+        monkeypatch.setattr("knowledger.poller.fetch_feed", lambda *_args: watching.feed)
+        monkeypatch.setattr("knowledger.poller.wait_for_next_check", watching.wait_for_next_check)
+        return watching
+
+    return start
+
+
+ALSO_FOLLOWED = (
+    "You follow Some Channel, which is also waiting for this video, so I may still save it from "
+    "there."
+)
+
+
+@pytest.mark.parametrize("project", [None, "Archive"], ids=["same-project", "another"])
+def test_drop_leaves_what_a_followed_channel_waits_for_and_says_so(
+    chat: Chat,
+    claude_http: FakeClaudeHttp,
+    watch: Callable[..., Watching],
+    project: str | None,
+) -> None:
+    docs = f"/organizations/{ORG_ID}/projects/p2/docs"
+    claude_http.reply("GET", docs, http_response(body=[]))
+    claude_http.reply("POST", docs, CREATED)
+    watching = watch(TranscriptUnavailable("a"), project)
+    chat.runner.run(watching.check())
+    chat.send("/drop")
+    chat.tap("Title a")
+
+    answer = chat.tap("Drop it")
+
+    assert "🗑 Dropped" in answer
+    assert ALSO_FOLLOWED in answer
+    assert watching.waiting == ["b", "a"]
+    watching.answers["a"] = "the text"
+    chat.runner.run(watching.check())
+    [saved] = _uploaded_names(claude_http)
+    assert "Title a" in saved
+
+
+def test_drop_says_nothing_of_a_followed_channel_that_waits_for_other_videos(
+    chat: Chat,
+    config: Config,
+    watch: Callable[..., Watching],
+) -> None:
+    watch(TranscriptUnavailable("a"))
+    _write_queue(config, _saved_entry("c"))
+    chat.send("/drop")
+    chat.tap("Title c")
+
+    assert "You follow" not in chat.tap("Drop it")
+
+
+def test_drop_answers_even_if_the_list_of_the_followed_channels_cannot_be_read(
+    chat: Chat,
+    config: Config,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    config.storage.poller_state_file.write_text("not json")
+    chat.send("/drop")
+    chat.tap("Title a")
+
+    answer = chat.tap("Drop it")
+
+    assert "🗑 Dropped" in answer
+    assert "You follow" not in answer
+    assert store.load() == []
+
+
+def test_drop_with_nothing_waiting(chat: Chat) -> None:
+    assert chat.send("/drop") == "There's nothing to drop."
+
+
+def test_drop_removes_the_video_it_was_asked_about_and_no_other(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a"), _saved_entry("b"))
+    store = _blocked_store(config, "0123456789c", "0123456789d")
+    chat.send("/drop")
+    assert set(chat.buttons()) == {"Title a", "Title b", "Title 0123456789c", "Title 0123456789d"}
+
+    assert "YouTube may not give it again" in chat.tap("Title a")
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    chat.send("/drop")
+    assert "I never got its transcript" in chat.tap("Title 0123456789c")
+    assert "🗑 Dropped" in chat.tap("Drop it")
+
+    assert [entry.video_id for entry in store.load()] == ["0123456789d"]
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == ["Doc b"]
+
+
+def test_drop_says_that_an_unfinished_overwrite_can_leave_no_copy(
+    chat: Chat,
+    config: Config,
+) -> None:
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+    chat.send("/drop")
+
+    assert "you could end up with none" in chat.tap("Title a")
+    assert chat.tap("Keep it") == "Nothing was dropped."
+    assert "Title a" in chat.send("/inqueue")
+
+
+@pytest.mark.parametrize("label", ["Title a", "Drop it"])
+def test_drop_of_a_video_that_was_saved_meanwhile_says_so(
+    chat: Chat,
+    config: Config,
+    label: str,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    chat.send("/drop")
+    if label == "Drop it":
+        chat.tap("Title a")
+    chat.send("/refresh")
+
+    assert "It isn't waiting any more" in chat.tap(label)
+
+
+def test_drop_after_the_queue_saved_the_video_does_not_say_dropped(
+    chat: Chat,
+    config: Config,
+) -> None:
+    """It was in both files when this version started."""
+    _write_queue(config, _saved_entry("a"))
+    store = _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    chat.tap("Title a")
+    chat.send("/refresh")
+
+    answer = chat.tap("Drop it")
+
+    assert "It isn't waiting any more" in answer
+    assert "https://youtu.be/a" in answer
+    assert store.load() == []
+
+
+@pytest.mark.parametrize("asked_while_in", ["retry-queue", "blocked-list"])
+def test_a_dropped_video_leaves_both_lists(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    asked_while_in: str,
+) -> None:
+    """Its link was sent again while it was in the queue, and YouTube was blocking then."""
+    monkeypatch.setattr(
+        "knowledger.pending_transcripts.fetch_transcript",
+        lambda *_args, **_kwargs: "the text",
+    )
+    if asked_while_in == "retry-queue":
+        _write_queue(config, _saved_entry("a"))
+    else:
+        _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    chat.tap("Title a")
+    _write_queue(config, _saved_entry("a"))
+    _blocked_store(config, "a", project_id="p1")
+
+    assert "🗑 Dropped, with its transcript" in chat.tap("Drop it")
+
+    assert "nothing to drop" in chat.send("/drop")
+    chat.send("/refresh")
+    chat.runner.run(_check_blocked_list(chat, config))
+    assert _uploaded_names(claude_http) == []
+
+
+def test_a_video_in_both_lists_is_one_button_and_the_question_says_the_worst(
+    chat: Chat,
+    config: Config,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+
+    assert chat.buttons() == ["Title a"]
+    assert "YouTube may not give it again" in chat.tap("Title a")
+
+
+def test_drop_while_the_queue_saves_the_other_copy_says_that_it_was_saved(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    store = _blocked_store(config, "a", project_id="p1")
+    PollerState(config.storage.poller_state_file, pending=[_watched("a")]).save()
+    uploading, tap_seen = threading.Event(), threading.Event()
+
+    def create(_data: str | None) -> Response:
+        uploading.set()
+        assert tap_seen.wait(5)
+        return CREATED
+
+    claude_http.reply("POST", DOCS, create)
+    chat.send("/drop")
+    chat.tap("Title a")
+    message_id, update = chat.tap_update("Drop it")
+    data = chat.app.bot_data
+
+    async def both() -> None:
+        run = asyncio.create_task(
+            data["queue_processor"].drain(chat.app, config, data["claude_client"]),
+        )
+        assert await asyncio.to_thread(uploading.wait, 5)
+        tap = asyncio.create_task(chat.app.process_update(update))
+        await asyncio.wait({tap}, timeout=0.2)
+        tap_seen.set()
+        await asyncio.gather(run, tap)
+
+    chat.runner.run(both())
+
+    assert "it's saved now" in chat.telegram.messages[message_id].text
+    assert "You follow" not in _texts(chat)  # nothing was dropped
+    assert store.load() == []
+    assert _uploaded_names(claude_http) == ["Doc a"]
+
+
+def test_an_unfinished_overwrite_that_the_question_did_not_mention_is_asked_about(
+    chat: Chat,
+    config: Config,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    chat.tap("Title a")
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+
+    assert "you could end up with none" in chat.tap("Drop it")
+    assert chat.tap("Keep it") == "Nothing was dropped."
+
+    assert len(store.load()) == 1
+    assert len(Queue(path=config.storage.queue_file).peek()) == 1
+
+
+def _texts(chat: Chat) -> str:
+    return "\n".join(message.text for message in chat.telegram.messages.values())
+
+
+def test_drop_of_a_video_that_is_being_saved_says_that_it_was_saved(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+
+    answer, meanwhile = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert meanwhile == Message("Dropping…", {})  # nothing left to tap
+    assert "it's saved now" in answer
+    assert "Dropped" not in _texts(chat)
+    assert store.load() == []
+    assert _uploaded_names(claude_http) == ["Doc"]
+
+
+@pytest.mark.parametrize("refusal", [DEAD_TOKEN, CLOUDFLARE_BLOCK], ids=["token", "block"])
+def test_drop_of_a_video_that_moves_to_the_retry_queue_drops_it_there(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Response,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    claude_http.reply("GET", DOCS, refusal)
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert "🗑 Dropped" in answer
+    assert "its transcript" in answer
+    assert store.load() == []
+    assert Queue(path=config.storage.queue_file).peek() == []
+    claude_http.reply("GET", DOCS, http_response(body=[]))
+    chat.send("/refresh")
+    assert _uploaded_names(claude_http) == []
+
+
+def test_drop_of_an_overwrite_that_moves_to_the_retry_queue_asks_again(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old copy may be deleted by then, and the first question didn't say so."""
+    _blocked_store(config, "a", project_id="p1", overwrite_doc_uuid="old-doc")
+    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
+    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    claude_http.reply("POST", DOCS, BROKEN)
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert "you could end up with none" in answer
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    assert Queue(path=config.storage.queue_file).peek() == []
+
+
+def test_drop_of_a_video_that_is_given_up_on_says_so(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    error = TranscriptUnplayable("a", "Private")
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
+
+    assert "given up on" in answer
+    assert store.load() == []
+
+
+def test_drop_of_a_video_whose_fetch_fails(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    error = TranscriptUnexpectedError("a")
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
+
+    assert "🗑 Dropped" in answer
+    assert store.load() == []
+
+
+def test_a_video_dropped_after_its_fetch_failed_is_not_reported(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report goes out at the end of the check, when the other videos are done."""
+    _blocked_store(config, "a", "b", project_id="p1")
+    error = TranscriptUnexpectedError("a")
+
+    answer, meanwhile = _drop_during_a_check(
+        chat,
+        config,
+        monkeypatch,
+        working_on="b",
+        others_fail_with=error,
+    )
+
+    assert meanwhile.text == answer
+    assert "🗑 Dropped" in answer
+    assert "I couldn't save" not in _texts(chat)
+
+
+def test_drop_does_not_wait_for_another_video(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _blocked_store(config, "a", "b", project_id="p1")
+
+    answer, meanwhile = _drop_during_a_check(chat, config, monkeypatch, tapped="b")
+
+    assert meanwhile.text == answer
+    assert "🗑 Dropped" in answer
+    assert _uploaded_names(claude_http) == ["Doc"]
+
+
+def test_the_button_of_a_video_that_moved_asks_about_what_is_lost_now(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    claude_http.reply("GET", DOCS, CLOUDFLARE_BLOCK)
+    monkeypatch.setattr(
+        "knowledger.pending_transcripts.fetch_transcript",
+        lambda *_args, **_kwargs: "the text",
+    )
+    chat.runner.run(_check_blocked_list(chat, config))
+
+    assert "I have its transcript" in chat.tap("Title a")
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    assert Queue(path=config.storage.queue_file).peek() == []
+
+
+def test_drop_names_the_project_of_a_video_that_waits_twice(chat: Chat, config: Config) -> None:
+    _write_queue(config, _saved_entry("a", project_id="p1"), _saved_entry("b"))
+    store = _blocked_store(config, "a", project_id="p2")
+    chat.send("/drop")
+    assert set(chat.buttons()) == {"Title a → Reviews", "Title b", "Title a → Archive"}
+
+    question = chat.tap("Title a → Archive")
+    answer = chat.tap("Drop it")
+
+    assert "Archive" in question
+    assert "Archive" in answer
+    assert store.load() == []
+    assert len(Queue(path=config.storage.queue_file).peek()) == 2
+
+
+def test_drop_offers_no_more_than_telegram_can_show(chat: Chat, config: Config) -> None:
+    _write_queue(config, *(_saved_entry(f"v{n}") for n in range(120)))
+
+    text = chat.send("/drop")
+
+    assert len(chat.buttons()) <= 100
+    assert f"{120 - len(chat.buttons())} more not shown" in text
+
+
+def test_a_dropped_video_that_is_asked_for_again_is_reported_afresh(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    claude_http.reply("GET", GONE_DOCS, http_response(HTTPStatus.NOT_FOUND, {"error": {}}))
+    for _ in range(2):
+        _write_queue(config, _saved_entry("a", project_id="gone"))
+        chat.send("/refresh")
+        chat.send("/drop")
+        chat.tap("Title a")
+        chat.tap("Drop it")
+
+    texts = [message.text for message in chat.telegram.messages.values()]
+    assert len([text for text in texts if "isn't in your Claude account" in text]) == 2
+
+
 # --- A stranger ----------------------------------------------------------------------
 
 STRANGER = 2  # not in allowed_user_ids
@@ -908,6 +1694,16 @@ def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
     chat.send("/unsubscribe")
 
 
+def _bring_up_drop(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.app.bot_data["queue"].enqueue(QueueEntry(**_saved_entry("a")))  # type: ignore[arg-type]
+    chat.send("/drop")
+
+
+def _bring_up_drop_question(chat: Chat, claude_http: FakeClaudeHttp) -> None:
+    _bring_up_drop(chat, claude_http)
+    chat.tap("Title a")
+
+
 @pytest.mark.parametrize(
     ("bring_up", "label", "owners_result"),
     [
@@ -916,6 +1712,8 @@ def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
         pytest.param(_ask_to_overwrite, "Skip", "Skipped", id="skip"),
         pytest.param(_bring_up_subscribe, "Archive", "Watching", id="subscribe"),
         pytest.param(_bring_up_unsubscribe, "Watched", "Stopped watching", id="unsubscribe"),
+        pytest.param(_bring_up_drop, "Title a", "Stop trying", id="drop"),
+        pytest.param(_bring_up_drop_question, "Drop it", "Dropped", id="drop-confirm"),
     ],
 )
 def test_a_strangers_tap_does_nothing(
