@@ -102,7 +102,7 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 - The project list is cached at startup; use `/refresh` to pick up new projects without restarting.
 - The auto-upload watch list (`channels.json` under `DATA_DIR`) is re-read on every poll, so `/subscribe` — or an edit by hand — takes effect within one `POLL_INTERVAL_SECONDS` without a restart. A newly watched channel is baseline-seeded: its existing videos are marked as seen, so only what it posts from then on gets uploaded.
 - A row of `channels.json` that can't be used (a missing or unknown field, or a value that isn't text) never stops the bot. While it runs, it refuses the edit, keeps the list it had and tells you which row is wrong. If it starts with a bad row, it watches the other channels, and the videos already waiting from the one left out stay queued. Either way, `/subscribe`, `/unsubscribe` and `/subscribed` don't work until the row is fixed. A file that isn't a valid JSON list does stop the bot at startup.
-- What can't be saved yet is retried at every check. When it lasts, the bot sends one message with the reason, and doesn't repeat it, not even after a restart, unless the problem ends and comes back:
+- What can't be saved yet is retried at every check. When it lasts, the bot sends one message with the reason, and doesn't repeat it, not even after a restart. If the problem ends and comes back, a video already named for that reason isn't named again, but broken settings, a feed or a dead token are:
 
   | What is failing | Message | Given up on |
   |---|---|---|

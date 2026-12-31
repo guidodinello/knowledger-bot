@@ -8,6 +8,7 @@ faked at the HTTP level. Only the calls to YouTube are replaced. A video counts 
 
 import asyncio
 import json
+import threading
 from collections.abc import Callable, Iterator
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -32,10 +33,15 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.pending_transcripts import PendingTranscript, PendingTranscriptStore
+from knowledger.pending_transcripts import (
+    PendingTranscript,
+    PendingTranscriptStore,
+    drain_pending_transcripts,
+)
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.subscriptions import ResolvedChannel
+from knowledger.transcript import TranscriptUnexpectedError, TranscriptUnplayable
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
 
@@ -146,6 +152,12 @@ class Chat:
 
     def tap(self, label: str) -> str:
         """Tap the newest button called `label`, and return how its message reads in the end."""
+        message_id, update = self.tap_update(label)
+        self.runner.run(self.app.process_update(update))
+        return self.telegram.messages[message_id].text
+
+    def tap_update(self, label: str) -> tuple[int, Update]:
+        """What Telegram sends for that tap, and the id of the message with the button."""
         message_id, data = next(
             (message_id, message.buttons[label])
             for message_id, message in reversed(self.telegram.messages.items())
@@ -158,8 +170,7 @@ class Chat:
             "data": data,
             "message": _telegram_message(message_id),
         }
-        self._deliver({"callback_query": query})
-        return self.telegram.messages[message_id].text
+        return message_id, self._update({"callback_query": query})
 
     def buttons(self) -> list[str]:
         """The buttons under the bot's newest message."""
@@ -169,8 +180,10 @@ class Chat:
         return {"id": self.user_id, "is_bot": False, "first_name": f"User {self.user_id}"}
 
     def _deliver(self, content: dict[str, object]) -> None:
-        update = Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
-        self.runner.run(self.app.process_update(update))
+        self.runner.run(self.app.process_update(self._update(content)))
+
+    def _update(self, content: dict[str, object]) -> Update:
+        return Update.de_json({"update_id": next(self._ids)} | content, self.app.bot)
 
 
 @pytest.fixture(autouse=True)
@@ -871,21 +884,81 @@ def test_more_button_shows_every_project(
 # --- /drop ---------------------------------------------------------------------------
 
 
-def _blocked_store(config: Config, *video_ids: str) -> PendingTranscriptStore:
+def _blocked_store(
+    config: Config,
+    *video_ids: str,
+    project_id: str = "0123abcd-0123-4567-89ab-0123456789ab",  # as long as a real one
+    overwrite_doc_uuid: str | None = None,
+) -> PendingTranscriptStore:
     store = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
     for video_id in video_ids:
         store.add(
             PendingTranscript(
                 chat_id=1,
-                project_id="0123abcd-0123-4567-89ab-0123456789ab",  # as long as a real one
+                project_id=project_id,
                 video_id=video_id,
                 file_name="Doc",
                 video_title=f"Title {video_id}",
                 queued_at="2026-01-01T00:00:00+00:00",
                 channel_name="Some Channel",
+                overwrite_doc_uuid=overwrite_doc_uuid,
             ),
         )
     return store
+
+
+async def _check_blocked_list(chat: Chat, config: Config) -> None:
+    data = chat.app.bot_data
+    await drain_pending_transcripts(
+        chat.app,
+        config,
+        data["claude_client"],
+        data["queue"],
+        data["queue_processor"],
+        data["pending_transcripts"],
+        data["reported_failures"],
+    )
+
+
+def _drop_during_a_check(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tapped: str = "a",
+    working_on: str = "a",
+    fails_with: Exception | None = None,
+    others_fail_with: Exception | None = None,
+) -> tuple[str, bool]:
+    """Tap "Drop it" for one video while the check is fetching the transcript of another, or
+    of the same one. Returns the bot's answer, and whether it came before the fetch ended."""
+    fetching, tap_seen = threading.Event(), threading.Event()
+
+    def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
+        if video_id == working_on:
+            fetching.set()
+            assert tap_seen.wait(5)
+        error = fails_with if video_id == working_on else others_fail_with
+        if error is not None:
+            raise error
+        return "the text"
+
+    monkeypatch.setattr("knowledger.pending_transcripts.fetch_transcript", fetch)
+    chat.send("/drop")
+    chat.tap(f"Title {tapped}")
+    message_id, update = chat.tap_update("Drop it")
+
+    async def both() -> bool:
+        check = asyncio.create_task(_check_blocked_list(chat, config))
+        assert await asyncio.to_thread(fetching.wait, 5)
+        tap = asyncio.create_task(chat.app.process_update(update))
+        done, _ = await asyncio.wait({tap}, timeout=0.2)
+        tap_seen.set()
+        await asyncio.gather(check, tap)
+        return bool(done)
+
+    answered_first = chat.runner.run(both())
+    return chat.telegram.messages[message_id].text, answered_first
 
 
 def test_drop_with_nothing_waiting(chat: Chat) -> None:
@@ -938,6 +1011,174 @@ def test_drop_of_a_video_that_was_saved_meanwhile_says_so(
     chat.send("/refresh")
 
     assert "It isn't waiting any more" in chat.tap(label)
+
+
+def _texts(chat: Chat) -> str:
+    return "\n".join(message.text for message in chat.telegram.messages.values())
+
+
+def test_drop_of_a_video_that_is_being_saved_says_that_it_was_saved(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert "it's saved now" in answer
+    assert "Dropped" not in _texts(chat)
+    assert store.load() == []
+    assert _uploaded_names(claude_http) == ["Doc"]
+
+
+@pytest.mark.parametrize("refusal", [DEAD_TOKEN, CLOUDFLARE_BLOCK], ids=["token", "block"])
+def test_drop_of_a_video_that_moves_to_the_retry_queue_drops_it_there(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: Response,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    claude_http.reply("GET", DOCS, refusal)
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert "🗑 Dropped" in answer
+    assert "its transcript" in answer
+    assert store.load() == []
+    assert Queue(path=config.storage.queue_file).peek() == []
+    claude_http.reply("GET", DOCS, http_response(body=[]))
+    chat.send("/refresh")
+    assert _uploaded_names(claude_http) == []
+
+
+def test_drop_of_an_overwrite_that_moves_to_the_retry_queue_asks_again(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The old copy may be deleted by then, and the first question didn't say so."""
+    _blocked_store(config, "a", project_id="p1", overwrite_doc_uuid="old-doc")
+    claude_http.reply("GET", DOCS, http_response(body=[OLD_DOC]))
+    claude_http.reply("DELETE", f"{DOCS}/old-doc", DELETED)
+    claude_http.reply("POST", DOCS, BROKEN)
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+
+    assert "you could end up with none" in answer
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    assert Queue(path=config.storage.queue_file).peek() == []
+
+
+def test_drop_of_a_video_that_is_given_up_on_says_so_once(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    error = TranscriptUnplayable("a", "Private")
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
+
+    assert "already stopped trying" in answer
+    assert store.load() == []
+
+
+def test_a_video_dropped_while_its_fetch_fails_is_not_reported_afterwards(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _blocked_store(config, "a", project_id="p1")
+    error = TranscriptUnexpectedError("a")
+
+    answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
+
+    assert "🗑 Dropped" in answer
+    assert "I couldn't save" not in _texts(chat)
+
+
+def test_a_video_dropped_after_its_fetch_failed_is_not_reported(
+    chat: Chat,
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The report goes out at the end of the check, when the other videos are done."""
+    _blocked_store(config, "a", "b", project_id="p1")
+    error = TranscriptUnexpectedError("a")
+
+    answer, answered_first = _drop_during_a_check(
+        chat,
+        config,
+        monkeypatch,
+        working_on="b",
+        others_fail_with=error,
+    )
+
+    assert answered_first
+    assert "🗑 Dropped" in answer
+    assert "I couldn't save" not in _texts(chat)
+
+
+def test_drop_does_not_wait_for_another_video(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _blocked_store(config, "a", "b", project_id="p1")
+
+    answer, answered_first = _drop_during_a_check(chat, config, monkeypatch, tapped="b")
+
+    assert answered_first
+    assert "🗑 Dropped" in answer
+    assert _uploaded_names(claude_http) == ["Doc"]
+
+
+@pytest.mark.parametrize("label", ["Title a", "Drop it"])
+def test_the_button_of_a_video_that_moved_asks_about_what_is_lost_now(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+) -> None:
+    _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    if label == "Drop it":
+        chat.tap("Title a")
+    claude_http.reply("GET", DOCS, CLOUDFLARE_BLOCK)
+    monkeypatch.setattr(
+        "knowledger.pending_transcripts.fetch_transcript",
+        lambda *_args, **_kwargs: "the text",
+    )
+    chat.runner.run(_check_blocked_list(chat, config))
+
+    question = chat.tap(label)
+
+    assert "I have its transcript" in question
+    assert len(Queue(path=config.storage.queue_file).peek()) == 1
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    assert Queue(path=config.storage.queue_file).peek() == []
+
+
+def test_drop_names_the_project_of_a_video_that_waits_twice(chat: Chat, config: Config) -> None:
+    _write_queue(config, _saved_entry("a", project_id="p1"), _saved_entry("b"))
+    store = _blocked_store(config, "a", project_id="p2")
+    chat.send("/drop")
+    assert chat.buttons() == ["Title a → Reviews", "Title b", "Title a → Archive"]
+
+    question = chat.tap("Title a → Archive")
+    answer = chat.tap("Drop it")
+
+    assert "Archive" in question
+    assert "Archive" in answer
+    assert store.load() == []
+    assert len(Queue(path=config.storage.queue_file).peek()) == 2
 
 
 def test_drop_offers_no_more_than_telegram_can_show(chat: Chat, config: Config) -> None:

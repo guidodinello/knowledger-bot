@@ -45,13 +45,16 @@ class Clock(Enum):
     """What the limits are counted from."""
 
     SAVED_DATE = auto()  # when the entry joined its list
-    # YouTube's first answer that there's no transcript, since the last time it wouldn't play the
-    # video. A scheduled stream's captions can only come after it airs, and that can happen while
-    # the bot is off, blocked or without a token. The saved date would leave it no time then.
+    # YouTube's first answer that there's no transcript, since the last time it gave one or
+    # wouldn't play the video. A scheduled stream's captions can only come after it airs, and that
+    # can happen while the bot is off, blocked or without a token. The saved date would leave it
+    # no time then.
     FIRST_NO_TRANSCRIPT = auto()
     # The next two are for problems that can start when the entry is already days old. Its own
     # date would turn one bad answer into a warning.
     FIRST_BLOCK = auto()  # by YouTube, since its last answer about the video
+    # Until the video is saved or leaves its list. Every check fetches again before uploading, so
+    # if a failed fetch ended it, it could start over forever.
     FIRST_FAILED_UPLOAD = auto()
 
 

@@ -5,8 +5,10 @@ The loops run for real, as in test_one_bad_video.py, with a clock that can be mo
 
 import asyncio
 import json
+import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import NoReturn
 from unittest.mock import patch
 
@@ -14,8 +16,11 @@ import pytest
 from claude_client import AuthError, CloudflareChallengeError, ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 
+from knowledger.pending_transcripts import Ending, PendingTranscript, drop_pending
 from knowledger.poller import Channel, PendingVideo, save_channels
-from knowledger.reported import CheckProblem
+from knowledger.queue import QueueEntry
+from knowledger.queue_processor import QueueProcessor
+from knowledger.reported import CheckProblem, ListedVideo, ListName, ReportedFailures
 from knowledger.transcript import (
     FailureReason,
     TranscriptError,
@@ -24,7 +29,7 @@ from knowledger.transcript import (
     TranscriptUnexpectedError,
     TranscriptUnplayable,
 )
-from knowledger.waiting import EXPLANATIONS, RULES, Reason, WaitReason
+from knowledger.waiting import EXPLANATIONS, RULES, Clock, Reason, Verdict, WaitReason
 from tests.test_one_bad_video import (
     BlockedListLoop,
     Killed,
@@ -278,6 +283,108 @@ def test_a_date_that_cannot_be_read_is_said_once_and_loses_nothing(
     assert loop.waiting == ["v"]
     [text] = world.app.bot.texts
     assert "I can't read since when it waits" in text
+
+
+@pytest.mark.parametrize(
+    "fetch_error",
+    [None, TranscriptTransportError("v"), TranscriptUnplayable("v", None)],
+    ids=["none", "blocked", "unplayable"],
+)
+def test_failed_fetches_do_not_put_off_the_warning_about_uploads(
+    world: World,
+    loop: Loop,
+    fetch_error: TranscriptError | None,
+) -> None:
+    """Failed fetches are routine, and each check fetches again before uploading."""
+    loop.put("v", waiting_since=_ago())
+    world.client.uploads_fail = True
+    _check(loop)
+    for _ in range(3):
+        world.clock.wait(hours=8)
+        if fetch_error is not None:
+            world.errors["v"] = fetch_error
+        _check(loop)
+        world.errors.clear()
+        _check(loop)
+
+    [text] = world.app.bot.texts
+    assert "The upload to claude.ai keeps failing" in text
+
+
+def test_a_transcript_that_arrived_ends_the_wait_for_captions(world: World, loop: Loop) -> None:
+    """It could be uploaded any day, so the video isn't one without captions."""
+    loop.put("v", waiting_since=_ago())
+    world.errors["v"] = TranscriptUnavailable("v")
+    _check(loop)
+    world.clock.wait(days=2)
+    world.errors.clear()
+    world.client.uploads_fail = True
+    _check(loop)
+    world.clock.wait(days=2)
+    world.errors["v"] = TranscriptUnavailable("v")
+
+    _check(loop)
+
+    assert loop.waiting == ["v"]
+
+
+# --- What ends each clock ------------------------------------------------------------
+
+FETCH_WORKS = "the fetch works"
+OTHER_UPLOAD_WORKS = "another video's upload works"
+LEFT_THE_LIST = "the video leaves its list"
+ANSWERS = [*FailureReason, *WaitReason, FETCH_WORKS, OTHER_UPLOAD_WORKS, LEFT_THE_LIST]
+NO_TRANSCRIPT = {
+    FailureReason.NO_CAPTIONS,
+    FailureReason.VIDEO_GONE,
+    FailureReason.AGE_RESTRICTED,
+}
+# Which reason starts each clock, and all that ends it. Nothing else does.
+ENDS = {
+    Clock.SAVED_DATE: (FailureReason.UNPLAYABLE, set()),
+    Clock.FIRST_NO_TRANSCRIPT: (
+        FailureReason.NO_CAPTIONS,
+        {FailureReason.UNPLAYABLE, FETCH_WORKS, LEFT_THE_LIST},
+    ),
+    Clock.FIRST_BLOCK: (
+        FailureReason.BLOCKED,
+        {*NO_TRANSCRIPT, FailureReason.UNPLAYABLE, FETCH_WORKS, LEFT_THE_LIST},
+    ),
+    # Not by an upload that works: the video leaves its list then.
+    Clock.FIRST_FAILED_UPLOAD: (WaitReason.UPLOAD_FAILING, {LEFT_THE_LIST}),
+}
+
+
+def test_every_clock_is_in_the_table() -> None:
+    assert set(ENDS) == set(Clock)
+    assert all(RULES[starts].clock is clock for clock, (starts, _) in ENDS.items())
+
+
+@pytest.mark.parametrize("answer", ANSWERS, ids=str)
+@pytest.mark.parametrize("clock", Clock, ids=lambda c: c.name)
+def test_what_ends_each_clock(tmp_path: Path, clock: Clock, answer: Reason | str) -> None:
+    reason, ends = ENDS[clock]
+    video = ListedVideo(ListName.POLLER, "v")
+    reported = ReportedFailures(tmp_path / "reported.json")
+    start = datetime.now(UTC)
+    reported.note(video, reason, start)
+    halfway = start + timedelta(hours=1)
+    if answer == FETCH_WORKS:
+        reported.fetch_works(video)
+    elif answer == OTHER_UPLOAD_WORKS:
+        reported.upload_works("p")
+    elif answer == LEFT_THE_LIST:
+        reported.forget(video)
+    elif isinstance(answer, FailureReason | WaitReason):
+        if isinstance(answer, FailureReason):
+            reported.fetch_fails(answer)
+        reported.note(video, answer, halfway)
+
+    limit = RULES[reason].warn_after or RULES[reason].give_up_after
+    assert limit is not None
+    verdict = reported.verdict(video, reason, start.isoformat(), start + limit)
+
+    assert (verdict is Verdict.KEEP) == (answer in ends)
 
 
 # --- One message for one problem -----------------------------------------------------
@@ -836,6 +943,124 @@ def test_a_request_dropped_while_it_is_fetched_is_not_saved(
 
     assert world.client.saved == []
     assert world.app.bot.texts == []
+
+
+def test_a_request_replaced_while_its_fetch_fails_keeps_the_new_one(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v", waiting_since=_ago(days=20))
+
+    def fetch(*_args: object, **_kwargs: object) -> str:
+        blocked_list.put("v", overwrite_doc_uuid="old copy")
+        raise TranscriptUnplayable("v", "Private")  # for so long that it would be given up on
+
+    with patch("knowledger.pending_transcripts.fetch_transcript", fetch):
+        _check(blocked_list)
+
+    [entry] = blocked_list.store.load()
+    assert entry.overwrite_doc_uuid == "old copy"
+    assert world.app.bot.texts == []
+
+
+def test_a_watched_video_dropped_from_the_retry_queue_is_not_reported(
+    world: World,
+    poller: PollerLoop,
+) -> None:
+    """The poller moves it there, and reports at the end of its check."""
+    poller.put("a", "b")
+    world.client.refuses_with = ForbiddenError("no")
+
+    def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
+        if video_id == "b":  # "a" is done, and in the queue
+            [queued] = world.queue.peek()
+            assert asyncio.run(QueueProcessor(world.queue, world.reported).drop(queued.id))
+        return "the text"
+
+    with patch("knowledger.poller.fetch_transcript", fetch):
+        _check(poller)
+
+    [text] = world.app.bot.texts
+    assert "Title a" not in text
+    assert "Title b" in text
+
+
+def _put_one(blocked_list: BlockedListLoop) -> PendingTranscript:
+    blocked_list.put("v")
+    return blocked_list.store.load()[0]
+
+
+def _drop(world: World, blocked_list: BlockedListLoop, entry: PendingTranscript) -> Ending | None:
+    return asyncio.run(
+        drop_pending(blocked_list.store, world.queue, world.processor, world.reported, entry),
+    )
+
+
+def test_a_drop_that_comes_right_after_the_video_moved_asks_again(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """The check is done with it, so nobody remembers how it left the list."""
+    entry = _put_one(blocked_list)
+    world.client.refuses_with = BLOCK
+    _check(blocked_list)
+
+    assert _drop(world, blocked_list, entry) is Ending.MOVED
+    assert len(world.queue.peek()) == 1
+
+
+def test_a_second_drop_leaves_a_new_request_alone(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    entry = _put_one(blocked_list)
+
+    async def twice() -> list[Ending | None]:
+        store, reported = blocked_list.store, world.reported
+        work = store.work_on(entry)
+        async with work.lock:
+            taps = [
+                asyncio.create_task(
+                    drop_pending(store, world.queue, world.processor, reported, entry),
+                )
+                for _ in range(2)
+            ]
+            await asyncio.sleep(0)
+            QueueLoop(world).put("v")
+        return await asyncio.gather(*taps)
+
+    assert asyncio.run(twice()) == [Ending.DROPPED, None]
+    assert len(world.queue.peek()) == 1
+
+
+def test_a_queued_video_dropped_during_its_upload_is_not_reported(
+    world: World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With a dead token the run stops there, and goes straight to its report."""
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    world.clock.wait(hours=7)
+    uploading, tapped = threading.Event(), threading.Event()
+
+    def refuse(*_args: object) -> NoReturn:
+        uploading.set()
+        assert tapped.wait(5)
+        raise AuthError("expired")
+
+    monkeypatch.setattr(world.client, "list_docs", refuse)
+
+    async def both() -> QueueEntry | None:
+        check = asyncio.create_task(queue.run_once())
+        assert await asyncio.to_thread(uploading.wait, 5)
+        drop = asyncio.create_task(world.processor.drop(world.queue.peek()[0].id))
+        await asyncio.sleep(0)
+        tapped.set()
+        await check
+        return await drop
+
+    assert asyncio.run(both()) is not None
+    assert not any("Title v" in text for text in world.app.bot.texts)
 
 
 # --- The other files -----------------------------------------------------------------

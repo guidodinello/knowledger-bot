@@ -683,6 +683,11 @@ class TranscriptPoller:
 
     async def _report_failures(self) -> None:
         failures, self._failures = self._failures, []
+        # What this check moved to the retry queue can be dropped or saved from there meanwhile.
+        queued = {entry.listed for entry in self._queue.peek()}
+        failures = [
+            f for f in failures if f.video.list_name is not ListName.QUEUE or f.video in queued
+        ]
         await report_failures(self._app, self._config, self._reported, failures)
 
     async def _report_feeds(self) -> None:

@@ -277,6 +277,7 @@ class ReportedFailures:
         self._end_causes({*SETUP_REASONS, FailureReason.BLOCKED})
         if video in self._memory:
             self._memory[video].blocked_since = None
+            self._memory[video].no_transcript_since = None
         self._unmark(
             {m for m in self._marks if m.video == video and m.reason not in _NOT_ABOUT_THE_FETCH},
         )
@@ -317,9 +318,7 @@ class ReportedFailures:
         memory = self._memory.setdefault(video, _Memory())
         memory.last_problem = reason
         clock = RULES[reason].clock
-        if clock is not Clock.FIRST_FAILED_UPLOAD:
-            memory.upload_fails_since = None
-        elif memory.upload_fails_since is None:
+        if clock is Clock.FIRST_FAILED_UPLOAD and memory.upload_fails_since is None:
             memory.upload_fails_since = now
         if reason in _YOUTUBE_ANSWERED:
             memory.blocked_since = None
