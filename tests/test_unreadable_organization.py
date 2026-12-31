@@ -12,6 +12,7 @@ from typing import cast
 import pytest
 
 from knowledger.claude_client import ClaudeClient
+from knowledger.reported import CheckProblem
 from tests.conftest import (
     API,
     FIRST_ORG_UNREADABLE,
@@ -30,6 +31,11 @@ from tests.test_one_bad_video import (
 )
 from tests.test_one_bad_video import world as world  # fixtures
 
+DEAD_TOKEN = http_response(
+    HTTPStatus.FORBIDDEN,
+    {"error": {"details": {"error_code": "account_session_invalid"}}},
+)
+NEW_TOKEN = "sk-ant-sid01-new-synthetic"
 LOOPS = [PollerLoop, BlockedListLoop, QueueLoop]
 type AnyLoop = PollerLoop | BlockedListLoop | QueueLoop
 
@@ -48,7 +54,12 @@ def _real_client(world: World, claude_http: FakeClaudeHttp) -> None:
         claude_http.reply("GET", _docs(org_id), http_response(body=[]))
         claude_http.reply("POST", _docs(org_id), http_response(HTTPStatus.CREATED, {}))
     claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
-    world.client = cast(FakeClaudeClient, ClaudeClient("sk-ant-sid01-synthetic"))
+    world.client = _client("sk-ant-sid01-synthetic")
+
+
+def _client(token: str) -> FakeClaudeClient:
+    """A real client, where the harness has the type of its fake."""
+    return cast(FakeClaudeClient, ClaudeClient(token))
 
 
 def _check(loop: AnyLoop) -> None:
@@ -110,3 +121,65 @@ def test_a_long_wait_is_said_once(
     assert "The upload to claude.ai keeps failing" in text
     assert "Title v1" in text and "Title v2" in text
     assert make_loop(world).waiting == ["v1", "v2"]
+
+
+@pytest.mark.parametrize("restarts", [False, True], ids=["same-process", "restart"])
+@pytest.mark.parametrize(
+    ("make_loop", "problem"),
+    [
+        (PollerLoop, "finish checking"),
+        (BlockedListLoop, "upload to claude.ai keeps failing"),
+    ],
+)
+def test_a_new_token_does_not_hide_an_organization_that_cannot_be_read(
+    world: World,
+    claude_http: FakeClaudeHttp,
+    make_loop: type[PollerLoop | BlockedListLoop],
+    problem: str,
+    restarts: bool,
+) -> None:
+    def next_check() -> None:
+        if restarts:
+            world.restart()
+            world.client = _client(NEW_TOKEN)
+        _check(make_loop(world))
+
+    claude_http.reply("GET", "/organizations", DEAD_TOKEN)
+    loop = make_loop(world)
+    loop.put("v")
+    _check(loop)
+    [dead] = world.app.bot.texts
+    assert "session token has expired" in dead
+
+    claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
+    cast(ClaudeClient, world.client).update_token(NEW_TOKEN)
+    next_check()
+    world.clock.wait(hours=25)
+    next_check()
+    next_check()
+
+    [_, said] = world.app.bot.texts  # and no "Token accepted", because nothing can be saved
+    assert problem in said
+    assert world.fetched == []
+
+    claude_http.reply("GET", "/organizations", TWO_ORGS)
+    next_check()
+
+    assert make_loop(world).waiting == []
+    assert claude_http.calls("POST") == [f"{API}{_docs(ORG_ID)}"]
+    assert not any("Token accepted" in text for text in world.app.bot.texts)
+
+
+@pytest.mark.parametrize("make_loop", [PollerLoop, BlockedListLoop])
+def test_with_nothing_waiting_a_replaced_token_is_no_failed_check(
+    world: World,
+    claude_http: FakeClaudeHttp,
+    make_loop: type[PollerLoop | BlockedListLoop],
+) -> None:
+    world.reported.add_check_problem(CheckProblem.TOKEN_DEAD)
+
+    _check(make_loop(world))
+
+    assert claude_http.sent != []
+    assert world.app.bot.texts == []
+    assert not world.reported.has_check_problem(CheckProblem.TOKEN_DEAD)

@@ -208,6 +208,109 @@ def test_unfinished_overwrite_is_reported_also_with_a_dead_token(world: World) -
     assert world.client.looks == 0  # the list would be refused too
 
 
+# --- A project list that couldn't be asked for -------------------------------------------
+
+
+def _lose_the_list(world: World) -> None:
+    """claude.ai can't be reached, and no project list is in memory, as after a restart."""
+    world.client.has_projects = False
+    world.client.listing_fails_with = RequestException("timed out")
+
+
+def _get_the_list_back(world: World) -> None:
+    world.client.has_projects = True
+    world.client.listing_fails_with = None
+
+
+def test_a_list_that_works_ends_what_a_failed_one_counted(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v")
+    _lose_the_list(world)
+    _check(blocked_list)
+    _get_the_list_back(world)
+    world.errors["v"] = TranscriptTransportError("v")
+    _check(blocked_list)
+    world.clock.wait(hours=25)
+
+    _lose_the_list(world)
+    _check(blocked_list)
+
+    assert world.app.bot.texts == []
+
+
+def test_a_second_outage_of_the_list_is_reported_too(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """Nothing is uploaded in between, and the video stays in the list."""
+    blocked_list.put("v")
+    world.errors["v"] = TranscriptTransportError("v")
+    for _ in range(2):
+        _lose_the_list(world)
+        _check(blocked_list)
+        world.clock.wait(hours=25)
+        _check(blocked_list)
+        _get_the_list_back(world)
+        _check(blocked_list)
+
+    assert len(world.app.bot.texts) == 2
+    assert all("keeps failing" in text for text in world.app.bot.texts)
+
+
+@pytest.mark.parametrize("tried_before", [True, False], ids=["before", "with-the-old-list"])
+def test_a_list_that_works_does_not_end_an_upload_that_failed(
+    world: World,
+    blocked_list: BlockedListLoop,
+    tried_before: bool,
+) -> None:
+    blocked_list.put("v")
+    world.client.uploads_fail = True
+    if tried_before:
+        _check(blocked_list)
+        _lose_the_list(world)
+        _check(blocked_list)
+    else:
+        _lose_the_list(world)
+        _check(blocked_list)
+        world.client.has_projects = True  # something else loaded it, and then it's gone again
+        _check(blocked_list)
+    _get_the_list_back(world)
+    world.clock.wait(hours=25)
+
+    _check(blocked_list)
+
+    [text] = world.app.bot.texts
+    assert "keeps failing" in text
+
+
+def test_video_dropped_while_the_list_cannot_be_asked_for(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v1", "v2")
+    _lose_the_list(world)
+    _check(blocked_list)
+    dropped = asyncio.run(
+        drop_video(
+            blocked_list.store,
+            world.queue,
+            world.processor,
+            world.reported,
+            "p",
+            "v1",
+            overwrite_mentioned=False,
+        ),
+    )
+    assert dropped is DropResult.DROPPED
+    _get_the_list_back(world)
+
+    _check(blocked_list)
+
+    assert world.client.saved == ["text of v2"]
+
+
 def test_queued_upload_that_keeps_failing_is_reported_after_a_day(world: World) -> None:
     queue = QueueLoop(world)
     queue.put("v")

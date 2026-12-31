@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
-from .claude_client import AuthError, ClaudeClient, Project
+from .claude_client import AuthError, ClaudeClient, Project, UnreadableOrgError
 from .config import Config
 from .notify import notify, report_check_problem
 from .reported import CheckProblem, ReportedFailures
@@ -90,13 +90,24 @@ async def look_before_fetching(
 
     When claude.ai can't be reached, the check goes on with the last project list, unless the
     token was dead the last time. With no list either, the RequestException propagates, because
-    asking again would be a second request."""
+    asking again would be a second request.
+
+    An UnreadableOrgError is claude.ai answering, so it ends a dead token. There's no list to go
+    on with then."""
     if not is_anything_due and not reported.has_check_problem(CheckProblem.TOKEN_DEAD):
         return Look()
     try:
         projects = await asyncio.to_thread(client.fetch_projects)
     except AuthError as e:
         return await listing_refused(app, config, client, reported, e)
+    except UnreadableOrgError:
+        # The token works, but nothing can be saved, so "Token accepted" would be untrue.
+        if reported.has_check_problem(CheckProblem.TOKEN_DEAD):
+            reported.discard_check_problem(CheckProblem.TOKEN_DEAD)
+            reported.save()
+        if not is_anything_due:
+            return Look()
+        raise  # a failed check like any other
     except RequestException:
         if reported.has_check_problem(CheckProblem.TOKEN_DEAD):
             logger.warning("Could not reach claude.ai, and the token was dead; fetching nothing")

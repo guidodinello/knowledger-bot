@@ -416,7 +416,8 @@ async def _drain(
     left_before_failing: set[ListedVideo] = set()
 
     def note(failure: Failure) -> None:
-        reported.note(failure.video, failure.reason, datetime.now(UTC))
+        now = datetime.now(UTC)
+        reported.note(failure.video, failure.reason, now, upload_tried=waits_for is None)
         failures.append(failure)
 
     projects: set[str] | None = None
