@@ -328,8 +328,11 @@ def test_claude_unreachable_right_after_a_restart_is_asked_once_and_nothing_is_f
     world.client.has_projects = False
     world.client.listing_fails_with = RequestException("timed out")
 
-    with pytest.raises(RequestException):  # the loops log it and carry on
-        loop.check()
+    if isinstance(loop, PollerLoop):
+        with pytest.raises(RequestException):  # _check() reports it
+            loop.check()
+    else:
+        loop.check()  # it reports the videos itself, once they've waited long enough
 
     assert world.client.looks == 1
     assert world.fetched == []

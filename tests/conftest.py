@@ -152,6 +152,13 @@ def http_response(
     return response
 
 
+SECOND_ORG_ID = "org-2"
+_FIRST = {"uuid": ORG_ID, "capabilities": ["chat"]}
+_SECOND = {"uuid": SECOND_ORG_ID, "capabilities": ["chat"]}
+TWO_ORGS = http_response(body=[_FIRST, _SECOND])
+FIRST_ORG_UNREADABLE = http_response(body=[{"uuid": ORG_ID}, _SECOND])
+SECOND_ORG_UNREADABLE = http_response(body=[_FIRST, {"uuid": SECOND_ORG_ID}])
+
 # What a request gets: always the same, or worked out from the body that was sent.
 type Answer = Response | Exception | Callable[[str | None], Response]
 

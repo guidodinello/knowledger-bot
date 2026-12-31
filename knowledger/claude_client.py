@@ -32,6 +32,11 @@ class Doc(TypedDict):
     content: NotRequired[str]  # the whole text; missing if claude.ai didn't list one
 
 
+class UnreadableOrgError(RequestException):
+    """claude.ai listed an organization that can't be read. It answered, so the token works,
+    and the bot still can't tell which organization is its own."""
+
+
 def _is_project(entry: object) -> TypeGuard[Project]:
     return (
         isinstance(entry, dict)
@@ -147,11 +152,17 @@ class ClaudeClient:
 
     def get_org_id(self) -> str:
         """The account's first org with chats. An account can have several, and the bot has
-        always used the first."""
+        always used the first.
+
+        While one of them can't be read, raises UnreadableOrgError: it could be the first, and
+        the next one has other projects."""
         org_id = self._org_id_cache
         if org_id is None:
             with self._api() as api:
                 org_ids = api.orgs.chat_capable_ids()
+                unreadable = api.orgs.unreadable_ids()  # of the same listing, so no new request
+            if unreadable:
+                raise UnreadableOrgError("claude.ai listed an organization that can't be read")
             if not org_ids:
                 # Retried: an account without chats and an odd answer look the same here.
                 raise RequestException(
