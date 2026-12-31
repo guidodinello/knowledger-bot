@@ -1,5 +1,7 @@
 # YouTube Knowledge Capture Workflow
 
+**No longer true:** it describes the manual process from before the bot, and hosting on Fly.io.
+
 ## Overview
 
 This is a manual workflow for saving valuable information from YouTube videos into a Claude project's knowledge base.

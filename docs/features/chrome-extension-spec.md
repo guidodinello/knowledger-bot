@@ -1,5 +1,7 @@
 # Chrome Extension: Automatic Token Updater
 
+**Done in #7 and #55.** The extension is in [knowledger-token-updater](https://github.com/guidodinello/knowledger-token-updater).
+
 ## Implementation prompt
 
 Build a Manifest V3 Chrome extension that automatically updates the knowledger bot's Claude session token whenever the user logs into their Claude account on desktop. The extension requires zero user interaction after installation — logging into claude.ai is the only trigger.

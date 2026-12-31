@@ -1,5 +1,7 @@
 # Bug: LOG_LEVEL from .env Is Silently Ignored
 
+**Done in #10.**
+
 **Severity:** Low
 **Files:** `knowledger/logger.py:5`, `main.py`
 

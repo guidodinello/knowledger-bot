@@ -1,5 +1,7 @@
 # Chore: Move the Watch List Out of Git and Into `DATA_DIR`
 
+**Done in #66.**
+
 **Status:** In review.
 **Value:** Medium (stops every redeploy from wiping `/subscribe` edits and resolved
 channel ids, and takes personal subscriptions out of a public repo)

@@ -9,7 +9,6 @@ from curl_cffi.requests.exceptions import RequestException
 from telegram.error import TimedOut
 from telegram.ext import Application
 
-from knowledger.bot import drain_queue
 from knowledger.claude_client import AuthError, ClaudeClient
 from knowledger.config import (
     ClaudeSettings,
@@ -93,12 +92,13 @@ async def _drain(
     queue: Queue,
     processor: QueueProcessor | None = None,
 ) -> DrainResult:
-    """Cast the fakes to the real protocol types drain_queue expects — they satisfy the
-    subset of the interface it actually uses (bot.send_message / list_docs / upload_content /
-    delete_doc), but aren't nominal subclasses of Application / ClaudeClient."""
-    return await drain_queue(
-        cast(Application, app), config, cast(ClaudeClient, client), queue, processor
-    )
+    """Attempt every queued entry once, with `processor` or a new one.
+
+    The fakes are cast to the real types drain expects: they satisfy the subset of the
+    interface it actually uses (bot.send_message / list_docs / upload_content / delete_doc),
+    but aren't nominal subclasses of Application / ClaudeClient."""
+    proc = processor if processor is not None else QueueProcessor(queue)
+    return await proc.drain(cast(Application, app), config, cast(ClaudeClient, client))
 
 
 def _config(data_dir: Path) -> Config:

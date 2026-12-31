@@ -1,5 +1,7 @@
 # Bug: The Message-Length Cap Counts Python Characters, Telegram Counts UTF-16 Units
 
+**Done in #69.**
+
 **Severity:** Low
 **File:** `knowledger/telegram_format.py` (`cap_message`, `cap_plain_message`)
 

@@ -1,5 +1,7 @@
 # Bug: Auth Errors Before Project Selection Skip the Retry Queue Entirely
 
+**Done in #44.**
+
 **Severity:** Medium (silent data loss — a fetched-but-unsent request just vanishes)
 **Files:** `knowledger/bot.py` (`handle_youtube_url`, `handle_project_selection`), `knowledger/claude_client.py`
 

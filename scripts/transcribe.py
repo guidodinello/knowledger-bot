@@ -41,6 +41,7 @@ import subprocess  # nosec B404 - local CLI tool, not exposed to untrusted input
 import sys
 import tempfile
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -50,6 +51,16 @@ if TYPE_CHECKING:
 # The CrisperWhisper 2.0 sizes whose weights are under the non-commercial research licence.
 # The *_pro variants are commercial-licence only, so they are left out on purpose.
 MODEL_SIZES = ("small", "medium", "turbo", "large")
+
+
+@dataclass(frozen=True, slots=True)
+class TranscribeArgs:
+    url: str
+    output: Path | None
+    model: str
+    device: str | None
+    language: str | None
+    cookies_path: Path | None
 
 
 def _run_ytdlp(args: list[str], output_dir: Path) -> Path:
@@ -239,27 +250,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def parse_args(argv: Sequence[str] | None = None) -> TranscribeArgs:
+    args = build_parser().parse_args(argv)
+    return TranscribeArgs(
+        url=args.url,
+        output=Path(args.output) if args.output else None,
+        model=args.model,
+        device=args.device,
+        language=args.language,
+        cookies_path=Path(args.cookies) if args.cookies else None,
+    )
+
+
 def main() -> None:
-    args = build_parser().parse_args()
+    options = parse_args()
 
     logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 
-    cookies_path = Path(args.cookies) if args.cookies else None
+    cookies_path = options.cookies_path
     if cookies_path is not None and not cookies_path.exists():
         raise FileNotFoundError(f"Cookies file not found: {cookies_path}")
     with tempfile.TemporaryDirectory(prefix="whisper_") as tmp:
-        audio_path = download_audio(args.url, Path(tmp), cookies_path=cookies_path)
+        audio_path = download_audio(options.url, Path(tmp), cookies_path=cookies_path)
         text = transcribe(
             audio_path,
-            model_size=args.model,
-            device=args.device,
-            language=args.language,
+            model_size=options.model,
+            device=options.device,
+            language=options.language,
         )
 
-    if args.output:
-        out_path = Path(args.output)
-        out_path.write_text(text, encoding="utf-8")
-        print(f"Saved to {out_path}")
+    if options.output:
+        options.output.write_text(text, encoding="utf-8")
+        print(f"Saved to {options.output}")
     else:
         sys.stdout.write(text)
         sys.stdout.write("\n")

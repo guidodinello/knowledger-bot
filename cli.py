@@ -3,6 +3,8 @@
 import argparse
 import os
 import sys
+from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from curl_cffi.requests.exceptions import RequestException
@@ -18,6 +20,32 @@ from knowledger.upload_service import (
     Uploaded,
 )
 from knowledger.youtube import build_doc_name, extract_video_id, fetch_video_metadata
+
+
+@dataclass(frozen=True, slots=True)
+class CliArgs:
+    url: str
+    project: str | None
+    # From --cookies, or from YOUTUBE_COOKIES_PATH without it.
+    cookies_path: Path | None
+
+
+def parse_args(argv: Sequence[str] | None = None) -> CliArgs:
+    parser = argparse.ArgumentParser(description="Upload a YouTube transcript to a Claude project")
+    parser.add_argument("url", help="YouTube video URL")
+    parser.add_argument(
+        "--project",
+        metavar="NAME",
+        help="Claude project name (prompts if omitted)",
+    )
+    parser.add_argument("--cookies", metavar="PATH", help="Path to YouTube cookies file")
+    args = parser.parse_args(argv)
+    cookies = args.cookies or os.getenv("YOUTUBE_COOKIES_PATH")
+    return CliArgs(
+        url=args.url,
+        project=args.project,
+        cookies_path=Path(cookies) if cookies else None,
+    )
 
 
 def _pick_project(client: ClaudeClient, name: str | None) -> tuple[str, str]:
@@ -61,31 +89,19 @@ def _pick_project(client: ClaudeClient, name: str | None) -> tuple[str, str]:
 def main() -> None:
     load_dotenv(override=True)
 
-    parser = argparse.ArgumentParser(description="Upload a YouTube transcript to a Claude project")
-    parser.add_argument("url", help="YouTube video URL")
-    parser.add_argument(
-        "--project",
-        metavar="NAME",
-        help="Claude project name (prompts if omitted)",
-    )
-    parser.add_argument("--cookies", metavar="PATH", help="Path to YouTube cookies file")
-    args = parser.parse_args()
+    options = parse_args()
 
     session_token = os.getenv("CLAUDE_SESSION_TOKEN")
     if not session_token:
         print("Error: CLAUDE_SESSION_TOKEN is not set.", file=sys.stderr)
         sys.exit(1)
 
-    video_id = extract_video_id(args.url)
+    video_id = extract_video_id(options.url)
     if not video_id:
-        print(f"Error: could not parse a video ID from '{args.url}'.", file=sys.stderr)
+        print(f"Error: could not parse a video ID from '{options.url}'.", file=sys.stderr)
         sys.exit(1)
 
-    cookies_path = (
-        Path(args.cookies)
-        if args.cookies
-        else (Path(p) if (p := os.getenv("YOUTUBE_COOKIES_PATH")) else None)
-    )
+    cookies_path = options.cookies_path
     if cookies_path is not None and not cookies_path.exists():
         print(f"Error: cookies file not found: {cookies_path}", file=sys.stderr)
         sys.exit(1)
@@ -94,7 +110,7 @@ def main() -> None:
 
     print("Fetching video metadata...")
     try:
-        metadata = fetch_video_metadata(args.url)
+        metadata = fetch_video_metadata(options.url)
     except (RequestException, ValueError) as e:
         print(f"Error fetching video info: {e}", file=sys.stderr)
         sys.exit(1)
@@ -103,7 +119,7 @@ def main() -> None:
     print(f"Channel: {metadata.channel_name}")
 
     try:
-        project_id, project_name = _pick_project(client, args.project)
+        project_id, project_name = _pick_project(client, options.project)
     except AuthError as e:
         print(f"Auth error: {e}", file=sys.stderr)
         sys.exit(1)

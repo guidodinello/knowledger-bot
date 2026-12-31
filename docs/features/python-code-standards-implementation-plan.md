@@ -1,3 +1,5 @@
+**Done in #36, #37, #146 and #172.** Fetching inside the upload service is #142. The separate token-update service and forced disk writes were dropped (#136).
+
 Implementation Plan — Python Code Standards Audit
 
 harness: kiro-cli

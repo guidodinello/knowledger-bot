@@ -1,3 +1,4 @@
+**Done in #44, #47, #48, #49, #50, #53, #57 and #66.** The two screenshots were never in git.
 
 - fix formatting, add uploaded timestamp to pending so i know when were those uploaded ![evidence](./image.png)
   → refined: [bugs/inqueue-markdown-italics.md](../bugs/inqueue-markdown-italics.md), [features/inqueue-redesign.md](../features/inqueue-redesign.md)

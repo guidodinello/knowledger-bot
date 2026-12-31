@@ -1,5 +1,7 @@
 # Bug: VTT Cue Sequence Numbers Bleed into Transcript
 
+**Done in #10. `invidious.py` was removed in #14.**
+
 **Severity:** Low
 **File:** `knowledger/invidious.py:22-35`
 

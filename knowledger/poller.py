@@ -497,9 +497,9 @@ async def sync_channels(
 
     await asyncio.to_thread(_resolve_missing_ids, channels, path, proxy)
 
-    # Drop seeded-markers for channels no longer watched. Removing a channel by hand and
-    # re-adding it later is the documented flow (there is no /unsubscribe), and a stale
-    # marker would skip seeding on the way back in — uploading the whole gap period.
+    # Drop seeded-markers for channels no longer watched. A channel removed with /unsubscribe
+    # or by hand can be added again later, and a stale marker would skip seeding on the way
+    # back in — uploading the whole gap period.
     # The marker of a channel left out by a bad row has to stay: seeding it again once the
     # row is fixed would mark what it posted meanwhile as seen.
     watched = {ch.channel_id for ch in channels if ch.channel_id}
