@@ -96,8 +96,9 @@ def _kind(reason: Reason) -> Reason:
 class ReportedFailures:
     """One instance is shared by the three loops and the chat handlers.
 
-    A video is named at most once for each reason. A problem that several videos share is one
-    message while it lasts. The videos that message didn't name can still be reported later, if
+    A video isn't named again for the same reason, unless it left its list or, for a reason about
+    getting its transcript, a fetch worked. A problem that several videos share is one message
+    while it lasts. The videos that message didn't name can still be reported later, if
     the problem ends for the others and not for them.
 
     A report is marked before it's sent, so that two loops can't both send it. It's only
@@ -283,7 +284,7 @@ class ReportedFailures:
         )
 
     def listing_works(self) -> None:
-        self._end_causes({WaitReason.LISTING_REFUSED})
+        self._end_causes({WaitReason.LISTING_REFUSED, WaitReason.CLAUDE_BLOCKED})
 
     def project_found(self, about: str) -> None:
         """In a fresh project list."""

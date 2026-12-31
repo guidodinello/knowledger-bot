@@ -102,15 +102,15 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 - The project list is cached at startup; use `/refresh` to pick up new projects without restarting.
 - The auto-upload watch list (`channels.json` under `DATA_DIR`) is re-read on every poll, so `/subscribe` — or an edit by hand — takes effect within one `POLL_INTERVAL_SECONDS` without a restart. A newly watched channel is baseline-seeded: its existing videos are marked as seen, so only what it posts from then on gets uploaded.
 - A row of `channels.json` that can't be used (a missing or unknown field, or a value that isn't text) never stops the bot. While it runs, it refuses the edit, keeps the list it had and tells you which row is wrong. If it starts with a bad row, it watches the other channels, and the videos already waiting from the one left out stay queued. Either way, `/subscribe`, `/unsubscribe` and `/subscribed` don't work until the row is fixed. A file that isn't a valid JSON list does stop the bot at startup.
-- What can't be saved yet is retried at every check. When it lasts, the bot sends one message with the reason, and doesn't repeat it, not even after a restart. If the problem ends and comes back, a video already named for that reason isn't named again, but broken settings, a feed or a dead token are:
+- What can't be saved yet is retried at every check. After the time in the table, the bot sends one message with the reason, and a restart doesn't repeat it. If the problem ends and comes back, a video already named for that reason isn't named again, unless its transcript could be read in between and the reason is about getting it. Broken settings, a feed or a dead token are reported each time:
 
   | What is failing | Message | Given up on |
   |---|---|---|
   | No captions, or the video no longer exists | when it gives up | 3 days after YouTube first says so |
   | YouTube won't play it (private, removed, or a stream that hasn't started) | after 3 days | after 14 days |
   | YouTube blocks the requests or doesn't answer | after 2 days | never |
-  | Something blocks the way to claude.ai | after 2 days | never |
-  | The upload to claude.ai fails | after 24 hours | never |
+  | Something blocks the way to claude.ai | 2 days after the video's first failed upload, if it fails again | never |
+  | The upload to claude.ai fails | 24 hours after the video's first failed upload, if it fails again | never |
   | An overwrite isn't finished, so the project may have no copy | after 6 hours | never |
   | The project is gone or refused, broken settings, or an unexpected error | at once | never |
   | A watched channel's feed can't be read | after 24 hours | never |

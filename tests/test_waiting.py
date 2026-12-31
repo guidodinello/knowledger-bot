@@ -5,7 +5,6 @@ The loops run for real, as in test_one_bad_video.py, with a clock that can be mo
 
 import asyncio
 import json
-import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -16,9 +15,8 @@ import pytest
 from claude_client import AuthError, CloudflareChallengeError, ForbiddenError
 from curl_cffi.requests.exceptions import RequestException
 
-from knowledger.pending_transcripts import Ending, PendingTranscript, drop_pending
+from knowledger.pending_transcripts import DropResult, drop_video
 from knowledger.poller import Channel, PendingVideo, save_channels
-from knowledger.queue import QueueEntry
 from knowledger.queue_processor import QueueProcessor
 from knowledger.reported import CheckProblem, ListedVideo, ListName, ReportedFailures
 from knowledger.transcript import (
@@ -415,6 +413,26 @@ def test_a_block_is_one_message_for_every_list(
     _check(blocked_list)
 
     assert len(world.app.bot.texts) == 1
+
+
+def test_a_second_block_of_claude_is_reported_if_the_project_list_worked_in_between(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    """Nothing was uploaded between them, and the video named the first time is still there."""
+    queue = QueueLoop(world)
+    world.client.refuses_with = BLOCK
+    for video in "ab":
+        queue.put(video)
+        _check(queue)
+        world.clock.wait(days=2)
+        _check(queue)
+        assert f"Title {video}" in world.app.bot.texts[-1]
+        blocked_list.put("c", waiting_since=_ago())
+        world.errors["c"] = TranscriptUnavailable("c")
+        _check(blocked_list)  # gets the project list
+
+    assert len(world.app.bot.texts) == 2
 
 
 def test_a_video_is_named_once_when_the_block_comes_and_goes(
@@ -935,7 +953,7 @@ def test_a_request_dropped_while_it_is_fetched_is_not_saved(
     blocked_list.put("v")
 
     def fetch(*_args: object, **_kwargs: object) -> str:
-        blocked_list.store.remove("p", "v")
+        blocked_list.store.remove(blocked_list.store.load()[0])
         return "the text"
 
     with patch("knowledger.pending_transcripts.fetch_transcript", fetch):
@@ -985,82 +1003,98 @@ def test_a_watched_video_dropped_from_the_retry_queue_is_not_reported(
     assert "Title b" in text
 
 
-def _put_one(blocked_list: BlockedListLoop) -> PendingTranscript:
-    blocked_list.put("v")
-    return blocked_list.store.load()[0]
-
-
-def _drop(world: World, blocked_list: BlockedListLoop, entry: PendingTranscript) -> Ending | None:
-    return asyncio.run(
-        drop_pending(blocked_list.store, world.queue, world.processor, world.reported, entry),
-    )
-
-
-def test_a_drop_that_comes_right_after_the_video_moved_asks_again(
+@pytest.mark.parametrize("refusal", [None, AuthError("expired")], ids=["saved", "moved"])
+def test_an_overwrite_asked_for_during_an_upload_stays(
     world: World,
     blocked_list: BlockedListLoop,
+    monkeypatch: pytest.MonkeyPatch,
+    refusal: AuthError | None,
 ) -> None:
-    """The check is done with it, so nobody remembers how it left the list."""
-    entry = _put_one(blocked_list)
-    world.client.refuses_with = BLOCK
+    blocked_list.put("v")
+
+    def list_docs(_project_id: str) -> list[dict]:
+        blocked_list.put("v", overwrite_doc_uuid="old copy")
+        if refusal is not None:
+            raise refusal
+        return []
+
+    monkeypatch.setattr(world.client, "list_docs", list_docs)
     _check(blocked_list)
 
-    assert _drop(world, blocked_list, entry) is Ending.MOVED
-    assert len(world.queue.peek()) == 1
+    [entry] = blocked_list.store.load()
+    assert entry.overwrite_doc_uuid == "old copy"
 
 
-def test_a_second_drop_leaves_a_new_request_alone(
+def test_a_drop_does_not_answer_with_an_upload_that_ended_before_it(
     world: World,
     blocked_list: BlockedListLoop,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    entry = _put_one(blocked_list)
+    """The check has saved "v" and is still sending its report about "bad"."""
+    blocked_list.put("bad", "v")
+    world.errors["bad"] = TranscriptUnexpectedError("bad")
+    results: list[DropResult | None] = []
 
-    async def twice() -> list[Ending | None]:
-        store, reported = blocked_list.store, world.reported
-        work = store.work_on(entry)
-        async with work.lock:
-            taps = [
-                asyncio.create_task(
-                    drop_pending(store, world.queue, world.processor, reported, entry),
-                )
-                for _ in range(2)
-            ]
-            await asyncio.sleep(0)
-            QueueLoop(world).put("v")
-        return await asyncio.gather(*taps)
+    async def send_message(_chat_id: int, text: str, **_options: object) -> None:
+        if "Title bad" in text:
+            QueueLoop(world).put("v", overwrite_doc_uuid="old copy")
+            result = await drop_video(
+                blocked_list.store,
+                world.queue,
+                world.processor,
+                world.reported,
+                "p",
+                "v",
+                overwrite_mentioned=True,
+            )
+            results.append(result)
 
-    assert asyncio.run(twice()) == [Ending.DROPPED, None]
-    assert len(world.queue.peek()) == 1
+    monkeypatch.setattr(world.app.bot, "send_message", send_message)
+    _check(blocked_list)
+
+    assert world.client.saved == ["text of v"]
+    assert results == [DropResult.DROPPED_WITH_TRANSCRIPT]
 
 
-def test_a_queued_video_dropped_during_its_upload_is_not_reported(
+def test_a_crash_after_the_video_left_the_blocked_list_is_reported(
+    world: World,
+    blocked_list: BlockedListLoop,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nothing else would say what became of it: it's in no list any more."""
+    blocked_list.put("v", overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = ["Doc Title v"]
+
+    def crash(*_args: object) -> NoReturn:
+        raise KeyError("a bug nobody expected")
+
+    monkeypatch.setattr("knowledger.pending_transcripts.project_names", crash)
+    _check(blocked_list)
+
+    assert blocked_list.waiting == []
+    assert world.queue.peek() == []
+    [text] = world.app.bot.texts
+    assert "went wrong with this video" in text
+
+
+def test_a_queued_video_dropped_before_the_report_is_not_in_it(
     world: World,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With a dead token the run stops there, and goes straight to its report."""
     queue = QueueLoop(world)
-    queue.put("v", overwrite_doc_uuid="old copy")
-    world.clock.wait(hours=7)
-    uploading, tapped = threading.Event(), threading.Event()
+    queue.put("a", "b")
+    world.client.refuses_with = ForbiddenError("no")
 
-    def refuse(*_args: object) -> NoReturn:
-        uploading.set()
-        assert tapped.wait(5)
-        raise AuthError("expired")
+    def fetch_projects() -> list[dict]:  # between the uploads and the report
+        world.queue.ack(world.queue.peek()[0].id)
+        return world.client.projects
 
-    monkeypatch.setattr(world.client, "list_docs", refuse)
+    monkeypatch.setattr(world.client, "fetch_projects", fetch_projects)
+    _check(queue)
 
-    async def both() -> QueueEntry | None:
-        check = asyncio.create_task(queue.run_once())
-        assert await asyncio.to_thread(uploading.wait, 5)
-        drop = asyncio.create_task(world.processor.drop(world.queue.peek()[0].id))
-        await asyncio.sleep(0)
-        tapped.set()
-        await check
-        return await drop
-
-    assert asyncio.run(both()) is not None
-    assert not any("Title v" in text for text in world.app.bot.texts)
+    [text] = world.app.bot.texts
+    assert "Title a" not in text
+    assert "Title b" in text
 
 
 # --- The other files -----------------------------------------------------------------

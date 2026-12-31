@@ -33,10 +33,10 @@ from .claude_access import LISTING_REFUSALS, WakeUps
 from .claude_client import AuthError, ClaudeClient, Doc, Project
 from .config import Config, load_persisted_projects
 from .pending_transcripts import (
-    Ending,
+    DropResult,
     PendingTranscript,
     PendingTranscriptStore,
-    drop_pending,
+    drop_video,
 )
 from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
@@ -968,58 +968,53 @@ async def handle_youtube_url(update: Update, context: CustomContext, user: User)
 
 _DROP_PREFIX = "drop:"  # asks before dropping; routes the callbacks of both steps
 _DROP_CONFIRMED_PREFIX = "drop!:"
+# The same, after a question that mentioned an unfinished overwrite.
+_DROP_OVERWRITE_CONFIRMED_PREFIX = "drop!!:"
 _DROP_KEEP = "drop:keep"
 _DROP_MAX_BUTTONS = 50  # Telegram allows 100 in a message
-_NOTHING_TO_DROP = "It isn't waiting any more: it was saved, or dropped already."
+_DROP_ANSWERS = {
+    DropResult.DROPPED: "🗑 Dropped",
+    DropResult.DROPPED_WITH_TRANSCRIPT: "🗑 Dropped, with its transcript",
+    DropResult.SAVED: "Too late to drop it: I was saving it, and it's saved now.",
+}
 
 type _Waiting = QueueEntry | PendingTranscript
 
 
-def _drop_key(entry: _Waiting) -> str:
-    """What identifies an entry in a button. Telegram allows 64 bytes, and ids are at most a
-    36-character project and an 11-character video."""
-    if isinstance(entry, QueueEntry):
-        return f"q:{entry.id}"
-    return f"b:{entry.project_id}:{entry.video_id}"
+def _all_waiting(context: CustomContext) -> dict[str, _Waiting]:
+    """One entry for each project and video, by what identifies it in a button. For a video in
+    both lists it's the retry queue's, because more is lost with that one.
+
+    Telegram allows 64 bytes in a button, and an id has at most 36 + 1 + 11."""
+    entries = (*context.bot_data["pending_transcripts"].load(), *context.bot_data["queue"].peek())
+    return {f"{entry.project_id}:{entry.video_id}": entry for entry in entries}
 
 
-def _all_waiting(context: CustomContext) -> list[_Waiting]:
-    return [*context.bot_data["queue"].peek(), *context.bot_data["pending_transcripts"].load()]
-
-
-def _find_waiting(context: CustomContext, key: str) -> _Waiting | None:
-    """The entry of a button. If it has moved from the blocked list to the retry queue since the
-    button was sent, the one there, whose key is another. Entries never move the other way."""
-    waiting = _all_waiting(context)
-    exact = next((entry for entry in waiting if _drop_key(entry) == key), None)
-    if exact is not None or not key.startswith("b:"):
-        return exact
-    _, project_id, video_id = key.split(":", 2)
-    return context.bot_data["queue"].find(project_id, video_id)
+def _is_unfinished_overwrite(entry: _Waiting) -> bool:
+    return isinstance(entry, QueueEntry) and entry.overwrite_doc_uuid is not None
 
 
 async def _projects_to_name(context: CustomContext) -> dict[str, str]:
-    """The project of each entry whose video waits more than once, by key: without it, they would
-    look the same."""
+    """The project's name for each video that waits for several projects, by the button's id."""
     waiting = _all_waiting(context)
-    times = Counter(entry.video_id for entry in waiting)
-    repeated = [entry for entry in waiting if times[entry.video_id] > 1]
+    times = Counter(entry.video_id for entry in waiting.values())
+    repeated = {key: e.project_id for key, e in waiting.items() if times[e.video_id] > 1}
     if not repeated:
         return {}
     names = await project_names(context.bot_data["claude_client"], context.bot_data["config"])
-    return {_drop_key(e): names.get(e.project_id, e.project_id) for e in repeated}
+    return {key: names.get(project_id, project_id) for key, project_id in repeated.items()}
 
 
-async def _drop_subject(context: CustomContext, entry: _Waiting) -> str:
-    text = _entry_subject(entry)
-    project = (await _projects_to_name(context)).get(_drop_key(entry))
+async def _drop_subject(context: CustomContext, key: str, entry: _Waiting) -> str:
+    text = subject(entry.video_title, entry.channel_name, entry.video_id)
+    project = (await _projects_to_name(context)).get(key)
     return text if project is None else f"{text}\nProject: {bold(project)}"
 
 
 def _what_is_lost(entry: _Waiting) -> str:
     if isinstance(entry, PendingTranscript):
         return "I never got its transcript, so nothing else is lost."
-    if entry.overwrite_doc_uuid is not None:
+    if _is_unfinished_overwrite(entry):
         return (
             "This is a replacement that isn't finished. The old copy may already be deleted, so "
             "you could end up with none."
@@ -1033,27 +1028,21 @@ async def cmd_drop(update: Update, context: CustomContext, user: User) -> None:
     their fix is another project for the channel."""
     if update.message is None:
         return
-    entries = _all_waiting(context)
-    if not entries:
+    waiting = _all_waiting(context)
+    if not waiting:
         await update.message.reply_text("There's nothing to drop.")
         return
     projects = await _projects_to_name(context)
 
-    def label(entry: _Waiting) -> str:
-        project = projects.get(_drop_key(entry))
+    def label(key: str, entry: _Waiting) -> str:
         title = truncate(entry.video_title)
-        return title if project is None else f"{title} → {truncate(project)}"
+        return f"{title} → {truncate(projects[key])}" if key in projects else title
 
     keyboard = [
-        [
-            InlineKeyboardButton(
-                label(entry),
-                callback_data=f"{_DROP_PREFIX}{_drop_key(entry)}",
-            ),
-        ]
-        for entry in entries[:_DROP_MAX_BUTTONS]
+        [InlineKeyboardButton(label(key, entry), callback_data=f"{_DROP_PREFIX}{key}")]
+        for key, entry in list(waiting.items())[:_DROP_MAX_BUTTONS]
     ]
-    more = len(entries) - len(keyboard)
+    more = len(waiting) - len(keyboard)
     await update.message.reply_text(
         "Which video should I stop trying to save?"
         + (f" ({more} more not shown.)" if more else ""),
@@ -1072,23 +1061,29 @@ async def handle_drop_selection(update: Update, context: CustomContext, user: Us
     if query.data == _DROP_KEEP:
         await query.edit_message_text("Nothing was dropped.")
         return
-    entry = _find_waiting(context, query.data.removeprefix(_DROP_PREFIX))
+    await _ask_to_drop(query, context, query.data.removeprefix(_DROP_PREFIX))
+
+
+async def _ask_to_drop(query: CallbackQuery, context: CustomContext, key: str) -> None:
+    entry = _all_waiting(context).get(key)
     if entry is None:
-        await query.edit_message_text(_NOTHING_TO_DROP)
+        await query.edit_message_text(
+            "It isn't waiting any more: it was saved, dropped or given up on.",
+        )
         return
-    await _ask_to_drop(query, context, entry)
-
-
-async def _ask_to_drop(query: CallbackQuery, context: CustomContext, entry: _Waiting) -> None:
-    confirm = f"{_DROP_CONFIRMED_PREFIX}{_drop_key(entry)}"
+    prefix = (
+        _DROP_OVERWRITE_CONFIRMED_PREFIX
+        if _is_unfinished_overwrite(entry)
+        else _DROP_CONFIRMED_PREFIX
+    )
     keyboard = [
         [
             InlineKeyboardButton("Keep it", callback_data=_DROP_KEEP),
-            InlineKeyboardButton("Drop it", callback_data=confirm),
+            InlineKeyboardButton("Drop it", callback_data=f"{prefix}{key}"),
         ],
     ]
     await query.edit_message_text(
-        f"Stop trying to save this video?\n{await _drop_subject(context, entry)}\n\n"
+        f"Stop trying to save this video?\n{await _drop_subject(context, key, entry)}\n\n"
         f"{_what_is_lost(entry)}",
         parse_mode=PARSE_MODE,
         reply_markup=InlineKeyboardMarkup(keyboard),
@@ -1098,68 +1093,40 @@ async def _ask_to_drop(query: CallbackQuery, context: CustomContext, entry: _Wai
 
 @_require_auth
 async def handle_drop_confirmed(update: Update, context: CustomContext, user: User) -> None:
-    """Waits for the check or the upload that is working on the entry, and then says what really
-    happened to it."""
+    """Waits for whatever is working on the video, and then says what really happened to it."""
     query = update.callback_query
     if query is None or query.data is None:
         return
     await query.answer()
+    await query.edit_message_text("Dropping…")  # no buttons, so nothing else can be tapped
 
-    key = query.data.removeprefix(_DROP_CONFIRMED_PREFIX)
-    entry = _find_waiting(context, key)
-    if entry is None:
-        await query.edit_message_text(_NOTHING_TO_DROP)
-        return
-    if _drop_key(entry) != key:  # it moved, so what is lost isn't what the question said
-        await _ask_to_drop(query, context, entry)
-        return
-    subject_line = await _drop_subject(context, entry)
-    ending = await _drop(context, entry)
-    logger.info(
-        "Asked to drop %s from project %s: %s",
-        entry.video_id,
-        entry.project_id,
-        ending.name if ending else "it had already left",
+    overwrite_mentioned = query.data.startswith(_DROP_OVERWRITE_CONFIRMED_PREFIX)
+    key = query.data.removeprefix(
+        _DROP_OVERWRITE_CONFIRMED_PREFIX if overwrite_mentioned else _DROP_CONFIRMED_PREFIX,
     )
-    match ending:
-        case Ending.DROPPED:
-            answer = f"🗑 Dropped\n{subject_line}"
-        case Ending.DROPPED_WITH_TRANSCRIPT:
-            answer = (
-                f"🗑 Dropped\n{subject_line}\n\n"
-                "I had just got its transcript, and I dropped that too."
-            )
-        case Ending.SAVED:
-            answer = f"Too late to drop it: I was saving it, and it's saved now.\n{subject_line}"
-        case Ending.GIVEN_UP:
-            answer = f"I had already stopped trying to save it.\n{subject_line}"
-        case Ending.MOVED if (moved := _find_waiting(context, key)) is not None:
-            await _ask_to_drop(query, context, moved)
-            return
-        case _:
-            answer = _NOTHING_TO_DROP
+    entry = _all_waiting(context).get(key)
+    if entry is None:
+        await _ask_to_drop(query, context, key)  # says that it isn't waiting any more
+        return
+    subject_line = await _drop_subject(context, key, entry)
+    result = await drop_video(
+        context.bot_data["pending_transcripts"],
+        context.bot_data["queue"],
+        context.bot_data["queue_processor"],
+        context.bot_data["reported_failures"],
+        entry.project_id,
+        entry.video_id,
+        overwrite_mentioned=overwrite_mentioned,
+    )
+    logger.info("Asked to drop %s: %s", key, result.name if result else "nothing removed")
+    if result is None:
+        await _ask_to_drop(query, context, key)
+        return
     await query.edit_message_text(
-        answer,
+        f"{_DROP_ANSWERS[result]}\n{subject_line}",
         parse_mode=PARSE_MODE,
         link_preview_options=NO_PREVIEW,
     )
-
-
-async def _drop(context: CustomContext, entry: _Waiting) -> Ending | None:
-    processor = context.bot_data["queue_processor"]
-    if isinstance(entry, QueueEntry):
-        return Ending.DROPPED if await processor.drop(entry.id) is not None else None
-    return await drop_pending(
-        context.bot_data["pending_transcripts"],
-        context.bot_data["queue"],
-        processor,
-        context.bot_data["reported_failures"],
-        entry,
-    )
-
-
-def _entry_subject(entry: _Waiting) -> str:
-    return subject(entry.video_title, entry.channel_name, entry.video_id)
 
 
 # What to do about a queued video when the token is dead, and what happens then.
@@ -1687,7 +1654,10 @@ def build_application(config: Config) -> BotApp:
     )
     app.add_handler(CallbackQueryHandler(handle_drop_selection, pattern=f"^{_DROP_PREFIX}"))
     app.add_handler(
-        CallbackQueryHandler(handle_drop_confirmed, pattern=f"^{_DROP_CONFIRMED_PREFIX}"),
+        CallbackQueryHandler(
+            handle_drop_confirmed,
+            pattern=f"^({_DROP_CONFIRMED_PREFIX}|{_DROP_OVERWRITE_CONFIRMED_PREFIX})",
+        ),
     )
     app.add_handler(CallbackQueryHandler(handle_project_selection))
     app.add_error_handler(handle_error)

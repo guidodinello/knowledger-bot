@@ -149,9 +149,6 @@ class QueueProcessor:
         projects: set[str] | None = None
         if any(reason not in _SAY_NOTHING_OF_THE_PROJECT for _, reason in failed):
             projects = await _fresh_project_ids(client)
-        # A drop that is waiting goes first: the lock is given in the order it was asked for.
-        async with self._lock:
-            pass
         now = datetime.now(UTC)
         still_queued = {entry.id for entry in self._queue.peek()}
         failures: list[Failure] = []

@@ -929,9 +929,10 @@ def _drop_during_a_check(
     working_on: str = "a",
     fails_with: Exception | None = None,
     others_fail_with: Exception | None = None,
-) -> tuple[str, bool]:
+) -> tuple[str, Message]:
     """Tap "Drop it" for one video while the check is fetching the transcript of another, or
-    of the same one. Returns the bot's answer, and whether it came before the fetch ended."""
+    of the same one. Returns the bot's answer, and how that message read before the fetch
+    ended."""
     fetching, tap_seen = threading.Event(), threading.Event()
 
     def fetch(video_id: str, *_args: object, **_kwargs: object) -> str:
@@ -948,17 +949,18 @@ def _drop_during_a_check(
     chat.tap(f"Title {tapped}")
     message_id, update = chat.tap_update("Drop it")
 
-    async def both() -> bool:
+    async def both() -> Message:
         check = asyncio.create_task(_check_blocked_list(chat, config))
         assert await asyncio.to_thread(fetching.wait, 5)
         tap = asyncio.create_task(chat.app.process_update(update))
-        done, _ = await asyncio.wait({tap}, timeout=0.2)
+        await asyncio.wait({tap}, timeout=0.2)
+        meanwhile = replace(chat.telegram.messages[message_id])
         tap_seen.set()
         await asyncio.gather(check, tap)
-        return bool(done)
+        return meanwhile
 
-    answered_first = chat.runner.run(both())
-    return chat.telegram.messages[message_id].text, answered_first
+    meanwhile = chat.runner.run(both())
+    return chat.telegram.messages[message_id].text, meanwhile
 
 
 def test_drop_with_nothing_waiting(chat: Chat) -> None:
@@ -973,7 +975,7 @@ def test_drop_removes_the_video_it_was_asked_about_and_no_other(
     _write_queue(config, _saved_entry("a"), _saved_entry("b"))
     store = _blocked_store(config, "0123456789c", "0123456789d")
     chat.send("/drop")
-    assert chat.buttons() == ["Title a", "Title b", "Title 0123456789c", "Title 0123456789d"]
+    assert set(chat.buttons()) == {"Title a", "Title b", "Title 0123456789c", "Title 0123456789d"}
 
     assert "YouTube may not give it again" in chat.tap("Title a")
     assert "🗑 Dropped" in chat.tap("Drop it")
@@ -1013,6 +1015,101 @@ def test_drop_of_a_video_that_was_saved_meanwhile_says_so(
     assert "It isn't waiting any more" in chat.tap(label)
 
 
+@pytest.mark.parametrize("asked_while_in", ["retry-queue", "blocked-list"])
+def test_a_dropped_video_leaves_both_lists(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    asked_while_in: str,
+) -> None:
+    """Its link was sent again while it was in the queue, and YouTube was blocking then."""
+    monkeypatch.setattr(
+        "knowledger.pending_transcripts.fetch_transcript",
+        lambda *_args, **_kwargs: "the text",
+    )
+    if asked_while_in == "retry-queue":
+        _write_queue(config, _saved_entry("a"))
+    else:
+        _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    chat.tap("Title a")
+    _write_queue(config, _saved_entry("a"))
+    _blocked_store(config, "a", project_id="p1")
+
+    assert "🗑 Dropped, with its transcript" in chat.tap("Drop it")
+
+    assert "nothing to drop" in chat.send("/drop")
+    chat.send("/refresh")
+    chat.runner.run(_check_blocked_list(chat, config))
+    assert _uploaded_names(claude_http) == []
+
+
+def test_a_video_in_both_lists_is_one_button_and_the_question_says_the_worst(
+    chat: Chat,
+    config: Config,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+
+    assert chat.buttons() == ["Title a"]
+    assert "YouTube may not give it again" in chat.tap("Title a")
+
+
+def test_drop_while_the_queue_saves_the_other_copy_says_that_it_was_saved(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    store = _blocked_store(config, "a", project_id="p1")
+    uploading, tap_seen = threading.Event(), threading.Event()
+
+    def create(_data: str | None) -> Response:
+        uploading.set()
+        assert tap_seen.wait(5)
+        return CREATED
+
+    claude_http.reply("POST", DOCS, create)
+    chat.send("/drop")
+    chat.tap("Title a")
+    message_id, update = chat.tap_update("Drop it")
+    data = chat.app.bot_data
+
+    async def both() -> None:
+        run = asyncio.create_task(
+            data["queue_processor"].drain(chat.app, config, data["claude_client"]),
+        )
+        assert await asyncio.to_thread(uploading.wait, 5)
+        tap = asyncio.create_task(chat.app.process_update(update))
+        await asyncio.wait({tap}, timeout=0.2)
+        tap_seen.set()
+        await asyncio.gather(run, tap)
+
+    chat.runner.run(both())
+
+    assert "it's saved now" in chat.telegram.messages[message_id].text
+    assert store.load() == []
+    assert _uploaded_names(claude_http) == ["Doc a"]
+
+
+def test_an_unfinished_overwrite_that_the_question_did_not_mention_is_asked_about(
+    chat: Chat,
+    config: Config,
+) -> None:
+    store = _blocked_store(config, "a", project_id="p1")
+    chat.send("/drop")
+    chat.tap("Title a")
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+
+    assert "you could end up with none" in chat.tap("Drop it")
+    assert chat.tap("Keep it") == "Nothing was dropped."
+
+    assert len(store.load()) == 1
+    assert len(Queue(path=config.storage.queue_file).peek()) == 1
+
+
 def _texts(chat: Chat) -> str:
     return "\n".join(message.text for message in chat.telegram.messages.values())
 
@@ -1025,8 +1122,9 @@ def test_drop_of_a_video_that_is_being_saved_says_that_it_was_saved(
 ) -> None:
     store = _blocked_store(config, "a", project_id="p1")
 
-    answer, _ = _drop_during_a_check(chat, config, monkeypatch)
+    answer, meanwhile = _drop_during_a_check(chat, config, monkeypatch)
 
+    assert meanwhile == Message("Dropping…", {})  # nothing left to tap
     assert "it's saved now" in answer
     assert "Dropped" not in _texts(chat)
     assert store.load() == []
@@ -1074,7 +1172,7 @@ def test_drop_of_an_overwrite_that_moves_to_the_retry_queue_asks_again(
     assert Queue(path=config.storage.queue_file).peek() == []
 
 
-def test_drop_of_a_video_that_is_given_up_on_says_so_once(
+def test_drop_of_a_video_that_is_given_up_on_says_so(
     chat: Chat,
     config: Config,
     monkeypatch: pytest.MonkeyPatch,
@@ -1084,22 +1182,22 @@ def test_drop_of_a_video_that_is_given_up_on_says_so_once(
 
     answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
 
-    assert "already stopped trying" in answer
+    assert "given up on" in answer
     assert store.load() == []
 
 
-def test_a_video_dropped_while_its_fetch_fails_is_not_reported_afterwards(
+def test_drop_of_a_video_whose_fetch_fails(
     chat: Chat,
     config: Config,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    _blocked_store(config, "a", project_id="p1")
+    store = _blocked_store(config, "a", project_id="p1")
     error = TranscriptUnexpectedError("a")
 
     answer, _ = _drop_during_a_check(chat, config, monkeypatch, fails_with=error)
 
     assert "🗑 Dropped" in answer
-    assert "I couldn't save" not in _texts(chat)
+    assert store.load() == []
 
 
 def test_a_video_dropped_after_its_fetch_failed_is_not_reported(
@@ -1111,7 +1209,7 @@ def test_a_video_dropped_after_its_fetch_failed_is_not_reported(
     _blocked_store(config, "a", "b", project_id="p1")
     error = TranscriptUnexpectedError("a")
 
-    answer, answered_first = _drop_during_a_check(
+    answer, meanwhile = _drop_during_a_check(
         chat,
         config,
         monkeypatch,
@@ -1119,7 +1217,7 @@ def test_a_video_dropped_after_its_fetch_failed_is_not_reported(
         others_fail_with=error,
     )
 
-    assert answered_first
+    assert meanwhile.text == answer
     assert "🗑 Dropped" in answer
     assert "I couldn't save" not in _texts(chat)
 
@@ -1132,25 +1230,21 @@ def test_drop_does_not_wait_for_another_video(
 ) -> None:
     _blocked_store(config, "a", "b", project_id="p1")
 
-    answer, answered_first = _drop_during_a_check(chat, config, monkeypatch, tapped="b")
+    answer, meanwhile = _drop_during_a_check(chat, config, monkeypatch, tapped="b")
 
-    assert answered_first
+    assert meanwhile.text == answer
     assert "🗑 Dropped" in answer
     assert _uploaded_names(claude_http) == ["Doc"]
 
 
-@pytest.mark.parametrize("label", ["Title a", "Drop it"])
 def test_the_button_of_a_video_that_moved_asks_about_what_is_lost_now(
     chat: Chat,
     config: Config,
     claude_http: FakeClaudeHttp,
     monkeypatch: pytest.MonkeyPatch,
-    label: str,
 ) -> None:
     _blocked_store(config, "a", project_id="p1")
     chat.send("/drop")
-    if label == "Drop it":
-        chat.tap("Title a")
     claude_http.reply("GET", DOCS, CLOUDFLARE_BLOCK)
     monkeypatch.setattr(
         "knowledger.pending_transcripts.fetch_transcript",
@@ -1158,10 +1252,7 @@ def test_the_button_of_a_video_that_moved_asks_about_what_is_lost_now(
     )
     chat.runner.run(_check_blocked_list(chat, config))
 
-    question = chat.tap(label)
-
-    assert "I have its transcript" in question
-    assert len(Queue(path=config.storage.queue_file).peek()) == 1
+    assert "I have its transcript" in chat.tap("Title a")
     assert "🗑 Dropped" in chat.tap("Drop it")
     assert Queue(path=config.storage.queue_file).peek() == []
 
@@ -1170,7 +1261,7 @@ def test_drop_names_the_project_of_a_video_that_waits_twice(chat: Chat, config: 
     _write_queue(config, _saved_entry("a", project_id="p1"), _saved_entry("b"))
     store = _blocked_store(config, "a", project_id="p2")
     chat.send("/drop")
-    assert chat.buttons() == ["Title a → Reviews", "Title b", "Title a → Archive"]
+    assert set(chat.buttons()) == {"Title a → Reviews", "Title b", "Title a → Archive"}
 
     question = chat.tap("Title a → Archive")
     answer = chat.tap("Drop it")

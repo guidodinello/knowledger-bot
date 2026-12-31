@@ -84,40 +84,27 @@ class PendingTranscript:
         return subject(self.video_title, self.channel_name, self.video_id)
 
 
-class Ending(Enum):
-    """How an entry left the list."""
-
-    SAVED = auto()
-    MOVED = auto()  # to the retry queue, with its transcript
-    GIVEN_UP = auto()
-    DROPPED = auto()
-    DROPPED_WITH_TRANSCRIPT = auto()  # it had just moved to the retry queue
-
-
 @dataclass(slots=True, weakref_slot=True)
-class EntryWork:
-    """The lock is held while an entry is tried or dropped, so that one waits for the other. Then
-    `ending` tells the one that waited what happened."""
+class VideoWork:
+    """The lock is held while a video is tried or dropped, so that one waits for the other."""
 
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    ending: Ending | None = None
+    saved: bool = False  # for a drop that was waiting
 
 
 @dataclass(slots=True)
 class PendingTranscriptStore:
-    """Same load/mutate-in-place/save-atomically shape as ``Queue`` and
-    ``PollerState``, minus their claim/ack semantics — a fetch retry has no in-flight
-    state to protect, only pending-or-gone."""
+    """Same load/mutate-in-place/save-atomically shape as ``Queue`` and ``PollerState``. An
+    entry has no in-flight state: whoever tries or drops it holds the lock of work_on()."""
 
     path: Path = field(default_factory=lambda: Path("pending_transcripts.json"))
     # By project and video. Each one is gone when nobody holds it.
-    _works: WeakValueDictionary[tuple[str, str], EntryWork] = field(
+    _works: WeakValueDictionary[tuple[str, str], VideoWork] = field(
         default_factory=WeakValueDictionary,
     )
 
-    def work_on(self, entry: PendingTranscript) -> EntryWork:
-        """Keep the result until you've read its `ending`."""
-        return self._works.setdefault((entry.project_id, entry.video_id), EntryWork())
+    def work_on(self, project_id: str, video_id: str) -> VideoWork:
+        return self._works.setdefault((project_id, video_id), VideoWork())
 
     def load(self) -> list[PendingTranscript]:
         raw = load_json(self.path)
@@ -142,27 +129,23 @@ class PendingTranscriptStore:
         Same rule as Queue.enqueue: an overwrite takes the place of a plain upload, or of an
         overwrite of another document, and a plain upload never cancels an overwrite."""
         entries = self.load()
-        existing = next(
-            (
-                e
-                for e in entries
-                if e.project_id == entry.project_id and e.video_id == entry.video_id
-            ),
-            None,
-        )
+        existing = self.find(entry.project_id, entry.video_id)
         if existing is not None:
             if entry.overwrite_doc_uuid in (None, existing.overwrite_doc_uuid):
                 return False
-            self._save([entry if e is existing else e for e in entries])
+            self._save([entry if e == existing else e for e in entries])
             return True
         self._save(entries + [entry])
         return True
 
-    def remove(self, project_id: str, video_id: str) -> None:
+    def find(self, project_id: str, video_id: str) -> PendingTranscript | None:
+        wanted = (project_id, video_id)
+        return next((e for e in self.load() if (e.project_id, e.video_id) == wanted), None)
+
+    def remove(self, entry: PendingTranscript) -> None:
+        """Only this one, and not a newer request for the same video."""
         entries = self.load()
-        remaining = [
-            e for e in entries if not (e.project_id == project_id and e.video_id == video_id)
-        ]
+        remaining = [e for e in entries if e != entry]
         if len(remaining) != len(entries):
             self._save(remaining)
 
@@ -259,7 +242,7 @@ async def _drain_one(
     processor: QueueProcessor,
     store: PendingTranscriptStore,
     entry: PendingTranscript,
-    work: EntryWork,
+    work: VideoWork,
     reported: ReportedFailures,
 ) -> Failure | Refusal | None:
     """Try one entry, with its lock held. Returns why it, or the queue entry it became, is still
@@ -268,10 +251,10 @@ async def _drain_one(
     Returns Refusal.TOKEN if the token turned out to be dead. This entry is in the retry queue
     then, and trying the next ones would only pay for transcripts that can't be saved."""
 
-    def leave_list(ending: Ending) -> None:
-        store.remove(entry.project_id, entry.video_id)
+    def leave_list(*, saved: bool = False) -> None:
+        store.remove(entry)
         reported.forget(entry.listed)
-        work.ending = ending
+        work.saved = saved
 
     def was_replaced() -> bool:
         """By another request for the same video, which can arrive during a request."""
@@ -294,7 +277,7 @@ async def _drain_one(
         verdict = reported.verdict(entry.listed, e.reason, entry.queued_at, datetime.now(UTC))
         if verdict is Verdict.GIVE_UP:
             logger.info("Giving up on %s: %s", entry.video_id, e.reason.name)
-            leave_list(Ending.GIVEN_UP)
+            leave_list()
             text = f"{entry.subject_line}\n\n{esc(farewell(e.reason, e.explanation))}"
             await notify_chat(app, entry.chat_id, text)
             return None
@@ -318,7 +301,7 @@ async def _drain_one(
         # This deletes the old copy before uploading the new one, so the transcript has to
         # be on disk first. YouTube may not give it again.
         _move_to_retry_queue(queue, entry, transcript, file_name)
-        leave_list(Ending.MOVED)
+        leave_list()
         outcome = await processor.process_now(
             app,
             config,
@@ -328,7 +311,7 @@ async def _drain_one(
         )
     match outcome:
         case Uploaded():
-            leave_list(Ending.SAVED)
+            leave_list(saved=True)
             reported.upload_works(entry.project_id)
             logger.info(
                 "Retried upload succeeded: %s -> project %s",
@@ -343,7 +326,7 @@ async def _drain_one(
         case AlreadyExists():
             logger.info("Doc already exists, dropping pending transcript: %s", file_name)
             names = await project_names(client, config)
-            leave_list(Ending.SAVED)
+            leave_list(saved=True)
             project_name = bold(names.get(entry.project_id, entry.project_id))
             # The same words as the chat's own answers, which this one stands in for.
             text = (
@@ -355,7 +338,7 @@ async def _drain_one(
         case DeferredForAuth(refusal=refusal) if entry.overwrite_doc_uuid is None:
             # In this order: if the second write fails, the request is in both files, not in none.
             queued = _move_to_retry_queue(queue, entry, transcript, file_name)
-            leave_list(Ending.MOVED)
+            leave_list()
             if refusal is Refusal.TOKEN:
                 return refusal  # reported once for all the loops, and not for each video
             if queued is not None:
@@ -412,7 +395,7 @@ async def _drain(
     if look.refusal is Refusal.TOKEN:
         return
     failures: list[Failure] = []
-    failed: list[EntryWork] = []
+    left_before_failing: set[ListedVideo] = set()
 
     def note(failure: Failure) -> None:
         reported.note(failure.video, failure.reason, datetime.now(UTC))
@@ -427,7 +410,7 @@ async def _drain(
         if look.refusal is not None:
             note(_failure(entry, LISTING_REFUSALS[look.refusal]))
             continue
-        work = store.work_on(entry)
+        work = store.work_on(entry.project_id, entry.video_id)
         async with work.lock:
             if entry not in store.load():
                 continue  # dropped, or replaced by another request, since the check started
@@ -456,55 +439,55 @@ async def _drain(
                     entry.video_id,
                 )
                 result = _failure(entry, FailureReason.PROCESSING_CRASHED)
+                if entry not in store.load():
+                    left_before_failing.add(entry.listed)
+        del work  # or a later drop would read what this check did
         if isinstance(result, Refusal):
             await report_dead_token(app, config, client, reported)
             break
         if result is not None:
             note(result)
-            failed.append(work)
-    # An entry can be dropped after it failed, also from the retry queue. A drop that is waiting
-    # for one of these goes first: the lock is given in the order it was asked for.
-    for work in failed:
-        async with work.lock:
-            pass
-    waiting = {entry.listed for entry in (*store.load(), *queue.peek())}
-    failures = [failure for failure in failures if failure.video in waiting]
+    # A video can be dropped after it failed.
+    expected = {e.listed for e in (*store.load(), *queue.peek())} | left_before_failing
+    failures = [failure for failure in failures if failure.video in expected]
     await report_failures(app, config, reported, failures)
 
 
-async def drop_pending(
+class DropResult(Enum):
+    DROPPED = auto()
+    DROPPED_WITH_TRANSCRIPT = auto()
+    SAVED = auto()
+
+
+async def drop_video(
     store: PendingTranscriptStore,
     queue: Queue,
     processor: QueueProcessor,
     reported: ReportedFailures,
-    entry: PendingTranscript,
-) -> Ending | None:
-    """Remove an entry for good. If a check is trying it, that ends first, and the entry is also
-    removed from the retry queue if it moved there. Returns how it left, or None if somebody else
-    removed it.
-
-    Returns MOVED, and removes nothing, if the user has to be asked again: for an overwrite,
-    whose old copy may be deleted by now, and for an entry that moved before this was called."""
-    work = store.work_on(entry)
+    project_id: str,
+    video_id: str,
+    *,
+    overwrite_mentioned: bool,
+) -> DropResult | None:
+    """Remove a video for good from the blocked list and the retry queue, once nothing is working
+    on it. None if it removed nothing: the video isn't there any more, or there's an unfinished
+    overwrite that the user wasn't told about."""
+    work = store.work_on(project_id, video_id)
     async with work.lock:
-        if entry in store.load():
-            store.remove(entry.project_id, entry.video_id)
-            reported.forget(entry.listed)
-            work.ending = Ending.DROPPED
-            return Ending.DROPPED
-        if work.ending in {Ending.SAVED, Ending.GIVEN_UP}:
-            return work.ending
-        if work.ending in {Ending.DROPPED, Ending.DROPPED_WITH_TRANSCRIPT}:
-            return None  # by another tap
-        queued = queue.find(entry.project_id, entry.video_id)
-        if queued is None:
+        queued = queue.find(project_id, video_id)
+        if queued is not None and queued.overwrite_doc_uuid is not None and not overwrite_mentioned:
             return None
-        if work.ending is None or queued.overwrite_doc_uuid is not None:
-            return Ending.MOVED
-        if await processor.drop(queued.id) is None:
-            return None
-        work.ending = Ending.DROPPED_WITH_TRANSCRIPT
-        return Ending.DROPPED_WITH_TRANSCRIPT
+        blocked = store.find(project_id, video_id)
+        if blocked is not None:
+            store.remove(blocked)
+            reported.forget(blocked.listed)
+        # The queue's own run can be uploading it. Then this waits, and there may be nothing left.
+        saved_by_queue = queued is not None and await processor.drop(queued.id) is None
+        if saved_by_queue or (work.saved and blocked is None):
+            return DropResult.SAVED
+        if queued is not None:
+            return DropResult.DROPPED_WITH_TRANSCRIPT
+        return None if blocked is None else DropResult.DROPPED
 
 
 def _gone(entry: PendingTranscript) -> Failure:

@@ -182,7 +182,7 @@ def test_remove_drops_matching_entry_only(tmp_path: Path) -> None:
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
     store.add(_entry("v2", file_name="f2"))
-    store.remove("p", "v1")
+    store.remove(_entry("v1", file_name="f1"))
     remaining = store.load()
     assert len(remaining) == 1
     assert remaining[0].video_id == "v2"

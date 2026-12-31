@@ -53,8 +53,8 @@ class Clock(Enum):
     # The next two are for problems that can start when the entry is already days old. Its own
     # date would turn one bad answer into a warning.
     FIRST_BLOCK = auto()  # by YouTube, since its last answer about the video
-    # Until the video is saved or leaves its list. Every check fetches again before uploading, so
-    # if a failed fetch ended it, it could start over forever.
+    # Until the video leaves its list, so the failures needn't be in a row. Every check fetches
+    # again before uploading, so if a failed fetch ended it, it could start over forever.
     FIRST_FAILED_UPLOAD = auto()
 
 
