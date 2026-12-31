@@ -617,9 +617,9 @@ def _write_entry(config: Config, **changes: object) -> None:
 @pytest.mark.parametrize(
     ("texts", "uploads"),
     [
-        pytest.param([OLD_TEXT], 1, id="13-old-copy-there"),
-        pytest.param([], 1, id="14-no-copy"),
-        pytest.param([None, NEW_TEXT], 0, id="15-new-copy-there"),
+        pytest.param([OLD_TEXT], 1, id="12-old-copy-there"),
+        pytest.param([], 1, id="13-no-copy"),
+        pytest.param([None, NEW_TEXT], 0, id="14-new-copy-there"),
     ],
 )
 def test_first_start_finishes_what_the_version_before_left(
@@ -654,7 +654,7 @@ def test_another_document_is_not_taken_for_the_new_copy(
     is_in_the_history: bool,
     name: str,
 ) -> None:
-    """Row 16: the old copy is gone, and a document of this video has another text. Two that the
+    """Row 15: the old copy is gone, and a document of this video has another text. Two that the
     owner can see are better than saying "saved" and losing the new text."""
     project.delete_by_hand(OLD_COPY)
     project.put(name, "another text")
