@@ -819,6 +819,42 @@ def test_blocked_video_that_is_already_there_is_confirmed(
     assert blocked_list.waiting == []
 
 
+@pytest.mark.parametrize("list_fails", [False, True])
+def test_blocked_overwrite_of_a_copy_that_is_gone_does_not_cancel_a_pending_delete(
+    world: World,
+    blocked_list: BlockedListLoop,
+    list_fails: bool,
+) -> None:
+    """The transcript of an old request arrives while the copy after it can't be deleted."""
+    QueueLoop(world).put("v", overwrite_doc_uuid="second copy")
+    world.client.doc_names["p"] = ["second copy", "Doc Title v"]
+    blocked_list.put("v", overwrite_doc_uuid="first copy")
+    if list_fails:
+        no_list = patch.object(world.client, "list_docs", side_effect=RequestException("no"))
+        with no_list:
+            blocked_list.check()
+    else:
+        blocked_list.check()
+
+    [entry] = world.queue.peek()
+    assert entry.overwrite_doc_uuid == "second copy"
+    assert world.client.saved == []
+
+
+def test_blocked_overwrite_with_no_copy_left_is_saved(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v", overwrite_doc_uuid="gone")
+
+    blocked_list.check()
+
+    assert world.client.saved == ["text of v"]
+    [text] = world.app.bot.texts
+    assert "✅ Saved" in text
+    assert world.queue.peek() == []
+
+
 # --- The two loops together ----------------------------------------------------------
 
 

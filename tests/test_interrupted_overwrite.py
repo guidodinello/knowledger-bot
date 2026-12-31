@@ -9,6 +9,7 @@ faked as in test_queue_through_the_app.py, with a project that keeps its documen
 import asyncio
 import json
 from collections.abc import Callable, Iterator
+from http import HTTPStatus
 from itertools import count
 from pathlib import Path
 
@@ -23,10 +24,18 @@ from knowledger.config import Config
 from knowledger.history import UploadRecord, load_history, record_upload
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue
-from tests.conftest import Document, FakeClaudeHttp, FakeProject
+from tests.conftest import (
+    FIRST_ORG_UNREADABLE,
+    ONE_ORG,
+    Document,
+    FakeClaudeHttp,
+    FakeProject,
+    http_response,
+)
 from tests.test_feed_to_saved_video import run_until
 from tests.test_queue_through_the_app import (
     BROKEN,
+    CLOUDFLARE_BLOCK,
     DEAD_TOKEN,
     DOC_NAME,
     DOCS,
@@ -125,6 +134,12 @@ def _hide_the_new_copy(project: FakeProject) -> None:
     project.after["POST"] = lambda: project.hidden.add(list(project.documents)[-1])
 
 
+def _in_the_first_list(project: FakeProject, answer: Callable[[], Response]) -> None:
+    """The one before it is the button's own, which checks that the old copy is there."""
+    project.after_request = lambda count: count > 1 or project.instead.update(GET=answer)
+    project.requests = 0
+
+
 def _after_the_upload(project: FakeProject, answer: Callable[[], Response]) -> None:
     project.after["POST"] = lambda: project.instead.update(GET=answer)
 
@@ -132,7 +147,7 @@ def _after_the_upload(project: FakeProject, answer: Callable[[], Response]) -> N
 # By the row of the table in the pull request.
 _KILLED_AT: dict[str, Stop] = {
     "2-recorded": lambda patch, _project: _die_in(patch, Queue, "claim_by_id"),
-    "3-first-list": lambda _patch, project: project.instead.update(GET=_killed),
+    "3-first-list": lambda _patch, project: _in_the_first_list(project, _killed),
     "4-before-the-upload": lambda _patch, project: project.instead.update(POST=_killed),
     "5-upload-landed": lambda _patch, project: project.after.update(POST=_killed),
     "5-before-the-history": lambda patch, _project: _die_in(patch, upload_service, "record_upload"),
@@ -142,6 +157,7 @@ _KILLED_AT: dict[str, Stop] = {
     "10-before-the-entry-is-removed": lambda patch, _project: _die_in(patch, Queue, "ack"),
 }
 _FAILS_AT: dict[str, Stop] = {
+    "3-first-list": lambda _patch, project: _in_the_first_list(project, lambda: BROKEN),
     "4-upload-refused": lambda _patch, project: project.instead.update(POST=lambda: BROKEN),
     "4-upload-never-arrived": lambda _patch, project: project.instead.update(POST=_lost),
     "5-answer-lost": lambda _patch, project: project.after.update(POST=_lost),
@@ -170,6 +186,7 @@ _FAILS_AT: dict[str, Stop] = {
     ],
 )
 def test_overwrite_that_stops_at_a_step_is_finished_by_the_restart(
+    request: pytest.FixtureRequest,
     start_bot: StartBot,
     config: Config,
     empty_project: FakeProject,
@@ -201,7 +218,9 @@ def test_overwrite_that_stops_at_a_step_is_finished_by_the_restart(
     assert old_copy not in project.documents
     assert project.uploads == 1
     assert [CONFIRMATION in message for message in messages] == [True]
-    assert len(_new_records(config)) == 1
+    # As with any upload whose answer never came, the history doesn't have the ones of row 5.
+    is_row_5 = "-5-" in request.node.name
+    assert len(_new_records(config)) == (0 if is_row_5 else 1)
 
 
 def _record(file_name: str, uploaded_at: str) -> UploadRecord:
@@ -225,6 +244,47 @@ def test_overwrite_that_cannot_be_recorded_leaves_the_old_copy(
 
     assert "It's untouched" in chat.tap("Overwrite")
     assert project.texts == [OLD_TEXT]
+
+
+@pytest.mark.parametrize(
+    ("requests", "status"),
+    [
+        pytest.param(1, "Couldn't replace it just now", id="3-first-list"),
+        pytest.param(2, "Couldn't replace it just now", id="4-upload"),
+        pytest.param(3, "I sent the new copy", id="6-second-list"),
+        pytest.param(4, "the project has two copies", id="8-delete"),
+    ],
+)
+def test_overwrite_waits_while_an_organization_cannot_be_read(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+    claude_http: FakeClaudeHttp,
+    monkeypatch: pytest.MonkeyPatch,
+    requests: int,
+    status: str,
+) -> None:
+    """It's like any other request that fails there. The organization is remembered, so it's only
+    asked for again halfway if a new token arrives."""
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+
+    def new_token(count: int) -> None:
+        if count == requests:
+            claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
+            chat.app.bot_data["claude_client"].update_token("sk-ant-sid01-new-synthetic")
+
+    project.after_request, project.requests = new_token, 0
+
+    answer = chat.tap("Overwrite")
+
+    assert status in answer
+    assert "is full" not in answer
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    project.works_again()
+    _restart(config, monkeypatch)
+    assert project.texts == [NEW_TEXT]
+    assert project.uploads == 1
 
 
 def test_overwrite_killed_before_its_last_message_is_already_done(
@@ -269,6 +329,7 @@ def test_a_delete_that_keeps_failing_never_uploads_again(
 
     assert "the project has two copies" in status
     assert "I'll keep trying" in status
+    assert "is full" not in status
     for _ in range(3):
         chat = start_bot(config)
         chat.send("/refresh")
@@ -297,98 +358,104 @@ def test_a_token_that_dies_before_the_delete_is_asked_for(
     assert "The new copy is saved" in status
 
 
-@pytest.mark.parametrize("answer", [BROKEN, DEAD_TOKEN], ids=["error", "token"])
-def test_a_new_copy_that_was_not_seen_is_not_called_saved(
+def _crash() -> Response:
+    raise KeyError("a bug nobody expected")
+
+
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        pytest.param(lambda: BROKEN, "I sent the new copy", id="error"),
+        pytest.param(lambda: CLOUDFLARE_BLOCK, "I sent the new copy", id="block"),
+        pytest.param(lambda: DEAD_TOKEN, "I sent the new copy", id="token"),
+        pytest.param(_crash, "It's queued", id="crash"),
+    ],
+)
+def test_a_new_copy_that_was_not_seen_is_not_called_saved_and_not_sent_again(
     start_bot: StartBot,
     config: Config,
     project: FakeProject,
-    answer: Response,
+    answer: Callable[[], Response],
+    said: str,
 ) -> None:
     """Row 6. Otherwise the owner could delete the only copy that is known to be there."""
     chat = start_bot(config)
     _ask_to_overwrite(chat)
-    _after_the_upload(project, lambda: answer)
+    _after_the_upload(project, answer)
 
     status = chat.tap("Overwrite")
 
-    assert "queued" in status
+    assert said in status
     assert "is saved" not in status
-    assert "two copies" not in status
-
-
-# --- claude.ai changes the text ------------------------------------------------------
-
-
-def test_a_text_that_comes_back_different_is_still_replaced(
-    start_bot: StartBot,
-    config: Config,
-    project: FakeProject,
-) -> None:
-    project.alters_texts = True
-    chat = start_bot(config)
-    _ask_to_overwrite(chat)
-
-    assert "✅ Replaced in <b>Reviews</b>" in chat.tap("Overwrite")
-    assert project.texts == [f"{NEW_TEXT} (altered)"]
-
-
-def test_a_text_that_comes_back_different_is_uploaded_once_while_the_delete_fails(
-    start_bot: StartBot,
-    config: Config,
-    project: FakeProject,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Row 12. The history says that the document with our name is the new copy."""
-    project.alters_texts = True
-    chat = start_bot(config)
-    _ask_to_overwrite(chat)
-    project.instead["DELETE"] = lambda: BROKEN
-    chat.tap("Overwrite")
-    project.works_again()
-
+    assert "copies" not in status
+    assert "is full" not in status
     for _ in range(3):
-        chat = start_bot(config)
         chat.send("/refresh")
-    _ask_to_overwrite(chat)
-    status = chat.tap("Overwrite")
-    assert "I can't recognise it in the project" in status
-    assert "if the new one is there, delete the old one" in status
-    assert "is saved" not in status
+    project.works_again()
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert project.texts == [NEW_TEXT]
     assert project.uploads == 1
-    assert OLD_COPY in project.documents  # the text can't prove that the other one is new
-
-    project.delete_by_hand(OLD_COPY)
-    messages = _restart(config, monkeypatch)
-    assert project.texts == [f"{NEW_TEXT} (altered)"]
-    assert [CONFIRMATION in message for message in messages] == [True]
 
 
-@pytest.mark.parametrize("failing", ["DELETE", "answer"])
-def test_with_no_history_either_there_is_one_more_copy_at_most(
+# --- claude.ai accepts the new copy and doesn't list it ------------------------------
+
+
+@pytest.mark.parametrize("old_is_there", [True, False], ids=["old-there", "old-gone"])
+def test_a_copy_that_is_never_listed_is_sent_once_by_each_process(
     start_bot: StartBot,
     config: Config,
     project: FakeProject,
-    failing: str,
+    old_is_there: bool,
 ) -> None:
-    """Row 12 with a history that can't be written. Nothing tells what was uploaded, so the
-    documents with our name are counted."""
-    history = config.storage.data_dir / "upload_history.json"
-    history.write_text("{ not json")
-    project.alters_texts = True
+    """Row 7."""
     chat = start_bot(config)
     _ask_to_overwrite(chat)
-    if failing == "DELETE":
-        project.instead["DELETE"] = lambda: BROKEN
-    else:
-        project.after["POST"] = _lost
-    chat.tap("Overwrite")
+    _hide_the_new_copy(project)
 
-    for _ in range(5):
-        chat = start_bot(config)
+    status = chat.tap("Overwrite")
+
+    assert "claude.ai accepted the new copy but doesn't list it" in status
+    assert "The old one is still there" in status
+    assert "is full" not in status
+    if not old_is_there:
+        project.delete_by_hand(OLD_COPY)
+    for _ in range(4):
+        assert "1 still failing" in chat.send("/refresh")
+    assert project.uploads == 1
+
+    chat = start_bot(config)
+    for _ in range(4):
         chat.send("/refresh")
-
     assert project.uploads == 2
-    assert OLD_COPY in project.documents
+    assert (OLD_COPY in project.documents) is old_is_there
+
+    project.works_again()
+    chat.send("/refresh")
+    assert "Nothing queued" in chat.send("/inqueue")
+    assert OLD_COPY not in project.documents
+
+
+def test_a_document_that_appears_meanwhile_is_not_the_new_copy(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+) -> None:
+    """claude.ai creates nothing, and somebody adds a document with the same name."""
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+
+    def swap() -> None:
+        project.delete_by_hand(list(project.documents)[-1])
+        project.put(DOC_NAME, "another text")
+
+    project.after["POST"] = swap
+
+    assert "doesn't list it" in chat.tap("Overwrite")
+    project.delete_by_hand(OLD_COPY)  # as the owner could do then
+    chat.send("/refresh")
+
+    assert project.texts == ["another text"]
+    assert "A made-up talk" in chat.send("/inqueue")  # so the new text isn't lost
 
 
 # --- Other documents with the same name ----------------------------------------------
@@ -434,6 +501,70 @@ def test_documents_with_the_same_name_do_not_stop_a_first_upload_that_failed_onc
     _restart(config, monkeypatch)
 
     assert project.texts == ["another text", NEW_TEXT]
+
+
+def test_an_old_button_does_not_cancel_a_delete_that_is_pending(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two questions about the first copy. The second one is answered, and then its new copy is
+    replaced too, with a delete that fails."""
+
+    def newest_text(text: str) -> None:
+        monkeypatch.setattr("knowledger.bot.fetch_transcript", lambda *_a, **_k: text)
+
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+    _ask_to_overwrite(chat)
+    newest_text("the second text")
+    assert "✅ Replaced" in chat.tap("Overwrite")
+    _ask_to_overwrite(chat)
+    newest_text("the third text")
+    project.instead["DELETE"] = lambda: BROKEN
+    assert "the project has two copies" in chat.tap("Overwrite")
+
+    assert "✅ Already replaced" in chat.tap("Overwrite")  # the only button left is the first
+
+    assert project.uploads == 2
+    project.works_again()
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert project.texts == ["the third text"]
+
+
+def test_an_old_button_with_no_copy_left_asks_for_the_link(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+) -> None:
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+    project.delete_by_hand(OLD_COPY)
+
+    assert "Send the link again" in chat.tap("Overwrite")
+    assert "Nothing queued" in chat.send("/inqueue")
+    assert project.uploads == 0
+
+
+@pytest.mark.parametrize("answer", [BROKEN, DEAD_TOKEN], ids=["error", "token"])
+def test_an_old_button_that_cannot_be_checked_does_not_cancel_a_pending_delete(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+    answer: Response,
+) -> None:
+    _write_entry(config, overwrite_doc_uuid="doc-2", state="pending", claimed_at=None)
+    chat = start_bot(config)
+    chat.app.bot_data["queue"].ack("11111111-1111-4111-8111-111111111111")
+    _ask_to_overwrite(chat)
+    _write_entry(config, overwrite_doc_uuid="doc-2", state="pending", claimed_at=None)
+    project.instead["GET"] = lambda: answer
+
+    chat.tap("Overwrite")
+
+    [entry] = chat.app.bot_data["queue"].peek()
+    assert entry.overwrite_doc_uuid == "doc-2"
 
 
 @pytest.mark.parametrize("newest_first", [False, True])
@@ -514,34 +645,26 @@ def test_first_start_finishes_what_the_version_before_left(
     assert [CONFIRMATION in message for message in messages] == [True]
 
 
-@pytest.mark.parametrize(
-    ("uploaded_at", "texts"),
-    [
-        pytest.param("2026-01-01T00:00:02+00:00", ["another text"], id="ours"),
-        pytest.param("2025-12-31T00:00:00+00:00", ["another text", NEW_TEXT], id="older"),
-        pytest.param(None, ["another text", NEW_TEXT], id="not-in-the-history"),
-    ],
-)
+@pytest.mark.parametrize("is_in_the_history", [True, False])
 @pytest.mark.parametrize("name", [DOC_NAME, UNDATED_NAME])
 def test_another_document_is_not_taken_for_the_new_copy(
     config: Config,
     project: FakeProject,
     monkeypatch: pytest.MonkeyPatch,
-    uploaded_at: str | None,
-    texts: list[str],
+    is_in_the_history: bool,
     name: str,
 ) -> None:
     """Row 16: the old copy is gone, and a document of this video has another text. Two that the
     owner can see are better than saying "saved" and losing the new text."""
     project.delete_by_hand(OLD_COPY)
     project.put(name, "another text")
-    if uploaded_at is not None:
-        record_upload(config.storage.data_dir, _record(name, uploaded_at))
+    if is_in_the_history:  # which only says that claude.ai accepted something
+        record_upload(config.storage.data_dir, _record(name, "2026-01-01T00:00:02+00:00"))
     _write_entry(config)
 
     messages = _restart(config, monkeypatch)
 
-    assert project.texts == texts
+    assert project.texts == ["another text", NEW_TEXT]
     assert [CONFIRMATION in message for message in messages] == [True]
 
 
@@ -585,7 +708,10 @@ def test_what_the_version_before_noted_is_not_read_as_two_copies(
 # --- A project that takes no more documents ------------------------------------------
 
 
-@pytest.mark.parametrize("refusal", [BROKEN, FORBIDDEN_PROJECT], ids=["error", "forbidden"])
+TOO_LARGE = http_response(HTTPStatus.CONTENT_TOO_LARGE, {})
+
+
+@pytest.mark.parametrize("refusal", [TOO_LARGE, FORBIDDEN_PROJECT], ids=["4xx", "forbidden"])
 def test_a_full_project_keeps_the_old_copy_and_says_what_to_do(
     start_bot: StartBot,
     config: Config,
@@ -609,6 +735,46 @@ def test_a_full_project_keeps_the_old_copy_and_says_what_to_do(
     assert project.texts == [NEW_TEXT]
 
 
+_CHALLENGE = "<title>Just a moment...</title>"
+
+
+@pytest.mark.parametrize(
+    ("method", "answer"),
+    [
+        pytest.param("POST", lambda: CLOUDFLARE_BLOCK, id="block"),
+        pytest.param(
+            "POST",
+            lambda: http_response(HTTPStatus.SERVICE_UNAVAILABLE, _CHALLENGE),
+            id="passing-block",
+        ),
+        pytest.param(
+            "POST",
+            lambda: http_response(HTTPStatus.TOO_MANY_REQUESTS, {}),
+            id="too-many-requests",
+        ),
+        pytest.param("POST", lambda: BROKEN, id="claude-is-down"),
+        pytest.param("POST", _lost, id="no-answer"),
+        pytest.param("POST", lambda: DEAD_TOKEN, id="token"),
+        pytest.param("GET", lambda: BROKEN, id="list"),
+        pytest.param("GET", lambda: FORBIDDEN_PROJECT, id="list-refused"),
+    ],
+)
+def test_nothing_else_is_taken_for_a_full_project(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+    method: str,
+    answer: Callable[[], Response],
+) -> None:
+    """An owner who deletes the old copy then has none until the next upload works."""
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+    project.instead[method] = answer
+
+    assert "is full" not in chat.tap("Overwrite")
+    assert project.texts == [OLD_TEXT]
+
+
 # --- Dropping it ---------------------------------------------------------------------
 
 
@@ -623,6 +789,6 @@ def test_drop_with_both_copies_there_says_so_and_leaves_them(
     chat.tap("Overwrite")
     chat.send("/drop")
 
-    assert "it may have both copies" in chat.tap("A made-up talk")
+    assert "it may have both copies, or none" in chat.tap("A made-up talk")
     assert "🗑 Dropped" in chat.tap("Drop it")
     assert project.texts == [OLD_TEXT, NEW_TEXT]

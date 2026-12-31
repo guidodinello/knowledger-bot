@@ -380,7 +380,7 @@ def test_overwrite_whose_delete_fails_only_has_the_delete_left(
 
     status = chat.tap("Overwrite")
 
-    assert "I couldn't finish replacing it" in status
+    assert "Couldn't finish replacing it" in status
     assert claude_http.calls("DELETE") == [f"{API}{DOCS}/old-doc"]
     assert _uploaded_names(claude_http) == [DOC_NAME]
 
@@ -525,7 +525,7 @@ def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
     assert "Couldn't replace it just now" in chat.tap("Overwrite")
 
 
-@pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, DEAD_TOKEN, BROKEN], ids=str)
+@pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, BROKEN], ids=str)
 def test_tapping_overwrite_can_be_the_attempt_that_reports_two_copies(
     start_bot: Callable[[Config], Chat],
     config: Config,

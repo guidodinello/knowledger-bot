@@ -8,13 +8,14 @@ import json
 import threading
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from http import HTTPStatus
 from pathlib import Path
 from typing import NoReturn
 from unittest.mock import patch
 
 import pytest
 from claude_client import AuthError, CloudflareChallengeError, ForbiddenError
-from curl_cffi.requests.exceptions import RequestException
+from curl_cffi.requests.exceptions import HTTPError, RequestException
 
 from knowledger.pending_transcripts import DropResult, drop_video
 from knowledger.poller import Channel, PendingVideo, save_channels
@@ -29,6 +30,7 @@ from knowledger.transcript import (
 )
 from knowledger.waiting import EXPLANATIONS, RULES, Clock, Reason, Verdict, WaitReason
 from knowledger.youtube import build_doc_name
+from tests.conftest import http_response
 from tests.test_one_bad_video import (
     BlockedListLoop,
     Killed,
@@ -338,8 +340,56 @@ def test_an_overwrite_that_cannot_be_uploaded_is_reported_like_any_upload(world:
 
     [text] = world.app.bot.texts
     assert "The upload to claude.ai keeps failing" in text
-    assert "If the project is full, delete the old copy in claude.ai" in text
+    assert "is full" not in text
     assert "two copies" not in text
+
+
+def test_an_overwrite_that_claude_refuses_may_need_a_full_project_emptied(world: World) -> None:
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = ["old copy"]
+    too_large = http_response(HTTPStatus.CONTENT_TOO_LARGE)
+    refusal = HTTPError("HTTP Error 413", response=too_large)
+    with patch.object(world.client, "upload_content", side_effect=refusal):
+        _check(queue)
+        world.clock.wait(hours=24)
+        _check(queue)
+
+    [text] = world.app.bot.texts
+    assert "If the project is full, delete the old copy in claude.ai" in text
+    assert world.client.doc_names["p"] == ["old copy"]
+
+
+@pytest.mark.parametrize(
+    ("docs", "said"),
+    [
+        pytest.param(["old copy"], "The old one is still there", id="old-there"),
+        pytest.param([], "the project may have no copy", id="old-gone"),
+    ],
+)
+def test_a_new_copy_that_claude_does_not_list_is_reported_after_six_hours(
+    world: World,
+    docs: list[str],
+    said: str,
+) -> None:
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = docs
+    with patch.object(world.client, "upload_content", return_value=None) as upload:
+        _check(queue)
+        world.clock.wait(hours=5, minutes=55)
+        _check(queue)
+        assert world.app.bot.texts == []
+        world.clock.ahead += A_MOMENT
+        for _ in range(3):
+            _check(queue)
+
+    assert upload.call_count == 1
+    [text] = world.app.bot.texts
+    assert "I couldn't finish replacing this video" in text
+    assert "claude.ai accepted the new copy but doesn't list it" in text
+    assert said in text
+    assert "/drop" in text
 
 
 def _two_copies(world: World, video_id: str = "v") -> QueueLoop:
@@ -355,8 +405,8 @@ def _two_copies(world: World, video_id: str = "v") -> QueueLoop:
 
 @pytest.mark.parametrize(
     "error",
-    [RequestException("no"), ForbiddenError("no"), AuthError("expired"), BLOCK],
-    ids=["fails", "forbidden", "token", "blocked"],
+    [RequestException("no"), ForbiddenError("no"), BLOCK],
+    ids=["fails", "forbidden", "blocked"],
 )
 def test_two_copies_are_reported_once_six_hours_after_the_first_failed_delete(
     world: World,
@@ -424,6 +474,44 @@ def test_two_copies_are_reported_even_if_the_version_before_reported_the_overwri
     _check(queue)
 
     assert any("the project has two copies" in text for text in world.app.bot.texts)
+
+
+def test_a_sent_copy_that_cannot_be_checked_is_not_an_upload_that_fails(world: World) -> None:
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    old_copy = {"uuid": "old copy", "file_name": "Queued Title v"}
+    no = RequestException("no")
+    with patch.object(world.client, "list_docs", side_effect=[[old_copy], no, no, no]):
+        _check(queue)
+        world.clock.wait(hours=6)
+        _check(queue)
+        world.clock.wait(hours=24)
+        _check(queue)
+
+    [text] = world.app.bot.texts
+    assert "I sent the new copy, but I can't read the project to check it" in text
+    assert world.client.saved == ["text of v"]
+
+
+def test_two_copies_are_reported_after_another_problem_of_the_same_overwrite(
+    world: World,
+) -> None:
+    """Their advice is different."""
+    queue = QueueLoop(world)
+    queue.put("v", overwrite_doc_uuid="old copy")
+    world.client.doc_names["p"] = ["old copy"]
+    with patch.object(world.client, "upload_content", return_value=None):
+        _check(queue)
+        world.clock.wait(hours=6)
+        _check(queue)
+    world.client.upload_content("p", "text of v", "Queued Title v")  # now it's listed
+    world.client.deletes_fail_with = RequestException("no")
+
+    _check(queue)
+
+    not_listed, two_copies = world.app.bot.texts
+    assert "doesn't list it" in not_listed
+    assert "the project has two copies" in two_copies
 
 
 def test_poller_saves_no_third_copy_between_the_two(world: World, poller: PollerLoop) -> None:

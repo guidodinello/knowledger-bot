@@ -83,6 +83,7 @@ class FakeClaudeClient:
             self.crash_upload_times -= 1
             raise KeyError("a bug nobody expected")
         self.docs.setdefault(project_id, []).append({"uuid": "u1", "file_name": file_name})
+        return "u1"
 
     def delete_doc(self, project_id, uuid):
         self.docs[project_id] = [d for d in self.docs.get(project_id, []) if d["uuid"] != uuid]

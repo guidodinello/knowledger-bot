@@ -19,8 +19,8 @@ class WaitReason(Enum):
     LISTING_REFUSED = auto()  # claude.ai refused the project list itself
     CLAUDE_BLOCKED = auto()  # Cloudflare or a proxy answered, and not claude.ai
     UPLOAD_FAILING = auto()
-    # The new copy is saved and the old one can't be deleted, or it can't be told whether it's
-    # saved. The version before used this name for any overwrite that was waiting.
+    # claude.ai accepted the new copy, and it can't be found or the old one can't be deleted. The
+    # version before used this name for any overwrite that was waiting.
     OVERWRITE_UNFINISHED = auto()
     FEED_FAILING = auto()  # a watched channel's feed, or its id, can't be read
 
@@ -103,7 +103,7 @@ RULES: dict[Reason, Rule] = {
         scope=Scope.EVERYTHING,
         clock=Clock.FIRST_FAILED_UPLOAD,
     ),
-    # Sooner than the others, because Claude reads both copies meanwhile.
+    # Sooner than the others, because Claude may be reading both copies meanwhile.
     WaitReason.OVERWRITE_UNFINISHED: Rule(timedelta(hours=6), clock=Clock.FIRST_FAILED_UPLOAD),
     WaitReason.FEED_FAILING: Rule(timedelta(hours=24), scope=Scope.CHANNEL),
 }

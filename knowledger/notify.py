@@ -131,18 +131,13 @@ def _waiting_time(failure: Failure, now: datetime) -> str:
     return f" — waiting for {fmt_days(now - since)}" if RULES[failure.reason].warn_after else ""
 
 
-def _is_about_a_replacement(failure: Failure) -> bool:
-    """These have a message of their own, because the video may be saved."""
-    return failure.reason is WaitReason.OVERWRITE_UNFINISHED
-
-
 def _videos_message(failures: list[Failure], now: datetime) -> str:
-    """All of them about a replacement, or none."""
     by_explanation: dict[tuple[Reason, str], list[Failure]] = defaultdict(list)
     for failure in failures:
         by_explanation[failure.reason, failure.explanation].append(failure)
     one = len(failures) == 1
-    verb = "finish replacing" if _is_about_a_replacement(failures[0]) else "save"
+    is_replacement = failures[0].reason is WaitReason.OVERWRITE_UNFINISHED
+    verb = "finish replacing" if is_replacement else "save"
     lines = [f"⚠️ I couldn't {verb} {'this video' if one else 'these videos'}"]
     has_no_limit = False
     for (reason, explanation), group in by_explanation.items():
@@ -187,12 +182,14 @@ async def report_failures(
     for reason in dict.fromkeys(f.reason for f in new if f.reason in SETUP_REASONS):
         text = f"⚠️ {esc(EXPLANATIONS[reason])}. Nothing is lost, and I'll carry on once it's fixed."
         messages.append(([f for f in new if f.reason is reason], text, None))
+    # A replacement goes in a message of its own, because its video may be saved.
     by_chat: dict[tuple[int | None, bool], list[Failure]] = defaultdict(list)
     for failure in new:
         if failure.reason not in SETUP_REASONS:
             is_about_one = RULES[failure.reason].scope is Scope.VIDEO
             chat_id = failure.chat_id if is_about_one else None
-            by_chat[chat_id, _is_about_a_replacement(failure)].append(failure)
+            is_replacement = failure.reason is WaitReason.OVERWRITE_UNFINISHED
+            by_chat[chat_id, is_replacement].append(failure)
     for (chat_id, _), group in by_chat.items():
         messages.append((group, cap_message(_videos_message(group, now)), chat_id))
 

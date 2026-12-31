@@ -241,8 +241,10 @@ class FakeProject:
     # What happens right after a kind of request was done, instead of its answer if it raises.
     after: dict[str, Callable[[], object]] = field(default_factory=dict)
     hidden: set[str] = field(default_factory=set)  # there, but not listed yet
-    alters_texts: bool = False
     newest_first: bool = False
+    # Called after each request with how many there have been, also the ones not done.
+    after_request: Callable[[int], object] = lambda _count: None
+    requests: int = 0
     uploads: int = 0  # the ones that arrived
     # Uuids whose delete left the project with no document. Raising there would prove nothing,
     # because the retry queue takes any exception for a failed attempt.
@@ -250,27 +252,37 @@ class FakeProject:
     _ids: count[int] = field(default_factory=lambda: count(1))
 
     def __post_init__(self) -> None:
-        self.http.reply("GET", self.docs_path, self._list)
+        self.http.reply("GET", self.docs_path, lambda _body: self._answer("GET", self.listing))
         self.http.reply("POST", self.docs_path, self.create)
+
+    def _answer(self, method: str, do: Callable[[], Response]) -> Response:
+        try:
+            return self.instead.get(method, do)()
+        finally:
+            self.requests += 1
+            self.after_request(self.requests)
 
     def works_again(self) -> None:
         self.instead.clear()
         self.after.clear()
         self.hidden.clear()
+        self.after_request = lambda _count: None
 
     def put(self, name: str, text: str, uuid: str = "") -> str:
         uuid = uuid or f"doc-{next(self._ids)}"
         self.documents[uuid] = Document(name, text)
-        self.http.reply("DELETE", f"{self.docs_path}/{uuid}", lambda _body: self._delete(uuid))
+        self.http.reply(
+            "DELETE",
+            f"{self.docs_path}/{uuid}",
+            lambda _body: self._answer("DELETE", lambda: self._delete(uuid)),
+        )
         return uuid
 
     @property
     def texts(self) -> list[str]:
         return [document.text for document in self.documents.values()]
 
-    def _list(self, _body: str | None) -> Response:
-        if "GET" in self.instead:
-            return self.instead["GET"]()
+    def listing(self) -> Response:
         listed = [
             {"uuid": uuid, "file_name": document.name, "content": document.text}
             for uuid, document in self.documents.items()
@@ -279,18 +291,15 @@ class FakeProject:
         return http_response(body=listed[::-1] if self.newest_first else listed)
 
     def create(self, body: str | None) -> Response:
-        if "POST" in self.instead:
-            return self.instead["POST"]()
-        sent = json.loads(body or "")
+        return self._answer("POST", lambda: self._create(json.loads(body or "")))
+
+    def _create(self, sent: dict[str, str]) -> Response:
         self.uploads += 1
-        text = f"{sent['content']} (altered)" if self.alters_texts else sent["content"]
-        self.put(sent["file_name"], text)
+        uuid = self.put(sent["file_name"], sent["content"])
         self.after.get("POST", lambda: None)()
-        return http_response(HTTPStatus.CREATED, {})
+        return http_response(HTTPStatus.CREATED, {"uuid": uuid})
 
     def _delete(self, uuid: str) -> Response:
-        if "DELETE" in self.instead:
-            return self.instead["DELETE"]()
         self.delete_by_hand(uuid)
         if not self.documents:
             self.emptied_by.append(uuid)
