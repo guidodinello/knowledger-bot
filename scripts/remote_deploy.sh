@@ -151,14 +151,15 @@ promote_new() {
 }
 
 # Docker for remove_old_images: a call is given up after $CALL_SECONDS, and none goes on past
-# $cleanup_end. One that ignores being asked to stop is killed. Its errors are thrown away:
+# $cleanup_end. One that ignores being asked to stop is killed. It doesn't get the deploy lock,
+# fd 9, so that nothing it leaves running can block the next deploy. Its errors are thrown away:
 # they name images and containers, and these logs are public.
 cleanup_docker() {
     now="$(date +%s)" || return 1
     left=$((cleanup_end - now))
     [ "$left" -gt 0 ] || return 1
     [ "$left" -le "$CALL_SECONDS" ] || left="$CALL_SECONDS"
-    timeout -k 5 "$left" docker "$@" 2>/dev/null
+    timeout -k 5 "$left" docker "$@" 2>/dev/null 9>&-
 }
 
 # Removes the images of this bot that no container uses, so that they don't fill the disk. That

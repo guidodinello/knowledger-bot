@@ -55,10 +55,13 @@ write_stand_ins() {
     mkdir -p "$work/bin"
     cat >"$work/bin/docker" <<STUB
 #!/bin/sh
-# A call that doesn't come back for a minute, and ignores being asked to stop.
-hang() {
-    trap '' TERM
-    sleep 60
+# Runs the real docker \$1 seconds late, with \$2 for what being asked to stop does. In one
+# process, as the docker command is, so that killing it leaves nothing behind.
+late() {
+    seconds="\$1" on_term="\$2"
+    shift 2
+    exec perl -e '\$SIG{TERM} = shift; sleep shift; exec @ARGV' \
+        "\$on_term" "\$seconds" "$docker_path" "\$@"
 }
 case "\$1 \$2" in
     "pull "*)
@@ -87,15 +90,17 @@ case "\$1 \$2" in
             esac
         done
         [ "\${FAIL_CLEANUP:-}" != remove ] || exit 1
-        [ "\${HANG_CLEANUP:-}" != remove ] || hang
-        [ -z "\${SLOW_REMOVE:-}" ] || sleep "\$SLOW_REMOVE"
+        # A helper that stays behind after the call, holding whatever it was given.
+        [ -z "\${LEAVE_CHILD:-}" ] || sleep 30 >/dev/null 2>&1 &
+        [ "\${HANG_CLEANUP:-}" != remove ] || late 60 IGNORE "\$@"
+        [ -z "\${SLOW_REMOVE:-}" ] || late "\$SLOW_REMOVE" DEFAULT "\$@"
         ;;
     "ps -aq")
         [ "\${FAIL_CLEANUP:-}" != list ] || exit 1
-        [ "\${HANG_CLEANUP:-}" != list ] || hang
+        [ "\${HANG_CLEANUP:-}" != list ] || late 60 IGNORE "\$@"
         ;;
     "images "*)
-        [ "\${HANG_CLEANUP:-}" != images ] || hang
+        [ "\${HANG_CLEANUP:-}" != images ] || late 60 IGNORE "\$@"
         case "\${FAIL_CLEANUP:-}" in
             images) exit 1 ;;
             # As if the two commands didn't write image ids the same way.
@@ -109,7 +114,7 @@ case "\$1 \$2" in
         case "\$*" in
             *.Config.Image*)
                 [ "\${FAIL_CLEANUP:-}" != inspect ] || exit 1
-                [ "\${HANG_CLEANUP:-}" != inspect ] || hang
+                [ "\${HANG_CLEANUP:-}" != inspect ] || late 60 IGNORE "\$@"
                 ;;
         esac
         # The first time the script looks for a container, as if Docker had a hiccup.
@@ -463,16 +468,29 @@ cleanup_fails() {
 
 cleanup_hangs() {
     deploy other
-    local call
+    local call before took
     for call in list inspect images remove; do
         build_variant up "$bot:stale"
+        before="$SECONDS"
         deploy other "HANG_CLEANUP=$call" CALL_SECONDS=8
+        took=$((SECONDS - before))
         check_deploy_passes
+        check "$call hangs: the deploy doesn't wait out the minute" yes \
+            "$([[ "$took" -lt 50 ]] && echo yes || echo "no, ${took}s")"
         check "$call hangs: the old image is still there" yes "$(has_image "$bot:stale")"
         check "$call hangs: it says so" 1 "$(said "old images weren't removed")"
     done
     deploy other
     check "it goes once Docker answers again" no "$(has_image "$bot:stale")"
+}
+
+cleanup_call_leaves_a_process_behind() {
+    build_variant up "$bot:stale"
+    deploy other LEAVE_CHILD=1
+    check_deploy_passes
+    check "the old image is gone" no "$(has_image "$bot:stale")"
+    deploy other
+    check "the next deploy isn't refused" 0 "$status"
 }
 
 cleanup_runs_out_of_time() {
@@ -553,6 +571,7 @@ main() {
         cleanup_fails
         cleanup_hangs
         cleanup_runs_out_of_time
+        cleanup_call_leaves_a_process_behind
         failed_deploy_removes_nothing
     )
     # At the same time, because most of each one is waiting.
