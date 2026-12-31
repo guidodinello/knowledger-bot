@@ -341,7 +341,7 @@ def test_an_overwrite_that_cannot_be_uploaded_is_reported_like_any_upload(world:
     [text] = world.app.bot.texts
     assert "The upload to claude.ai keeps failing" in text
     assert "is full" not in text
-    assert "two copies" not in text
+    assert "couldn't delete the old one" not in text
 
 
 @pytest.mark.parametrize("docs", [["old copy"], ["another"]], ids=["old-there", "old-gone"])

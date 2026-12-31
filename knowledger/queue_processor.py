@@ -208,7 +208,7 @@ class QueueProcessor:
         entry: QueueEntry,
     ) -> OverwriteRequest:
         """Queue it if the document to replace is still in the project, or if claude.ai doesn't
-        say. It can be an old button, and must not cancel a replacement that is still pending."""
+        say. An old button for one that is gone must not cancel a replacement still pending."""
         async with self._lock:  # or a run could delete the document meanwhile
             try:
                 docs = await asyncio.to_thread(client.list_docs, entry.project_id)
