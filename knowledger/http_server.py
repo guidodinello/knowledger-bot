@@ -9,6 +9,7 @@ from aiohttp import web
 from aiohttp.web_middlewares import middleware
 from logger import get_logger
 
+from .claude_access import WakeUps
 from .claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
 from .config import Config, TokenServerSettings
 from .queue_processor import QueueProcessor
@@ -148,6 +149,8 @@ async def _handle_update_token(request: web.Request) -> web.Response:
     config: Config = request.app["config"]
     processor: QueueProcessor = request.app["queue_processor"]
     _run_in_background(request.app, processor.drain(telegram_app, config, client))
+    wake_ups: WakeUps = request.app["wake_ups"]
+    wake_ups.wake_all()
 
     return web.json_response({"outcome": UpdateOutcome.ADOPTED})
 
@@ -175,6 +178,7 @@ def build_aiohttp_app(
     processor: QueueProcessor,
     telegram_app: BotApp,
     config: Config,
+    wake_ups: WakeUps,
 ) -> web.Application:
     """Takes the single `config` as its source of truth for token-server settings
     (secret, personal_org_id, CORS origin) instead of also unpacking those same
@@ -186,6 +190,7 @@ def build_aiohttp_app(
     app["queue_processor"] = processor
     app["telegram_app"] = telegram_app
     app["config"] = config
+    app["wake_ups"] = wake_ups
     app["settings"] = config.token_server
     app["background_tasks"] = set()
     app.on_cleanup.append(_await_background_tasks)

@@ -58,6 +58,14 @@ class Refusal(Enum):
     BLOCK = auto()  # Cloudflare or a proxy answered, and not claude.ai
 
 
+# How every message about a refusal starts.
+REFUSAL_HEADLINES = {
+    Refusal.TOKEN: "Waiting on a valid token",
+    Refusal.PROJECT: "claude.ai refused this project",
+    Refusal.BLOCK: "Something blocked the way to claude.ai",
+}
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredForAuth:
     """The upload was refused, usually because the Claude session token is invalid or
@@ -82,15 +90,18 @@ class RetryPending:
 UploadOutcome = Uploaded | AlreadyExists | DeferredForAuth | RetryPending
 
 
-def _deferred(step: str, error: AuthError) -> DeferredForAuth:
+def refusal_of(error: AuthError) -> Refusal:
     match error:
         case ForbiddenError():
-            refusal = Refusal.PROJECT
+            return Refusal.PROJECT
         case CloudflareChallengeError():
-            refusal = Refusal.BLOCK
+            return Refusal.BLOCK
         case _:
-            refusal = Refusal.TOKEN
-    return DeferredForAuth(step, str(error), refusal)
+            return Refusal.TOKEN
+
+
+def _deferred(step: str, error: AuthError) -> DeferredForAuth:
+    return DeferredForAuth(step, str(error), refusal_of(error))
 
 
 class TranscriptUploadService:

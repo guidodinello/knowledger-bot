@@ -12,7 +12,7 @@ import asyncio
 import fcntl
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, field, fields, replace
 from datetime import UTC, datetime, timedelta
@@ -25,7 +25,13 @@ from curl_cffi.requests.exceptions import RequestException
 from defusedxml import ElementTree as ET
 from logger import get_logger
 
-from .claude_client import AuthError, ClaudeClient, Project
+from .claude_access import (
+    WakeUps,
+    look_before_fetching,
+    report_dead_token,
+    wait_for_next_check,
+)
+from .claude_client import ClaudeClient, Project
 from .config import Config, ProxyConfig
 from .notify import (
     CheckProblem,
@@ -33,6 +39,7 @@ from .notify import (
     NewFailure,
     ReportedFailures,
     notify,
+    report_check_problem,
     report_failures,
 )
 from .pending_transcripts import refused_message
@@ -45,7 +52,7 @@ from .persistence import (
 )
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
 from .queue_processor import MAX_UPLOAD_ATTEMPTS
-from .telegram_format import bold, cap_entries, code, esc, fmt_days, subject
+from .telegram_format import bold, cap_entries, esc, fmt_days, subject
 from .transcript import (
     EXPLANATIONS,
     UNPLAYABLE_GIVE_UP_AFTER,
@@ -60,6 +67,7 @@ from .transcript import (
 from .upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Refusal,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -128,7 +136,6 @@ class PollerState:
     seen: set[str] = field(default_factory=set)
     pending: list[PendingVideo] = field(default_factory=list)
     baseline_seeded: set[str] = field(default_factory=set)  # channel_ids already baseline-seeded
-    auth_error_notified: bool = False  # in-memory only; not persisted to disk
     # Channel ids that channels.json may still have although the loaded list doesn't show
     # them: the file was refused, and they haven't been in a usable one since. In memory only.
     in_doubt: set[str] = field(default_factory=set)
@@ -544,6 +551,10 @@ def _resolve_project(client: ClaudeClient, name_or_uuid: str) -> Project | None:
     return match
 
 
+def _is_old_enough(video: PendingVideo, now: datetime) -> bool:
+    return now - datetime.fromisoformat(video.published) >= UPLOAD_DELAY
+
+
 def _enqueue_auth_fallback(
     queue: Queue,
     project_id: str,
@@ -618,6 +629,7 @@ class TranscriptPoller:
         default_project: str,
         reported: ReportedFailures,
         *,
+        wake_up: asyncio.Event,
         rows_left_out: bool = False,
     ) -> None:
         self._app = app
@@ -631,6 +643,7 @@ class TranscriptPoller:
         # to a user — only fed to _resolve_project, which yields both.
         self._default_project = default_project
         self._reported = reported
+        self._wake_up = wake_up
         self._new_failures: list[NewFailure] = []  # to report at the end of this check
         # The bot started without the bad rows of channels.json, and the file still has some.
         self._rows_left_out = rows_left_out
@@ -713,11 +726,19 @@ class TranscriptPoller:
         project: Project,
         video: PendingVideo,
         now: datetime,
-    ) -> PendingVideo | None:
+    ) -> PendingVideo | Refusal | None:
         """Fetch + upload one due video. Returns the (possibly updated) video to keep
-        it in the pending list, or None once it's done — confirmed uploaded, or
-        permanently given up on."""
+        it in the pending list, or None once it's done — confirmed uploaded, handed to the
+        retry queue, or permanently given up on.
+
+        Returns Refusal.TOKEN if the token turned out to be dead. The video is in the retry
+        queue then too, but the next ones would only be fetched for nothing."""
         project_id, project_name = project["uuid"], project["name"]
+        if any(
+            e.project_id == project_id and e.video_id == video.video_id for e in self._queue.peek()
+        ):
+            logger.info("The retry queue already has %s; leaving it to it", video.video_id)
+            return None
         try:
             transcript = await asyncio.to_thread(
                 fetch_transcript,
@@ -751,6 +772,7 @@ class TranscriptPoller:
                 logger.info("Doc already exists, skipping: %s", file_name)
                 return None
             case DeferredForAuth(refusal=refusal):
+                # On disk before the video leaves this list, so that it's never in neither.
                 added = _enqueue_auth_fallback(
                     self._queue,
                     project_id,
@@ -759,6 +781,9 @@ class TranscriptPoller:
                     file_name,
                     self._config,
                 )
+                if refusal is Refusal.TOKEN:
+                    await report_dead_token(self._app, self._config, self._reported)
+                    return refusal
                 await notify(
                     self._app,
                     self._config,
@@ -768,7 +793,7 @@ class TranscriptPoller:
                         newly_queued=added is not None,
                     ),
                 )
-                return video  # keep pending until we confirm the upload landed
+                return None
             case RetryPending(step=step, error=error):
                 # Covers both a failed doc listing and a failed upload — previously
                 # only upload failures counted toward the stuck-video alert; a
@@ -806,12 +831,19 @@ class TranscriptPoller:
         text: str,
         details: RefusedList | None = None,
     ) -> None:
-        """One message until it's solved, or until its details change. A message that reached
-        nobody is sent again at the next check."""
-        if not self._reported.add_check_problem(problem, details):
-            return
-        if not await notify(self._app, self._config, text):
-            self._reported.discard_check_problem(problem)
+        await report_check_problem(self._app, self._config, self._reported, problem, text, details)
+
+    def _waits_for_its_channel(self, video: PendingVideo, watched: Collection[str]) -> bool:
+        """The default project may not be the one its channel uses."""
+        return video.channel_id in self._state.in_doubt and video.channel_id not in watched
+
+    def _is_due(self, video: PendingVideo, now: datetime, watched: Collection[str]) -> bool:
+        """False if its date can't be read: processing it will only report that."""
+        try:
+            is_old_enough = _is_old_enough(video, now)
+        except ValueError, TypeError:  # TypeError: a date without a time zone
+            return False
+        return is_old_enough and not self._waits_for_its_channel(video, watched)
 
     async def _check(self) -> None:
         """One check, and then a message for each new problem with the check itself. Last, so
@@ -875,9 +907,6 @@ class TranscriptPoller:
                     logger.info("Detected new video %s (%s)", video.video_id, video.channel_name)
         self._state.save()
 
-        if not self._state.pending:
-            return
-
         # 2. Resolve each distinct configured project setting once per tick (cached on
         # the client), then map each channel to its resolved project. A channel with no
         # `project` override falls back to the global default.
@@ -889,48 +918,36 @@ class TranscriptPoller:
         # The global default is always resolved, even when every channel overrides it —
         # it's the fallback for a pending video whose channel is no longer configured.
         settings = set(channel_project_setting.values()) | {self._default_project}
-        try:
-            projects = await self._resolve_projects(settings)
-        except AuthError:
-            logger.warning("Auth error resolving projects; skipping processing this tick")
-            if not self._state.auth_error_notified:
-                self._state.auth_error_notified = True
-                await notify(
-                    self._app,
-                    self._config,
-                    "⚠️ Auto-upload is paused: your Claude session token has expired.\n\n"
-                    f"Send a new one to {code('POST /update-token')} and I'll resume "
-                    "on the next check. Nothing is lost in the meantime — new videos "
-                    "stay queued (see /inqueue).",
-                )
+        now = datetime.now(UTC)
+        is_anything_due = any(
+            self._is_due(video, now, channel_project_setting) for video in self._state.pending
+        )
+        refusal = await look_before_fetching(
+            self._app,
+            self._config,
+            self._client,
+            self._reported,
+            is_anything_due=is_anything_due,
+        )
+        if refusal is not None:
             return
-        if self._state.auth_error_notified:
-            self._state.auth_error_notified = False
-            await notify(
-                self._app,
-                self._config,
-                "✅ Token accepted — auto-upload has resumed.",
-            )
+        # Only a due video needs its project.
+        projects = await self._resolve_projects(settings) if is_anything_due else {}
 
         # 3. Process every pending video whose publish time is at least UPLOAD_DELAY
         # ago. Persist after each video so a crash/exception mid-batch can't discard
         # already-confirmed progress on videos processed earlier in the same tick
         # (state.pending is always the already-settled prefix plus the untouched
         # remainder, never in-memory-only).
-        now = datetime.now(UTC)
         original_pending = list(self._state.pending)
         settled: list[PendingVideo] = []
         for i, video in enumerate(original_pending):
             # One video's failure must not reach the next one, whatever it is.
             try:
-                if now - datetime.fromisoformat(video.published) < UPLOAD_DELAY:
+                if not _is_old_enough(video, now):
                     settled.append(video)
                     continue
-                if (
-                    video.channel_id in self._state.in_doubt
-                    and video.channel_id not in channel_project_setting
-                ):
-                    # The default project may not be the one its channel uses.
+                if self._waits_for_its_channel(video, channel_project_setting):
                     logger.info(
                         "%s waits, its channel isn't in the list and may still be watched: %s",
                         video.video_id,
@@ -958,29 +975,26 @@ class TranscriptPoller:
                 reason = FailureReason.PROCESSING_CRASHED
                 self._note_failure(video, reason, EXPLANATIONS[reason])
                 result = video
-            if result is not None:
+            if isinstance(result, PendingVideo):
                 settled.append(result)
             else:
                 self._reported.forget(_listed(video))
                 self._last_unplayable.pop(video.video_id, None)
             self._state.pending = settled + original_pending[i + 1 :]
             self._state.save()
-        self._state.pending = settled
-        self._state.save()
+            if result is Refusal.TOKEN:
+                break  # the videos after this one are still in state.pending
         await self._report_new_failures()
 
     async def _resolve_projects(self, settings: set[str]) -> dict[str, Project | None]:
         """One _resolve_project call per distinct configured project setting, keyed by
         that setting so callers can look up by whatever channels.json holds.
-        Each call hits the client's cached project list, so there's at most one
-        Claude API round trip total per tick."""
-        results = {}
-        for setting in settings:
-            try:
-                results[setting] = await asyncio.to_thread(_resolve_project, self._client, setting)
-            except AuthError:
-                raise  # let _tick() handle it
-        return results
+        Each call hits the client's cached project list, which look_before_fetching() has
+        just read, so none of them asks claude.ai."""
+        return {
+            setting: await asyncio.to_thread(_resolve_project, self._client, setting)
+            for setting in settings
+        }
 
     async def run(self) -> None:
         logger.info(
@@ -989,8 +1003,9 @@ class TranscriptPoller:
             self._config.poller.poll_interval,
         )
         while True:
+            self._wake_up.clear()
             await self._check()
-            await asyncio.sleep(self._config.poller.poll_interval)
+            await wait_for_next_check(self._wake_up, self._config.poller.poll_interval)
 
 
 async def run_poller(app: BotApp, config: Config) -> None:
@@ -1002,6 +1017,7 @@ async def run_poller(app: BotApp, config: Config) -> None:
     client: ClaudeClient = app.bot_data["claude_client"]
     queue: Queue = app.bot_data["queue"]
     reported: ReportedFailures = app.bot_data["reported_failures"]
+    wake_ups: WakeUps = app.bot_data["wake_ups"]
 
     config.storage.data_dir.mkdir(parents=True, exist_ok=True)
     state_path = config.storage.poller_state_file
@@ -1035,6 +1051,7 @@ async def run_poller(app: BotApp, config: Config) -> None:
         state,
         default_project,
         reported,
+        wake_up=wake_ups.poller,
         rows_left_out=bool(bad_rows),
     )
     await poller.run()

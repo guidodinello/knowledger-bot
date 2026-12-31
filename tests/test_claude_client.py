@@ -476,3 +476,28 @@ def test_a_failure_never_shows_the_token(
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+def test_fetching_the_projects_skips_the_cache_and_a_failure_keeps_it(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    path = f"/organizations/{ORG_ID}/projects"
+    first, second = [{"uuid": "p1", "name": "Old"}], [{"uuid": "p2", "name": "New"}]
+    claude_http.reply(
+        "GET",
+        path,
+        http_response(body=first),
+        http_response(body=second),
+        CurlConnectionError("timed out"),
+    )
+    client = ClaudeClient(TOKEN)
+    assert not client.has_projects
+
+    assert client.list_projects() == first
+    assert client.fetch_projects() == second
+    with pytest.raises(RequestException):
+        client.fetch_projects()
+
+    assert client.has_projects
+    assert client.list_projects() == second
+    assert claude_http.calls("GET").count(f"{API}{path}") == 3

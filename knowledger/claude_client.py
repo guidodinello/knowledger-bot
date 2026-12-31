@@ -3,6 +3,7 @@ claude.ai: HTTP calls, headers, org listing and error rules. A fix for a claude.
 goes there. This module adds only what the bot needs on top: the token on disk, the project
 cache and its file, and TokenStatus."""
 
+import threading
 from collections.abc import Iterator
 from contextlib import contextmanager
 from enum import StrEnum
@@ -76,6 +77,8 @@ class ClaudeClient:
         self._projects_persist_path = projects_persist_path
         self._org_id_cache: str | None = None
         self._projects_cache: list[Project] | None = None
+        # Two loops can ask for the list at once, and both would write the same temporary file.
+        self._projects_file_lock = threading.Lock()
 
     @contextmanager
     def _api(self, org_id: str | None = None) -> Iterator[PackageClient]:
@@ -140,21 +143,30 @@ class ClaudeClient:
             self._org_id_cache = org_id
         return org_id
 
+    @property
+    def has_projects(self) -> bool:
+        """Whether list_projects() can answer without asking claude.ai."""
+        return self._projects_cache is not None
+
     def list_projects(self) -> list[Project]:
         projects = self._projects_cache
-        if projects is None:
-            org_id = self.get_org_id()
-            with self._api(org_id) as api:
-                # Without org_id this would list the projects of every org on the account.
-                listed = api.projects.list(org_id=org_id)
-            projects = [project for _org_id, project in listed if _is_project(project)]
-            if len(projects) < len(listed):
-                logger.warning(
-                    "Skipping %d project(s) that claude.ai listed without an id or a name",
-                    len(listed) - len(projects),
-                )
-            self._projects_cache = projects
-            if self._projects_persist_path is not None:
+        return self.fetch_projects() if projects is None else projects
+
+    def fetch_projects(self) -> list[Project]:
+        """Ask claude.ai even if the list is cached. If that fails, the cache stays as it was."""
+        org_id = self.get_org_id()
+        with self._api(org_id) as api:
+            # Without org_id this would list the projects of every org on the account.
+            listed = api.projects.list(org_id=org_id)
+        projects = [project for _org_id, project in listed if _is_project(project)]
+        if len(projects) < len(listed):
+            logger.warning(
+                "Skipping %d project(s) that claude.ai listed without an id or a name",
+                len(listed) - len(projects),
+            )
+        self._projects_cache = projects
+        if self._projects_persist_path is not None:
+            with self._projects_file_lock:
                 self._persist_projects(self._projects_persist_path, projects)
         return projects
 

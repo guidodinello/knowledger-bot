@@ -16,6 +16,7 @@ import trustme
 from aiohttp import web
 from telegram.ext import Application
 
+from knowledger.claude_access import WakeUps
 from knowledger.claude_client import ClaudeClient
 from knowledger.config import (
     ClaudeSettings,
@@ -66,7 +67,11 @@ def _app(settings: TokenServerSettings) -> web.Application:
     )
     # The telegram app is never used: a wrong secret is rejected before anything else runs.
     return build_aiohttp_app(
-        ClaudeClient("initial-token"), QueueProcessor(Queue()), cast(Application, object()), config
+        ClaudeClient("initial-token"),
+        QueueProcessor(Queue()),
+        cast(Application, object()),
+        config,
+        WakeUps(),
     )
 
 

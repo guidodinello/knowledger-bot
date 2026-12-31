@@ -36,7 +36,7 @@ from knowledger.pending_transcripts import (
 from knowledger.persistence import PersistenceError
 from knowledger.poller import PendingVideo, PollerState, TranscriptPoller
 from knowledger.queue import Queue, build_auth_fallback_entry
-from knowledger.queue_processor import QueueProcessor
+from knowledger.queue_processor import QueueProcessor, check_queue
 from knowledger.transcript import (
     FailureReason,
     TranscriptSetupError,
@@ -74,17 +74,29 @@ class FakeApp:
 
 
 class FakeClaudeClient:
+    has_projects = True
+
     def __init__(self) -> None:
         self.saved: list[str] = []
         self.doc_names: dict[str, list[str]] = {}  # by project
         self.crashes_on = ""
         self.uploads_fail = False
         self.token_is_dead = False
-        self.refuses_with: AuthError | None = None
+        self.refuses_with: AuthError | None = None  # what every project answers
+        self.listing_fails_with: Exception | None = None
+        self.looks = 0  # requests for the project list
 
     def list_projects(self) -> list[dict]:
         # Answers with a dead token too: a running bot has the list cached.
         return [{"uuid": "p", "name": "Proj"}]
+
+    def fetch_projects(self) -> list[dict]:
+        self.looks += 1
+        if self.token_is_dead:
+            raise AuthError("expired")
+        if self.listing_fails_with is not None:
+            raise self.listing_fails_with
+        return self.list_projects()
 
     def list_docs(self, project_id: str) -> list[dict]:
         self._check_token()
@@ -118,6 +130,7 @@ class World:
     reported: ReportedFailures = field(default_factory=ReportedFailures)
     # What fetching each video raises; a video that isn't here has a transcript.
     errors: dict[str, Exception] = field(default_factory=dict)
+    fetched: list[str] = field(default_factory=list)  # each request to YouTube
     processor: QueueProcessor = field(init=False)  # one for every loop, as in the bot
 
     def __post_init__(self) -> None:
@@ -134,6 +147,7 @@ class World:
         )
 
     def fetch(self, video_id: str, *_args: object, **_kwargs: object) -> str:
+        self.fetched.append(video_id)
         if video_id in self.errors:
             raise self.errors[video_id]
         return f"text of {video_id}"
@@ -156,6 +170,7 @@ class PollerLoop:
             state=self.state,
             default_project="Proj",
             reported=world.reported,
+            wake_up=asyncio.Event(),
         )
 
     def put(self, *video_ids: str, waiting_since: str | None = None) -> None:
@@ -263,10 +278,12 @@ class QueueLoop:
             )
 
     async def run_once(self) -> None:
-        await self.world.processor.drain(
+        await check_queue(
             cast(Application, self.world.app),
             self.world.config,
+            self.world.processor,
             cast(ClaudeClient, self.world.client),
+            self.world.reported,
         )
 
     def check(self) -> None:
