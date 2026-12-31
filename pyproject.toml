@@ -43,12 +43,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [tool.ruff]
-target-version = "py314"
 line-length = 100
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "RUF100", "BLE001"]
-ignore = ["SIM108"]
+extend-select = ["A003", "ASYNC", "B", "F", "RUF006"]
+# Wrong type in outside data is a ValueError, which is what the callers catch.
+ignore = ["TRY004"]
+
+[tool.ruff.lint.per-file-ignores]
+# `import world as world` marks a pytest fixture taken from another test file as used.
+"tests/test_*.py" = ["PLC0414"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["knowledger"]

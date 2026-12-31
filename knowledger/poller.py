@@ -470,7 +470,9 @@ async def sync_channels(
     to silently stop watching everything. A file that legitimately parses to an empty
     list *does* clear the watch list — that's an edit, not a failure."""
     started = datetime.now(UTC)
-    if not path.exists():
+    # A quick look at a local file, which load_channels then reads the same way.
+    # to_thread would add a point where other tasks can run.
+    if not path.exists():  # noqa: ASYNC240
         if current:
             logger.warning("Channels file %s disappeared; keeping the loaded channels", path)
         return SyncedChannels(current, is_from_file=False)
@@ -718,8 +720,10 @@ class TranscriptPoller:
             "",
             *cap_entries([[shown] for shown in channels.values()], _MAX_ROWS_PER_MESSAGE),
             "",
-            "I won't see new videos there until it works, and I'll keep trying. If the channel "
-            "was deleted or changed its handle, /unsubscribe from it.",
+            (
+                "I won't see new videos there until it works, and I'll keep trying. If the channel "
+                "was deleted or changed its handle, /unsubscribe from it."
+            ),
         ]
         if await notify(self._app, self._config, cap_message("\n".join(lines))):
             self._reported.delivered(marks)

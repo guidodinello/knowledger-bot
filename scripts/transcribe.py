@@ -48,6 +48,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from crisperwhisper import CrisperWhisperModel
 
+logger = logging.getLogger(__name__)
+
 # The CrisperWhisper 2.0 sizes whose weights are under the non-commercial research licence.
 # The *_pro variants are commercial-licence only, so they are left out on purpose.
 MODEL_SIZES = ("small", "medium", "turbo", "large")
@@ -109,7 +111,7 @@ def _cookies_args(url: str, output_dir: Path, cookies_path: Path) -> list[str]:
 
 
 def download_audio(url: str, output_dir: Path, cookies_path: Path | None = None) -> Path:
-    logging.info("Downloading audio from %s ...", url)
+    logger.info("Downloading audio from %s ...", url)
 
     if cookies_path is not None:
         # Cookies auth replaces both YouTube strategies entirely: a failed cookie auth
@@ -125,10 +127,10 @@ def download_audio(url: str, output_dir: Path, cookies_path: Path | None = None)
     for label, build_args in strategies:
         try:
             path = _run_ytdlp(build_args(url, output_dir), output_dir)
-            logging.info("Downloaded with %s strategy: %s", label, path)
+            logger.info("Downloaded with %s strategy: %s", label, path)
             return path
         except subprocess.CalledProcessError as e:
-            logging.warning("%s strategy failed (exit %d)", label, e.returncode)
+            logger.warning("%s strategy failed (exit %d)", label, e.returncode)
 
     raise RuntimeError(
         f"All download strategies failed for {url}. Try a newer yt-dlp version or use --cookies.",
@@ -145,9 +147,9 @@ def _pick_device() -> str:
 
     gpu_count = ctranslate2.get_cuda_device_count()
     if gpu_count > 0:
-        logging.info("GPU detected (%d device(s))", gpu_count)
+        logger.info("GPU detected (%d device(s))", gpu_count)
         return "cuda"
-    logging.info("No GPU detected — using CPU")
+    logger.info("No GPU detected — using CPU")
     return "cpu"
 
 
@@ -192,7 +194,7 @@ def _detect_language(model: CrisperWhisperModel, audio_path: Path) -> str:
         row.reshape(-1, row.shape[-1])[-1].tolist(),
         _supported_languages(model),
     )
-    logging.info("Detected language %s (p=%.2f)", language, probability)
+    logger.info("Detected language %s (p=%.2f)", language, probability)
     return language
 
 
@@ -200,7 +202,7 @@ def _load_model(model_size: str, device: str) -> CrisperWhisperModel:
     from crisperwhisper import CrisperWhisperModel
 
     compute_type = compute_type_for(device)
-    logging.info("Loading CrisperWhisper %s (%s, %s) ...", model_size, device, compute_type)
+    logger.info("Loading CrisperWhisper %s (%s, %s) ...", model_size, device, compute_type)
     return CrisperWhisperModel(model_size, backend="ct2", device=device, compute_type=compute_type)
 
 
@@ -218,7 +220,7 @@ def transcribe(
         # transcribe() would silently drop an unknown code from the decoder prompt.
         raise ValueError(f"Unsupported language code: {language!r}")
 
-    logging.info("Transcribing (language=%s, mode=intended) ...", language)
+    logger.info("Transcribing (language=%s, mode=intended) ...", language)
     result = model.transcribe(str(audio_path), language=language, mode="intended")
     return result.text.strip()
 

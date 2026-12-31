@@ -61,8 +61,8 @@ repos:
   # deliberately holds misformatted "before" code.
   - repo: local
     hooks:
-      - id: ruff
-        name: ruff
+      - id: ruff-check
+        name: ruff-check
         entry: uv run ruff check --fix --exit-non-zero-on-fix
         language: system
         types: [python]

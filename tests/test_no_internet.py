@@ -188,6 +188,7 @@ def results(tmp_path_factory: pytest.TempPathFactory) -> dict[str, list[tuple[st
         capture_output=True,
         text=True,
         timeout=120,
+        check=False,
     )
     assert report.exists(), run.stdout + run.stderr
     return {

@@ -105,8 +105,10 @@ def test_version_lists_the_latest_changes_with_their_pull_requests(tmp_path: Pat
         _FIRST_LINE,
         "",
         "<b>Latest changes</b>",
-        "• Keep going when one video can't be fetched "
-        '(<a href="https://github.com/guidodinello/knowledger-bot/pull/146">#146</a>)',
+        (
+            "• Keep going when one video can't be fetched "
+            '(<a href="https://github.com/guidodinello/knowledger-bot/pull/146">#146</a>)'
+        ),
         "• Pushed without a pull request",
     ]
 
