@@ -20,7 +20,17 @@ from knowledger.upload_service import (
     TranscriptUploadService,
     Uploaded,
 )
-from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import (
+    API,
+    FIRST_ORG_UNREADABLE,
+    ONE_ORG,
+    ORG_ID,
+    SECOND_ORG_ID,
+    SECOND_ORG_UNREADABLE,
+    TWO_ORGS,
+    FakeClaudeHttp,
+    http_response,
+)
 
 TOKEN = "sk-ant-sid01-synthetic"
 PROJECT = f"/organizations/{ORG_ID}/projects/p1"
@@ -40,6 +50,7 @@ FORBIDDEN = http_response(
     {"type": "error", "error": {"type": "permission_error"}},
 )
 CHALLENGE_HTML = "<title>Just a moment...</title>"
+NOT_AN_ORGANIZATION = http_response(body=["not an object"])
 UNRECOGNISED_403 = http_response(HTTPStatus.FORBIDDEN, "<h1>Blocked</h1>", {"server": "proxy"})
 
 ASKS_FOR_A_NEW_TOKEN = [
@@ -131,6 +142,7 @@ ODD_ANSWERS = [
 ]
 ODD_ORGANIZATIONS = [
     *ODD_ANSWERS,
+    pytest.param(NOT_AN_ORGANIZATION, id="not-an-object"),
     pytest.param(http_response(body=[{"capabilities": ["chat"]}]), id="no-id"),
     pytest.param(http_response(body=[{"uuid": ORG_ID}]), id="no-capabilities"),
     pytest.param(http_response(body=[{"uuid": ORG_ID, "capabilities": None}]), id="null"),
@@ -210,6 +222,28 @@ def test_check_token_reports_a_dead_token_only_when_claude_refuses_it(
     assert ClaudeClient(TOKEN).check_token() is status
 
 
+@pytest.mark.parametrize(
+    ("answer", "status"),
+    [
+        pytest.param(NOT_AN_ORGANIZATION, TokenStatus.UNKNOWN, id="not-an-object"),
+        # claude.ai answered, so the token works, even if the organization can't be used.
+        pytest.param(
+            http_response(body=[{"uuid": ORG_ID}]),
+            TokenStatus.VALID,
+            id="no-capabilities",
+        ),
+    ],
+)
+def test_check_token_with_an_organization_that_cannot_be_read(
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+    status: TokenStatus,
+) -> None:
+    claude_http.reply("GET", "/organizations", answer)
+
+    assert ClaudeClient(TOKEN).check_token() is status
+
+
 def test_check_token_lets_programming_errors_surface(claude_http: FakeClaudeHttp) -> None:
     """UNKNOWN is for a Cloudflare block, a failed request or an answer that can't be read.
     Any other exception is a defect, and must propagate rather than become a 503 that reads
@@ -275,6 +309,79 @@ def test_an_account_without_chats_is_reported(claude_http: FakeClaudeHttp) -> No
 
 
 # --- uploads -----------------------------------------------------------------------
+
+
+def _both_organizations_answer(claude_http: FakeClaudeHttp) -> None:
+    """So that using the wrong one would work, and not fail for lack of an answer."""
+    for org_id in (ORG_ID, SECOND_ORG_ID):
+        project = f"/organizations/{org_id}/projects/p1"
+        projects = [{"uuid": "p1", "name": f"Project of {org_id}"}]
+        claude_http.reply("GET", f"/organizations/{org_id}/projects", http_response(body=projects))
+        claude_http.reply("GET", f"{project}/docs", http_response(body=[]))
+        claude_http.reply("DELETE", f"{project}/docs/d1", http_response(HTTPStatus.NO_CONTENT))
+        claude_http.reply("POST", f"{project}/docs", http_response(HTTPStatus.CREATED, {}))
+
+
+@pytest.mark.parametrize(("method", "path", "operation"), OPERATIONS)
+@pytest.mark.parametrize(
+    "organizations",
+    [
+        pytest.param(FIRST_ORG_UNREADABLE, id="first"),
+        pytest.param(SECOND_ORG_UNREADABLE, id="second"),
+    ],
+)
+def test_nothing_is_done_while_an_organization_cannot_be_read(
+    claude_http: FakeClaudeHttp,
+    organizations: Response,
+    method: str,
+    path: str,
+    operation: Operation,
+) -> None:
+    _both_organizations_answer(claude_http)
+    claude_http.reply("GET", "/organizations", organizations)
+
+    with pytest.raises(RequestException):
+        operation(ClaudeClient(TOKEN))
+
+    assert [request.url for request in claude_http.sent] == [f"{API}/organizations"]
+
+
+def test_the_first_organization_is_used_once_it_can_be_read(claude_http: FakeClaudeHttp) -> None:
+    claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE, TWO_ORGS)
+    client = ClaudeClient(TOKEN)
+
+    with pytest.raises(RequestException):
+        client.get_org_id()
+
+    assert client.get_org_id() == ORG_ID
+
+
+def test_a_remembered_organization_is_kept_through_an_odd_answer(
+    claude_http: FakeClaudeHttp,
+) -> None:
+    claude_http.reply("GET", "/organizations", TWO_ORGS, FIRST_ORG_UNREADABLE)
+    client = ClaudeClient(TOKEN)
+    assert client.get_org_id() == ORG_ID
+
+    assert client.check_token() is TokenStatus.VALID  # asks again, and gets the odd answer
+
+    assert client.get_org_id() == ORG_ID
+
+
+def test_the_saved_project_list_is_not_replaced_by_another_organizations(
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+) -> None:
+    _both_organizations_answer(claude_http)
+    claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
+    cache = tmp_path / "projects_cache.json"
+    cache.write_text('[{"uuid": "p1", "name": "Investments"}]')
+    before = cache.read_bytes()
+
+    with pytest.raises(RequestException):
+        ClaudeClient(TOKEN, projects_persist_path=cache).list_projects()
+
+    assert cache.read_bytes() == before
 
 
 def test_an_upload_is_a_single_post_that_replaces_nothing(claude_http: FakeClaudeHttp) -> None:
