@@ -37,7 +37,14 @@ from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import QueueProcessor
 from knowledger.reported import ReportedFailures
-from tests.conftest import ONE_ORG, ORG_ID, FakeClaudeHttp, SentRequest, http_response
+from tests.conftest import (
+    FIRST_ORG_UNREADABLE,
+    ONE_ORG,
+    ORG_ID,
+    FakeClaudeHttp,
+    SentRequest,
+    http_response,
+)
 
 
 def _config(**token_server_overrides) -> Config:
@@ -272,6 +279,25 @@ def test_a_cloudflare_block_does_not_replace_the_token(
     assert claude_http.token_used_by(client) == "dedicated-token"
 
 
+def test_an_organization_that_is_not_an_object_does_not_replace_the_token(
+    monkeypatch: pytest.MonkeyPatch,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    """An answer that can't be read says nothing about the bot's own token."""
+    monkeypatch.setattr(ClaudeClient, "check_token", _REAL_CHECK_TOKEN)
+    claude_http.reply("GET", "/organizations", http_response(body=["not an object"]))
+    client = ClaudeClient("dedicated-token")
+
+    status, body = asyncio.run(
+        _post(_config(), {"secret": "s3cr3t", "token": "browser-token"}, client),
+    )
+
+    assert status == 503
+    assert body == {"error": "could not verify current token"}
+    claude_http.reply("GET", "/organizations", ONE_ORG)
+    assert claude_http.token_used_by(client) == "dedicated-token"
+
+
 def test_force_replaces_a_live_token(
     monkeypatch: pytest.MonkeyPatch,
     claude_http: FakeClaudeHttp,
@@ -380,6 +406,25 @@ def test_another_accounts_token_is_refused_and_changes_nothing(
     assert [request.token for request in claude_http.sent] == ["other-token"]
     assert saved.read_bytes() == before
     assert claude_http.token_used_by(client) == "initial-token"
+
+
+def test_a_token_is_not_adopted_while_an_organization_cannot_be_read(
+    one_account_config: Config,
+    claude_http: FakeClaudeHttp,
+    tmp_path: Path,
+) -> None:
+    """There's no telling whose token it is, so the next login has to post it again."""
+    claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
+    client, saved = _client_with_a_saved_token(tmp_path)
+    before = saved.read_bytes()
+
+    status, body = asyncio.run(
+        _post(one_account_config, {"secret": "s3cr3t", "token": "new-token"}, client),
+    )
+
+    assert status == HTTPStatus.INTERNAL_SERVER_ERROR
+    assert body == {"error": "validation failed"}
+    assert saved.read_bytes() == before
 
 
 def test_the_configured_accounts_token_is_adopted(

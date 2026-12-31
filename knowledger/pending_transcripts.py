@@ -26,6 +26,7 @@ from logger import get_logger
 
 from .claude_access import (
     LISTING_REFUSALS,
+    Look,
     WakeUps,
     look_before_fetching,
     report_dead_token,
@@ -394,20 +395,29 @@ async def _drain(
     entries: list[PendingTranscript],
     reported: ReportedFailures,
 ) -> None:
-    look = await look_before_fetching(
-        app,
-        config,
-        client,
-        reported,
-        is_anything_due=bool(entries),
-    )
+    waits_for: WaitReason | None = None  # why nothing is fetched in this check
+    try:
+        look = await look_before_fetching(
+            app,
+            config,
+            client,
+            reported,
+            is_anything_due=bool(entries),
+        )
+    except RequestException:
+        # claude.ai can't be used, and there's no project list to go on with.
+        logger.warning("Can't use claude.ai; fetching nothing", exc_info=True)
+        look, waits_for = Look(), WaitReason.UPLOAD_FAILING
     if look.refusal is Refusal.TOKEN:
         return
+    if look.refusal is not None:
+        waits_for = LISTING_REFUSALS[look.refusal]
     failures: list[Failure] = []
     left_before_failing: set[ListedVideo] = set()
 
     def note(failure: Failure) -> None:
-        reported.note(failure.video, failure.reason, datetime.now(UTC))
+        now = datetime.now(UTC)
+        reported.note(failure.video, failure.reason, now, upload_tried=waits_for is None)
         failures.append(failure)
 
     projects: set[str] | None = None
@@ -416,8 +426,8 @@ async def _drain(
         for project_id in projects:
             reported.project_found(project_id)
     for entry in entries:
-        if look.refusal is not None:
-            note(_failure(entry, LISTING_REFUSALS[look.refusal]))
+        if waits_for is not None:
+            note(_failure(entry, waits_for))
             continue
         work = store.work_on(entry.project_id, entry.video_id)
         async with work.lock:

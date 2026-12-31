@@ -99,7 +99,8 @@ class ReportedFailures:
     A video isn't named again for the same reason, unless it left its list or, for a reason about
     getting its transcript, a fetch worked. A problem that several videos share is one message
     while it lasts. A claude.ai block counts as over once claude.ai lists the projects, also if
-    uploads are still blocked. The videos that message didn't name can still be reported later, if
+    uploads are still blocked. So does what was counted as a failed upload only because the list
+    couldn't be asked for. The videos that message didn't name can still be reported later, if
     the problem ends for the others and not for them.
 
     A report is marked before it's sent, so that two loops can't both send it. It's only
@@ -112,6 +113,9 @@ class ReportedFailures:
     _memory: dict[ListedVideo, _Memory] = field(default_factory=dict)
     _feeds_fail_since: dict[str, datetime] = field(default_factory=dict)  # by lowercase handle
     _written: dict[str, Any] | None = None
+    # Videos whose failed uploads are counted from a check that couldn't ask for the project
+    # list, so nothing was tried. Not saved: after a restart they count like any other.
+    _counted_without_an_upload: set[ListedVideo] = field(default_factory=set)
 
     # --- The file ---
 
@@ -286,6 +290,19 @@ class ReportedFailures:
 
     def listing_works(self) -> None:
         self._end_causes({WaitReason.LISTING_REFUSED, WaitReason.CLAUDE_BLOCKED})
+        self._end_what_was_counted_without_an_upload()
+
+    def _end_what_was_counted_without_an_upload(self) -> None:
+        videos = self._counted_without_an_upload
+        if not videos:
+            return
+        failing = WaitReason.UPLOAD_FAILING
+        for video in videos:
+            self._memory[video].upload_fails_since = None
+        self._unmark({m for m in self._marks if m.reason is failing and m.video in videos})
+        if not any(m.reason is failing and m.video is not None for m in self._marks):
+            self._end_causes({failing})
+        videos.clear()
 
     def project_found(self, about: str) -> None:
         """In a fresh project list."""
@@ -298,6 +315,7 @@ class ReportedFailures:
     def forget(self, video: ListedVideo) -> None:
         """The video left its list."""
         self._memory.pop(video, None)
+        self._counted_without_an_upload.discard(video)
         gone = {mark for mark in self._marks if mark.video == video}
         self._unmark(gone)
         # With nobody left waiting for a cause, nothing would ever show that it ended.
@@ -315,10 +333,22 @@ class ReportedFailures:
 
     # --- How long a video has been waiting ---
 
-    def note(self, video: ListedVideo, reason: Reason, now: datetime) -> None:
+    def note(
+        self,
+        video: ListedVideo,
+        reason: Reason,
+        now: datetime,
+        *,
+        upload_tried: bool = True,
+    ) -> None:
         """Remember the last problem of a video, whether or not it's worth a message."""
         memory = self._memory.setdefault(video, _Memory())
         memory.last_problem = reason
+        if reason is WaitReason.UPLOAD_FAILING:
+            if upload_tried:
+                self._counted_without_an_upload.discard(video)
+            elif memory.upload_fails_since is None:
+                self._counted_without_an_upload.add(video)
         clock = RULES[reason].clock
         if clock is Clock.FIRST_FAILED_UPLOAD and memory.upload_fails_since is None:
             memory.upload_fails_since = now

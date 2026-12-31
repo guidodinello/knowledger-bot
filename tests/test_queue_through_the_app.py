@@ -50,7 +50,16 @@ from knowledger.transcript import (
 )
 from knowledger.waiting import WaitReason
 from knowledger.youtube import VideoMetadata
-from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
+from tests.conftest import (
+    API,
+    FIRST_ORG_UNREADABLE,
+    ONE_ORG,
+    ORG_ID,
+    SECOND_ORG_ID,
+    TWO_ORGS,
+    FakeClaudeHttp,
+    http_response,
+)
 
 LINK = "https://youtu.be/abc123"
 DOC_NAME = "Youtube - Some Channel - A made-up talk - 2026-01-01"
@@ -270,6 +279,34 @@ def test_video_saved_by_the_poller_while_its_transcript_was_fetched_is_not_saved
 
 
 # --- The overwrite button ------------------------------------------------------------
+
+
+def test_queued_video_waits_while_an_organization_cannot_be_read(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    chat = start_bot(config)
+    claude_http.reply("POST", DOCS, CLOUDFLARE_BLOCK)
+    chat.send(LINK)
+    chat.tap("Reviews")
+    assert "A made-up talk" in chat.send("/inqueue")
+    claude_http.reply("POST", DOCS, CREATED)
+    # The second organization would take it.
+    other = f"/organizations/{SECOND_ORG_ID}/projects"
+    claude_http.reply("GET", other, http_response(body=PROJECTS))
+    claude_http.reply("GET", f"{other}/p1/docs", http_response(body=[]))
+    claude_http.reply("POST", f"{other}/p1/docs", CREATED)
+    claude_http.reply("GET", "/organizations", FIRST_ORG_UNREADABLE)
+    chat = start_bot(config)  # the organization isn't remembered any more
+
+    assert "Couldn't reach Claude" in chat.send("/refresh")
+
+    claude_http.reply("GET", "/organizations", TWO_ORGS)
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    # The attempt that failed, and then the one that saved it.
+    assert claude_http.calls("POST") == [f"{API}{DOCS}"] * 2
+    assert "Nothing queued" in chat.send("/inqueue")
 
 
 def _ask_to_overwrite(chat: Chat, claude_http: FakeClaudeHttp) -> None:
