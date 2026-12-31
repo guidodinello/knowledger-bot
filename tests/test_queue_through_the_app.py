@@ -546,7 +546,7 @@ def test_tapping_overwrite_can_be_the_attempt_that_reports_two_copies(
 
     [message] = [m.text for m in chat.telegram.messages.values() if m.text.startswith("⚠️ I")]
     assert "I couldn't finish replacing this video" in message
-    assert "the project has two copies" in message
+    assert "I couldn't delete the old one yet" in message
 
 
 ODD_ANSWERS = [
@@ -1362,7 +1362,7 @@ def test_drop_says_that_an_unfinished_overwrite_can_leave_two_copies(
     _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
     chat.send("/drop")
 
-    assert "it may have both copies" in chat.tap("Title a")
+    assert "the old copy, the new one, both or none" in chat.tap("Title a")
     assert chat.tap("Keep it") == "Nothing was dropped."
     assert "Title a" in chat.send("/inqueue")
 
@@ -1490,7 +1490,7 @@ def test_an_unfinished_overwrite_that_the_question_did_not_mention_is_asked_abou
     chat.tap("Title a")
     _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
 
-    assert "it may have both copies" in chat.tap("Drop it")
+    assert "the old copy, the new one, both or none" in chat.tap("Drop it")
     assert chat.tap("Keep it") == "Nothing was dropped."
 
     assert len(store.load()) == 1
@@ -1552,7 +1552,7 @@ def test_drop_of_an_overwrite_that_moves_to_the_retry_queue_asks_again(
 
     answer, _ = _drop_during_a_check(chat, config, monkeypatch)
 
-    assert "it may have both copies" in answer
+    assert "the old copy, the new one, both or none" in answer
     assert "🗑 Dropped" in chat.tap("Drop it")
     assert Queue(path=config.storage.queue_file).peek() == []
 

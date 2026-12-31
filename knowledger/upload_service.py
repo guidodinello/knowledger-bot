@@ -12,7 +12,7 @@ CLI output all stay outside this module; callers translate the returned outcome 
 whatever their own adapter needs to say or do."""
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum, StrEnum, auto
 from http import HTTPStatus
@@ -269,16 +269,18 @@ class TranscriptUploadService:
                 or (doc["file_name"] == file_name and doc.get("content") == transcript)
             )
 
+        old_is_there = any(d["uuid"] == overwrite.old_doc_uuid for d in docs)
         if not overwrite.is_sent and not any(is_new_copy(d) for d in docs):
             failure = self._create(project_id, transcript, file_name, video, overwrite)
             if failure is not None:
-                return failure
+                # UPLOAD_REFUSED tells the owner to delete the old copy, so it has to be there.
+                return failure if old_is_there else replace(failure, step=Step.UPLOADING)
             try:
                 docs = self._client.list_docs(project_id)
             except (AuthError, RequestException) as e:
                 return _failed(Step.CHECKING, e)
+            old_is_there = any(d["uuid"] == overwrite.old_doc_uuid for d in docs)
 
-        old_is_there = any(d["uuid"] == overwrite.old_doc_uuid for d in docs)
         if not any(is_new_copy(d) for d in docs):
             step = Step.NOT_LISTED if old_is_there else Step.NOTHING_LISTED
             return RetryPending(step, "claude.ai accepted the new copy and doesn't list it")

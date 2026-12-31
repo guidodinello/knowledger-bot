@@ -1024,8 +1024,8 @@ def _what_is_lost(entry: _Waiting) -> str:
     if _is_unfinished_overwrite(entry):
         return (
             "This is a replacement that isn't finished. If I drop it, the project stays as it is "
-            "now: it may have both copies, or none if the old one is gone. I have the new "
-            "transcript, and YouTube may not give it again."
+            "now: it may have the old copy, the new one, both or none. I have the new transcript, "
+            "and YouTube may not give it again."
         )
     return "I have its transcript, and YouTube may not give it again."
 

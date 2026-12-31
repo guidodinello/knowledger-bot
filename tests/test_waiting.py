@@ -344,10 +344,15 @@ def test_an_overwrite_that_cannot_be_uploaded_is_reported_like_any_upload(world:
     assert "two copies" not in text
 
 
-def test_an_overwrite_that_claude_refuses_may_need_a_full_project_emptied(world: World) -> None:
+@pytest.mark.parametrize("docs", [["old copy"], ["another"]], ids=["old-there", "old-gone"])
+def test_an_overwrite_that_claude_refuses_may_need_the_old_copy_deleted(
+    world: World,
+    docs: list[str],
+) -> None:
+    """If it's gone, the owner could take another document for it."""
     queue = QueueLoop(world)
     queue.put("v", overwrite_doc_uuid="old copy")
-    world.client.doc_names["p"] = ["old copy"]
+    world.client.doc_names["p"] = docs
     too_large = http_response(HTTPStatus.CONTENT_TOO_LARGE)
     refusal = HTTPError("HTTP Error 413", response=too_large)
     with patch.object(world.client, "upload_content", side_effect=refusal):
@@ -356,15 +361,16 @@ def test_an_overwrite_that_claude_refuses_may_need_a_full_project_emptied(world:
         _check(queue)
 
     [text] = world.app.bot.texts
-    assert "If the project is full, delete the old copy in claude.ai" in text
-    assert world.client.doc_names["p"] == ["old copy"]
+    assert "The upload to claude.ai keeps failing" in text
+    advice = "If the project is full, delete the old copy in claude.ai"
+    assert (advice in text) is (docs == ["old copy"])
 
 
 @pytest.mark.parametrize(
     ("docs", "said"),
     [
         pytest.param(["old copy"], "The old one is still there", id="old-there"),
-        pytest.param([], "the project may have no copy", id="old-gone"),
+        pytest.param([], "the project may have no copy. I still have its text", id="old-gone"),
     ],
 )
 def test_a_new_copy_that_claude_does_not_list_is_reported_after_six_hours(
@@ -389,7 +395,7 @@ def test_a_new_copy_that_claude_does_not_list_is_reported_after_six_hours(
     assert "I couldn't finish replacing this video" in text
     assert "claude.ai accepted the new copy but doesn't list it" in text
     assert said in text
-    assert "/drop" in text
+    assert ("/drop" in text) is bool(docs)  # the bot may have the only text
 
 
 def _two_copies(world: World, video_id: str = "v") -> QueueLoop:
@@ -423,16 +429,16 @@ def test_two_copies_are_reported_once_six_hours_after_the_first_failed_delete(
     _check(queue)
     world.clock.wait(hours=5, minutes=55)
     _check(queue)
-    assert not any("copies" in text for text in world.app.bot.texts)
+    assert not any("delete" in text for text in world.app.bot.texts)
 
     world.clock.ahead += A_MOMENT
     for _ in range(3):
         _check(queue)
         queue = _restart(queue)
 
-    [text] = [text for text in world.app.bot.texts if "copies" in text]
+    [text] = [text for text in world.app.bot.texts if "delete" in text]
     assert "I couldn't finish replacing this video" in text
-    assert "The new copy is saved, but I can't delete the old one" in text
+    assert "The new copy is saved, but I couldn't delete the old one yet" in text
     assert "Title v" in text
     assert len(world.client.saved) == 1
 
@@ -473,7 +479,7 @@ def test_two_copies_are_reported_even_if_the_version_before_reported_the_overwri
 
     _check(queue)
 
-    assert any("the project has two copies" in text for text in world.app.bot.texts)
+    assert any("I couldn't delete the old one yet" in text for text in world.app.bot.texts)
 
 
 CANNOT_LIST = pytest.mark.parametrize(
@@ -543,7 +549,7 @@ def test_two_copies_are_reported_after_another_problem_of_the_same_overwrite(
 
     not_listed, two_copies = world.app.bot.texts
     assert "doesn't list it" in not_listed
-    assert "the project has two copies" in two_copies
+    assert "I couldn't delete the old one yet" in two_copies
 
 
 def test_poller_saves_no_third_copy_between_the_two(world: World, poller: PollerLoop) -> None:

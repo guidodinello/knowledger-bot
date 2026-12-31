@@ -67,12 +67,11 @@ UNFINISHED_EXPLANATIONS = {
     ),
     Step.NOTHING_LISTED: (
         "claude.ai accepted the new copy but doesn't list it, and the old one is gone, so the "
-        "project may have no copy. I'll keep looking, or you can /drop this video and send its "
-        "link again"
+        "project may have no copy. I still have its text, and I'll keep looking"
     ),
+    # Maybe only the answer was lost, so the owner mustn't be told to delete anything.
     Step.DELETING: (
-        "The new copy is saved, but I can't delete the old one, so the project has two copies. "
-        "I'll keep trying, or you can delete the old one in claude.ai"
+        "The new copy is saved, but I couldn't delete the old one yet. I'll keep trying"
     ),
 }
 # With one of these, the project list would be refused too, or claude.ai has just answered.
@@ -86,7 +85,7 @@ class OverwriteRequest(Enum):
 
     QUEUED = auto()
     ALREADY_REPLACED = auto()
-    NO_COPY = auto()  # the document is gone, and there's no other copy of the video
+    NO_COPY = auto()  # the document is gone, and there's no other copy, here or in the queue
 
 
 @dataclass(slots=True)
@@ -108,8 +107,8 @@ class QueueProcessor:
         self._reported = reported
         self._blocked_list = blocked_list
         self._overwrites: dict[str, Overwrite] = {}  # by entry id
-        # Held for one entry at a time and not for a whole run, so that the overwrite button
-        # waits for one upload at most.
+        # Held for one entry at a time, so that the overwrite button doesn't wait for a whole run.
+        # The button takes it twice, to queue and to upload, and a run can get in between.
         self._lock = asyncio.Lock()
 
     async def drain(
@@ -228,7 +227,10 @@ class QueueProcessor:
             docs,
             video_id=entry.video_id,
         )
-        return OverwriteRequest.NO_COPY if existing is None else OverwriteRequest.ALREADY_REPLACED
+        if existing is not None:
+            return OverwriteRequest.ALREADY_REPLACED
+        is_queued = self._queue.holds(entry.project_id, entry.video_id)
+        return OverwriteRequest.QUEUED if is_queued else OverwriteRequest.NO_COPY
 
     async def process_now(
         self,

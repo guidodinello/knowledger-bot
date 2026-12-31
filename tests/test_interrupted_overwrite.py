@@ -56,6 +56,7 @@ NEW_TEXT = "the text"  # what _youtube answers
 UNDATED_NAME = "Youtube - Some Channel - A made-up talk"
 CONFIRMATION = "✅ Saved, after waiting in the queue"
 QUEUED_AT = "2026-01-01T00:00:00+00:00"
+TOO_LARGE = http_response(HTTPStatus.CONTENT_TOO_LARGE, {})
 
 type StartBot = Callable[[Config], Chat]
 
@@ -252,7 +253,7 @@ def test_overwrite_that_cannot_be_recorded_leaves_the_old_copy(
         pytest.param(1, "Couldn't replace it just now", id="3-first-list"),
         pytest.param(2, "Couldn't replace it just now", id="4-upload"),
         pytest.param(3, "I sent the new copy", id="6-second-list"),
-        pytest.param(4, "the project has two copies", id="8-delete"),
+        pytest.param(4, "I couldn't delete the old one yet", id="8-delete"),
     ],
 )
 def test_overwrite_waits_while_an_organization_cannot_be_read(
@@ -327,7 +328,7 @@ def test_a_delete_that_keeps_failing_never_uploads_again(
 
     status = chat.tap("Overwrite")
 
-    assert "the project has two copies" in status
+    assert "I couldn't delete the old one yet" in status
     assert "I'll keep trying" in status
     assert "is full" not in status
     for _ in range(3):
@@ -341,6 +342,26 @@ def test_a_delete_that_keeps_failing_never_uploads_again(
     project.works_again()
     _restart(config, monkeypatch)
     assert project.texts == [NEW_TEXT]
+
+
+@pytest.mark.parametrize("landed", [True, False])
+def test_a_delete_that_fails_never_asks_the_owner_to_delete(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+    landed: bool,
+) -> None:
+    """Row 9: maybe only the answer was lost, and then the only copy left is the new one."""
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+    (project.after if landed else project.instead)["DELETE"] = _lost
+
+    status = chat.tap("Overwrite")
+
+    assert "The new copy is saved, but I couldn't delete the old one yet" in status
+    assert "I'll keep trying" in status
+    assert "copies" not in status
+    assert "claude.ai" not in status
 
 
 def test_a_token_that_dies_before_the_delete_is_asked_for(
@@ -523,7 +544,7 @@ def test_an_old_button_does_not_cancel_a_delete_that_is_pending(
     _ask_to_overwrite(chat)
     newest_text("the third text")
     project.instead["DELETE"] = lambda: BROKEN
-    assert "the project has two copies" in chat.tap("Overwrite")
+    assert "I couldn't delete the old one yet" in chat.tap("Overwrite")
 
     assert "✅ Already replaced" in chat.tap("Overwrite")  # the only button left is the first
 
@@ -545,6 +566,30 @@ def test_an_old_button_with_no_copy_left_asks_for_the_link(
     assert "Send the link again" in chat.tap("Overwrite")
     assert "Nothing queued" in chat.send("/inqueue")
     assert project.uploads == 0
+
+
+def test_an_old_button_with_no_copy_left_finishes_what_is_queued(
+    start_bot: StartBot,
+    config: Config,
+    project: FakeProject,
+) -> None:
+    """Two questions about one copy. The owner answers one, the project is full, and they delete
+    the old copy as they were told."""
+    chat = start_bot(config)
+    _ask_to_overwrite(chat)
+    _ask_to_overwrite(chat)
+    project.instead["POST"] = lambda: TOO_LARGE
+    assert "If the project is full" in chat.tap("Overwrite")
+    project.delete_by_hand(OLD_COPY)
+
+    status = chat.tap("Overwrite")
+
+    assert "It's queued" in status
+    assert "Send the link again" not in status
+    assert "is full" not in status  # there's no old copy to delete any more
+    project.works_again()
+    chat.send("/refresh")
+    assert project.texts == [NEW_TEXT]
 
 
 @pytest.mark.parametrize("answer", [BROKEN, DEAD_TOKEN], ids=["error", "token"])
@@ -708,9 +753,6 @@ def test_what_the_version_before_noted_is_not_read_as_two_copies(
 # --- A project that takes no more documents ------------------------------------------
 
 
-TOO_LARGE = http_response(HTTPStatus.CONTENT_TOO_LARGE, {})
-
-
 @pytest.mark.parametrize("refusal", [TOO_LARGE, FORBIDDEN_PROJECT], ids=["4xx", "forbidden"])
 def test_a_full_project_keeps_the_old_copy_and_says_what_to_do(
     start_bot: StartBot,
@@ -789,6 +831,6 @@ def test_drop_with_both_copies_there_says_so_and_leaves_them(
     chat.tap("Overwrite")
     chat.send("/drop")
 
-    assert "it may have both copies, or none" in chat.tap("A made-up talk")
+    assert "the old copy, the new one, both or none" in chat.tap("A made-up talk")
     assert "🗑 Dropped" in chat.tap("Drop it")
     assert project.texts == [OLD_TEXT, NEW_TEXT]
