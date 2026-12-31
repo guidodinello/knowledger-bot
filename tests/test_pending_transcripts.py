@@ -433,9 +433,9 @@ def test_request_survives_when_the_second_file_cannot_be_written(
 
 
 def test_second_refusal_for_same_video_leaves_the_queued_entry_alone(tmp_path: Path) -> None:
-    """If the video is already sitting in petition_queue.json (e.g. from an earlier
-    refusal), Queue.enqueue() no-ops on the duplicate. The retry queue reports its own
-    entries, so a message from here would be a second one about the same video."""
+    """The retry queue reports its own entries, so a message from here would be a second one
+    about the same video. The request stays: if the queue finds that the video was there
+    already, it says nothing, and this one does."""
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
     app = FakeTelegramApp()
@@ -462,7 +462,7 @@ def test_second_refusal_for_same_video_leaves_the_queued_entry_alone(tmp_path: P
     with patch("knowledger.pending_transcripts.fetch_transcript", return_value="transcript text"):
         asyncio.run(_drain(app, _config(tmp_path), client, queue, store))
 
-    assert store.load() == []
+    assert [entry.video_id for entry in store.load()] == ["v1"]
     queued = queue.peek()
     assert len(queued) == 1
     assert queued[0].transcript == "already queued transcript"  # untouched, not overwritten

@@ -28,6 +28,7 @@ from knowledger.transcript import (
     TranscriptUnplayable,
 )
 from knowledger.waiting import EXPLANATIONS, RULES, Clock, Reason, Verdict, WaitReason
+from knowledger.youtube import build_doc_name
 from tests.test_one_bad_video import (
     BlockedListLoop,
     Killed,
@@ -1020,7 +1021,7 @@ def test_both_kinds_of_request_for_a_queued_video(
     world: World,
     blocked_list: BlockedListLoop,
 ) -> None:
-    """A plain one is covered by the queue. An overwrite is another request."""
+    """A plain one is left to the queue. An overwrite is another request."""
     QueueLoop(world).put("plain", "overwrite")
     blocked_list.put("plain")
     blocked_list.put("overwrite", overwrite_doc_uuid="old copy")
@@ -1029,43 +1030,34 @@ def test_both_kinds_of_request_for_a_queued_video(
     _check(blocked_list)
 
     assert world.fetched == ["overwrite"]
-    assert blocked_list.waiting == ["overwrite"]
+    assert blocked_list.waiting == ["plain", "overwrite"]
     assert QueueLoop(world).waiting == ["plain", "overwrite"]
 
 
-@pytest.mark.parametrize("refusal", [None, AuthError("expired")], ids=["saved", "queued"])
-@pytest.mark.parametrize("overwrite", [None, "old copy"], ids=["plain", "overwrite"])
-def test_a_video_that_the_poller_is_done_with_leaves_only_an_overwrite_in_the_blocked_list(
+@pytest.mark.parametrize(
+    ("saved_already", "overwrite", "stays"),
+    [(False, None, False), (True, None, True), (False, "old copy", True)],
+    ids=["saved", "was-there-already", "overwrite"],
+)
+def test_the_poller_ends_a_plain_request_only_if_it_says_that_it_saved_the_video(
     world: World,
     poller: PollerLoop,
     blocked_list: BlockedListLoop,
-    refusal: AuthError | None,
+    *,
+    saved_already: bool,
     overwrite: str | None,
+    stays: bool,
 ) -> None:
     poller.put("v")
     blocked_list.put("v", overwrite_doc_uuid=overwrite)
-    world.client.refuses_with = refusal
+    if saved_already:
+        world.client.doc_names["p"] = [build_doc_name("Ch", "Title v", _ago(days=30)[:10])]
 
     _check(poller)
 
     assert poller.waiting == []
-    assert blocked_list.waiting == ([] if overwrite is None else ["v"])
-
-
-def test_a_drop_leaves_a_watched_video_whose_project_is_not_known(
-    world: World,
-    poller: PollerLoop,
-) -> None:
-    """Its channel isn't in the last list that could be read, and may have its own project."""
-    poller.put("v")
-    poller.state.in_doubt = {"c"}
-
-    asyncio.run(poller.poller.drop("p", "v"))
-    assert poller.waiting == ["v"]
-
-    poller.state.in_doubt = set()  # the default project is the right one then
-    asyncio.run(poller.poller.drop("p", "v"))
-    assert poller.waiting == []
+    assert (len(world.app.bot.texts) == 0) == saved_already
+    assert blocked_list.waiting == (["v"] if stays else [])
 
 
 def test_a_drop_does_not_say_dropped_if_the_queue_saved_the_video_while_it_waited(
@@ -1097,29 +1089,12 @@ def test_a_drop_does_not_say_dropped_if_the_queue_saved_the_video_while_it_waite
     assert world.client.saved == ["text of v"]
 
 
-def test_a_drop_that_only_finds_the_watched_copy_takes_it_out_and_does_not_say_dropped(
-    world: World,
-    poller: PollerLoop,
-    blocked_list: BlockedListLoop,
-) -> None:
-    """The queue may have saved the video while the drop waited, or the blocked list given up."""
-    poller.put("v")
-
-    assert asyncio.run(_drop(world, blocked_list, poller)) is None
-    assert poller.waiting == []
-
-
-async def _drop(
-    world: World,
-    blocked_list: BlockedListLoop,
-    poller: PollerLoop | None = None,
-) -> DropResult | None:
+async def _drop(world: World, blocked_list: BlockedListLoop) -> DropResult | None:
     return await drop_video(
         blocked_list.store,
         world.queue,
         world.processor,
         world.reported,
-        poller.poller if poller is not None else None,
         "p",
         "v",
         overwrite_mentioned=True,

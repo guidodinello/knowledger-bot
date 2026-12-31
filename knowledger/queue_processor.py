@@ -239,12 +239,14 @@ class QueueProcessor:
                     self._queue.ack(entry.id)
                     self._reported.forget(entry.listed)
                     self._reported.upload_works(entry.project_id)
-                    # Without its lock: a drop holds that one while it waits for this one.
-                    self._blocked_list.remove_plain(
-                        entry.project_id,
-                        entry.video_id,
-                        self._reported,
-                    )
+                    # Nobody is told that a plain one was there already, so the blocked list has to.
+                    if isinstance(outcome, Uploaded) or entry.overwrite_doc_uuid is not None:
+                        # Without the video's lock: a drop holds it while it waits for this one.
+                        self._blocked_list.remove_plain(
+                            entry.project_id,
+                            entry.video_id,
+                            self._reported,
+                        )
                 case DeferredForAuth(refusal=Refusal.TOKEN):
                     self._queue.release(entry.id)
                 case DeferredForAuth(step=step, error=error) | RetryPending(step=step, error=error):

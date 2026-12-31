@@ -39,7 +39,7 @@ from .pending_transcripts import (
     drop_video,
 )
 from .persistence import PersistenceError
-from .poller import UPLOAD_DELAY, Channel, PollerState, TranscriptPoller, load_channels
+from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
 from .queue_processor import QueueProcessor
@@ -109,7 +109,6 @@ class BotData(TypedDict):
     pending_transcripts: PendingTranscriptStore
     reported_failures: ReportedFailures
     wake_ups: WakeUps
-    poller: TranscriptPoller | None  # None until it starts, or if it's off
 
 
 class PendingUpload(TypedDict):
@@ -1026,9 +1025,8 @@ def _what_is_lost(entry: _Waiting) -> str:
 
 @_require_auth
 async def cmd_drop(update: Update, context: CustomContext, user: User) -> None:
-    """Offers what waits in the retry queue and in the blocked list, and a confirmed drop also
-    takes the video out of what a watched channel waits for. What only the poller waits for isn't
-    offered: the fix for that is another project for the channel."""
+    """Offers what waits in the retry queue and in the blocked list. Not the poller's videos:
+    those are the channel's request, and the fix for them is another project for the channel."""
     if update.message is None:
         return
     waiting = _all_waiting(context)
@@ -1071,7 +1069,9 @@ async def _ask_to_drop(query: CallbackQuery, context: CustomContext, key: str) -
     entry = _all_waiting(context).get(key)
     if entry is None:
         await query.edit_message_text(
-            "It isn't waiting any more: it was saved, dropped or given up on.",
+            "It isn't waiting any more: it was saved, dropped or given up on.\n"
+            f"https://youtu.be/{key.partition(':')[2]}",
+            link_preview_options=NO_PREVIEW,
         )
         return
     prefix = (
@@ -1094,6 +1094,22 @@ async def _ask_to_drop(query: CallbackQuery, context: CustomContext, key: str) -
     )
 
 
+def _also_followed(context: CustomContext, video_id: str) -> str:
+    """A drop leaves what a watched channel waits for, so its answer has to say it."""
+    try:
+        state = PollerState.load(context.bot_data["config"].storage.poller_state_file)
+    except PersistenceError:
+        logger.exception("Failed to read poller state")
+        return ""
+    for video in state.pending:
+        if video.video_id == video_id:
+            return (
+                f"\n\nYou follow {esc(video.channel_name)}, which is also waiting for this video, "
+                "so I may still save it from there."
+            )
+    return ""
+
+
 @_require_auth
 async def handle_drop_confirmed(update: Update, context: CustomContext, user: User) -> None:
     """Waits for whatever is working on the video, and then says what really happened to it."""
@@ -1107,25 +1123,27 @@ async def handle_drop_confirmed(update: Update, context: CustomContext, user: Us
     key = query.data.removeprefix(
         _DROP_OVERWRITE_CONFIRMED_PREFIX if overwrite_mentioned else _DROP_CONFIRMED_PREFIX,
     )
-    project_id, _, video_id = key.partition(":")
     entry = _all_waiting(context).get(key)
-    subject_line = "" if entry is None else await _drop_subject(context, key, entry)
+    if entry is None:
+        await _ask_to_drop(query, context, key)  # says that it isn't waiting any more
+        return
+    subject_line = await _drop_subject(context, key, entry)
     result = await drop_video(
         context.bot_data["pending_transcripts"],
         context.bot_data["queue"],
         context.bot_data["queue_processor"],
         context.bot_data["reported_failures"],
-        context.bot_data["poller"],
-        project_id,
-        video_id,
+        entry.project_id,
+        entry.video_id,
         overwrite_mentioned=overwrite_mentioned,
     )
     logger.info("Asked to drop %s: %s", key, result.name if result else "nothing removed")
     if result is None:
-        await _ask_to_drop(query, context, key)  # or says that it isn't waiting any more
+        await _ask_to_drop(query, context, key)
         return
     await query.edit_message_text(
-        f"{_DROP_ANSWERS[result]}\n{subject_line}",
+        f"{_DROP_ANSWERS[result]}\n{subject_line}"
+        + ("" if result is DropResult.SAVED else _also_followed(context, entry.video_id)),
         parse_mode=PARSE_MODE,
         link_preview_options=NO_PREVIEW,
     )
@@ -1390,11 +1408,14 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
     )
 
     def leave_blocked_list() -> None:
-        context.bot_data["pending_transcripts"].remove_plain(
-            project_id,
-            metadata.video_id,
-            context.bot_data["reported_failures"],
-        )
+        try:
+            context.bot_data["pending_transcripts"].remove_plain(
+                project_id,
+                metadata.video_id,
+                context.bot_data["reported_failures"],
+            )
+        except PersistenceError:  # the answer to the user matters more
+            logger.exception("Couldn't take %s out of the blocked list", metadata.video_id)
 
     if isinstance(outcome, Uploaded | AlreadyExists):
         leave_blocked_list()
@@ -1431,7 +1452,6 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
             )
             try:
                 added = context.bot_data["queue"].enqueue(entry)
-                leave_blocked_list()
             except PersistenceError:
                 logger.exception("Failed to enqueue %s", file_name)
                 await query.edit_message_text(
@@ -1442,6 +1462,7 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
                     "later. Wait a few minutes and send the link again.",
                 )
                 return
+            leave_blocked_list()
             await query.edit_message_text(
                 _refused_message(subject_line, refusal, newly_queued=added is not None),
                 parse_mode=PARSE_MODE,
@@ -1659,7 +1680,6 @@ def build_application(config: Config) -> BotApp:
     blocked_list = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
     app.bot_data["pending_transcripts"] = blocked_list
     app.bot_data["queue_processor"] = QueueProcessor(queue, reported, blocked_list)
-    app.bot_data["poller"] = None
     app.bot_data["wake_ups"] = WakeUps()
 
     app.add_handler(CommandHandler("start", cmd_start))

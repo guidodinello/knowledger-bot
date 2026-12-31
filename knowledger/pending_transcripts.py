@@ -59,7 +59,6 @@ from .youtube import build_doc_name, fetch_video_metadata, is_undated_doc_name, 
 
 if TYPE_CHECKING:
     from .bot import BotApp
-    from .poller import TranscriptPoller
 
 logger = get_logger(__name__)
 
@@ -151,8 +150,9 @@ class PendingTranscriptStore:
             self._save(remaining)
 
     def remove_plain(self, project_id: str, video_id: str, reported: ReportedFailures) -> None:
-        """Call it when the video was saved or joined the retry queue: a plain request waits in
-        one place only. An overwrite is another request, so it stays."""
+        """A plain request waits in one place only. Call it when the user is told that the video
+        was saved or is in the retry queue: otherwise this entry is what tells them how it ends.
+        An overwrite is another request, so it stays."""
         entry = self.find(project_id, video_id)
         if entry is not None and entry.overwrite_doc_uuid is None:
             self.remove(entry)
@@ -424,8 +424,7 @@ async def _drain(
             if entry not in store.load():
                 continue  # dropped, or replaced by another request, since the check started
             if entry.overwrite_doc_uuid is None and queue.holds(entry.project_id, entry.video_id):
-                store.remove_plain(entry.project_id, entry.video_id, reported)
-                continue
+                continue  # its transcript is there already
             if projects is not None and entry.project_id not in projects:
                 # Before fetching, or every check would pay for a transcript that can't be saved.
                 note(_gone(entry))
@@ -476,23 +475,19 @@ async def drop_video(
     queue: Queue,
     processor: QueueProcessor,
     reported: ReportedFailures,
-    poller: TranscriptPoller | None,
     project_id: str,
     video_id: str,
     *,
     overwrite_mentioned: bool,
 ) -> DropResult | None:
-    """Remove a video for good from wherever it waits for this project, once nothing is saving it.
-    None if it removed nothing, because there's an unfinished overwrite that the user wasn't told
-    about, or if the video had already left the blocked list and the retry queue. It may have been
-    saved then, so that isn't "dropped", even if a watched channel was still waiting for it."""
+    """Remove a video for good from the blocked list and the retry queue, once nothing is working
+    on it. None if it removed nothing: the video isn't there any more, or there's an unfinished
+    overwrite that the user wasn't told about."""
     work = store.work_on(project_id, video_id)
     async with work.lock:
         queued = queue.find(project_id, video_id)
         if queued is not None and queued.overwrite_doc_uuid is not None and not overwrite_mentioned:
             return None
-        if poller is not None:
-            await poller.drop(project_id, video_id)
         blocked = store.find(project_id, video_id)
         if blocked is not None:
             store.remove(blocked)
