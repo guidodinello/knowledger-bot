@@ -1,5 +1,7 @@
 # Bug: /refresh Drops Non-Auth Network Errors
 
+**Done in #10.**
+
 **Severity:** Low
 **File:** `knowledger/bot.py:78-84`
 

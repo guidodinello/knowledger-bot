@@ -1,5 +1,7 @@
 # Feature: `/version` Command
 
+**Done in #53.**
+
 **Status:** In review.
 **Value:** Low–Medium (answers "is the fix actually deployed?" without SSHing to the
 VPS)

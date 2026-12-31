@@ -1,5 +1,7 @@
 # Feature: Dedicated Bot Session
 
+**Done in #55.** Step 5 under Verification, recovery after the session dies, has no recorded result.
+
 **Status:** In review.
 **Value:** High (removes the bot's dependence on the browser's login state, which is the
 root cause the token updater exists to work around)

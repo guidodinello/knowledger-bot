@@ -1,5 +1,7 @@
 # Feature: Instagram Reel support
 
+**Done in #32.** #129 replaced faster-whisper with CrisperWhisper.
+
 **Status:** Implemented — [PR #32](https://github.com/guidodinello/knowledger-bot/pull/32).
 **Value:** Low–Medium (occasional manual use, not a bot workflow)
 **Effort:** Low

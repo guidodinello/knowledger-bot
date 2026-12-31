@@ -1,5 +1,7 @@
 # Follow-up: Persist poller/queue state across container restarts
 
+**Done in #29 and #30.**
+
 **Status:** Implemented.
 **Value:** Medium (prevents skipped videos on restart)
 **Effort:** Low–Medium

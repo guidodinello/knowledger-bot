@@ -1,5 +1,7 @@
 # Feature: Weekly Upload Recap
 
+**Done in #49.**
+
 **Status:** Implemented — [PR #49](https://github.com/guidodinello/knowledger-bot/pull/49).
 **Value:** Medium (visibility into what landed in each project before the weekend
 analysis session)

@@ -1,5 +1,7 @@
 # Feature: Auto-transcript on New Upload
 
+**Done in #27.** Since then, `CHANNELS_PATH` is gone (#66) and a corrupt state file no longer counts as empty (#36).
+
 **Value:** High
 **Effort:** Medium
 **Touches:** `knowledger/poller.py` (new), `channels.json` (new), `knowledger/config.py`, `main.py`, `knowledger/youtube.py`

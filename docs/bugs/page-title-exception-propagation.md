@@ -1,5 +1,7 @@
 # Bug: Page-Title Exception Discards oEmbed Title
 
+**Done in #10.**
+
 **Severity:** Medium
 **File:** `knowledger/youtube.py:65`
 

@@ -1,5 +1,7 @@
 # Bug: Unescaped Markdown in Bot Messages
 
+**Done in #10, and replaced by HTML messages in #58.**
+
 **Severity:** High
 **Files:** `knowledger/bot.py:117-120`, `knowledger/bot.py:178`
 

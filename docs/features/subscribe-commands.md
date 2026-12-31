@@ -1,5 +1,7 @@
 # Feature: `/subscribed` and `/subscribe` Commands
 
+**Done in #57.**
+
 **Status:** In review.
 **Value:** Medium (the auto-upload watch list becomes visible and editable from
 Telegram instead of only by SSH + editing JSON)

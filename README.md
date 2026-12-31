@@ -83,6 +83,16 @@ That check exists so the bot can hold a session of its own instead of borrowing 
 | `TOKEN_SERVER_TLS_CERT`, `TOKEN_SERVER_TLS_KEY` | No (set both or neither) | Certificate and key paths; when set, the endpoint serves HTTPS. Without them it is plain HTTP, which sends the secret and session token in clear text |
 | `CORS_ALLOWED_ORIGIN` | No | Allowed CORS origin for the HTTP endpoint (e.g. `chrome-extension://<id>`); defaults to `*` |
 | `PERSONAL_ORG_ID` | No | Claude org UUID; if set, the HTTP endpoint rejects tokens from other accounts (prevents work-account tokens from being accepted) |
+| `AUTO_TRANSCRIPT_PROJECT` | No | Claude project name for new videos of watched channels (disabled if unset) |
+| `POLL_INTERVAL_SECONDS` | No | How often watched channels are checked and queued uploads retried; defaults to `3600` |
+| `WEEKLY_RECAP_ENABLED` | No | `true` sends a weekly message with what was saved in the last 7 days; off by default |
+| `WEEKLY_RECAP_DAY`, `WEEKLY_RECAP_HOUR` | No | When the recap is sent, in UTC: `MON` to `SUN`, and `0` to `23`; defaults to `FRI` at `18` |
+| `YOUTUBE_PROXY_URL` | No | Proxy for YouTube requests, for servers whose IP YouTube blocks |
+| `YOUTUBE_COOKIES_PATH` | No | Netscape-format cookies file for transcript requests |
+| `DATA_DIR` | No | Folder for the state files and logs; defaults to the current folder. The Docker image sets `/app/data` |
+| `LOG_LEVEL` | No | `DEBUG`, `INFO` (default), `WARNING`, `ERROR` or `CRITICAL` |
+| `LOG_FILE` | No | Log file; defaults to `logs/knowledger.log` under `DATA_DIR` |
+| `GIT_SHA`, `GIT_COMMIT_DATE` | No | Set by the image build and shown by `/version`; don't set them |
 
 To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai account, visit `https://claude.ai/api/organizations` — grab the `uuid` from the entry with `"claude_pro"` in its `capabilities`.
 

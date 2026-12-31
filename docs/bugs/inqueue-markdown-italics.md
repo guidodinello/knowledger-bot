@@ -1,5 +1,7 @@
 # Bug: `/inqueue` Filenames Break Markdown Rendering
 
+**Done in #47, and replaced by HTML messages in #58.**
+
 **Status:** Resolved — but **not** by the backtick fix prescribed below, which is now
 wrong. Every message moved off legacy Markdown onto HTML behind
 `knowledger/telegram_format.py`; escaping is a single `esc()` transform there rather
