@@ -14,7 +14,7 @@ the interactive flow and the poller.
 """
 
 import asyncio
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum, auto
 from pathlib import Path
@@ -38,7 +38,7 @@ from .notify import Failure, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .project_names import project_names
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
-from .queue_processor import QueueProcessor, queue_failure, refusal_reason
+from .queue_processor import OverwriteRequest, QueueProcessor, queue_failure, refusal_reason
 from .reported import ListedVideo, ListName, ReportedFailures
 from .telegram_format import bold, esc, subject
 from .transcript import (
@@ -201,18 +201,10 @@ def _resolve_doc_name(entry: PendingTranscript, config: Config) -> str:
     return resolved
 
 
-def _move_to_retry_queue(
-    queue: Queue,
-    entry: PendingTranscript,
-    transcript: str,
-    file_name: str,
-) -> QueueEntry | None:
+def _queue_entry(entry: PendingTranscript, transcript: str, file_name: str) -> QueueEntry:
     """The retried fetch succeeded, so hand the now-in-hand transcript to the existing
-    petition_queue mechanism (same fallback the poller already uses) rather than losing it.
-    Returns the persisted entry, or None if this project_id+video_id was already queued
-    (e.g. by an earlier, still-unresolved auth failure for the same video) — the caller
-    uses this to tell the user whether this is newly queued or was already pending."""
-    queue_entry = build_auth_fallback_entry(
+    petition_queue mechanism (same fallback the poller already uses) rather than losing it."""
+    return build_auth_fallback_entry(
         project_id=entry.project_id,
         video_id=entry.video_id,
         file_name=file_name,
@@ -222,9 +214,6 @@ def _move_to_retry_queue(
         channel_name=entry.channel_name,
         overwrite_doc_uuid=entry.overwrite_doc_uuid,
     )
-    # Persistence failures propagate — silently discarding a fetched transcript here
-    # would lose it with no record it ever existed.
-    return queue.enqueue(queue_entry)
 
 
 def _failure(
@@ -308,16 +297,23 @@ async def _drain_one(
             video=Video(entry.video_id, entry.video_title, entry.channel_name),
         )
     else:
-        # This deletes the old copy before uploading the new one, so the transcript has to
+        # The queue finishes an overwrite wherever it stops, and for that the transcript has to
         # be on disk first. YouTube may not give it again.
-        _move_to_retry_queue(queue, entry, transcript, file_name)
+        queued = _queue_entry(entry, transcript, file_name)
+        request = await processor.queue_overwrite(config, client, queued)
+        if request is OverwriteRequest.NO_COPY:
+            queue.enqueue(replace(queued, overwrite_doc_uuid=None))
         leave_list()
-        outcome = await processor.process_now(
-            app,
-            config,
-            client,
-            project_id=entry.project_id,
-            video_id=entry.video_id,
+        outcome = (
+            AlreadyExists()
+            if request is OverwriteRequest.ALREADY_REPLACED
+            else await processor.process_now(
+                app,
+                config,
+                client,
+                project_id=entry.project_id,
+                video_id=entry.video_id,
+            )
         )
     match outcome:
         case Uploaded():
@@ -347,7 +343,7 @@ async def _drain_one(
             await notify_chat(app, entry.chat_id, text)
         case DeferredForAuth(refusal=refusal) if entry.overwrite_doc_uuid is None:
             # In this order: if the second write fails, the request is in both files, not in none.
-            queued = _move_to_retry_queue(queue, entry, transcript, file_name)
+            queued = queue.enqueue(_queue_entry(entry, transcript, file_name))
             leave_list()
             if refusal is Refusal.TOKEN:
                 return refusal  # reported once for all the loops, and not for each video

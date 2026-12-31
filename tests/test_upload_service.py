@@ -1,3 +1,6 @@
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
@@ -5,13 +8,16 @@ import pytest
 from curl_cffi.requests.exceptions import RequestException
 
 from knowledger.claude_client import AuthError, ClaudeClient, Doc
-from knowledger.history import UploadRecord, record_upload
+from knowledger.history import UploadRecord, load_history, record_upload
 from knowledger.upload_service import (
     AlreadyExists,
     DeferredForAuth,
+    Overwrite,
     RetryPending,
+    Step,
     TranscriptUploadService,
     Uploaded,
+    UploadOutcome,
     Video,
 )
 
@@ -24,25 +30,48 @@ class FakeClient:
         self.docs: list[Doc] = []
         self.deleted: list[str] = []
         self.uploaded: list[tuple[str, str, str]] = []
+        self.done: list[str] = []
         self.list_docs_error: Exception | None = None
         self.delete_doc_error: Exception | None = None
         self.upload_content_error: Exception | None = None
+        self.creates_docs = True
+        self.says_the_id = True
 
     def list_docs(self, project_id: str) -> list[Doc]:
         if self.list_docs_error is not None:
             raise self.list_docs_error
-        return self.docs
+        self.done.append("list")
+        return list(self.docs)
 
     def delete_doc(self, project_id: str, doc_uuid: str) -> None:
         if self.delete_doc_error is not None:
             raise self.delete_doc_error
+        self.done.append(f"delete {doc_uuid}")
         self.deleted.append(doc_uuid)
         self.docs = [d for d in self.docs if d["uuid"] != doc_uuid]
 
-    def upload_content(self, project_id: str, content: str, file_name: str) -> None:
+    def upload_content(self, project_id: str, content: str, file_name: str) -> str | None:
         if self.upload_content_error is not None:
             raise self.upload_content_error
+        self.done.append(f"upload {file_name}")
         self.uploaded.append((project_id, content, file_name))
+        uuid = f"new-{len(self.uploaded)}"
+        if self.creates_docs:
+            self.docs = [*self.docs, {"uuid": uuid, "file_name": file_name, "content": content}]
+        return uuid if self.says_the_id else None
+
+
+class SlowClient(FakeClient):
+    """Leaves the other thread time to get in between the steps, if nothing stops it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.uploading = threading.Event()
+
+    def upload_content(self, project_id: str, content: str, file_name: str) -> str | None:
+        self.uploading.set()
+        time.sleep(0.1)
+        return super().upload_content(project_id, content, file_name)
 
 
 def test_uploads_when_no_duplicate() -> None:
@@ -108,16 +137,17 @@ def test_retry_pending_on_upload_transient_error() -> None:
     assert isinstance(outcome, RetryPending)
 
 
-def test_overwrite_deletes_then_uploads() -> None:
+@pytest.mark.parametrize("says_the_id", [True, False])
+def test_overwrite_deletes_only_after_the_new_copy_is_listed(says_the_id: bool) -> None:
     client = FakeClient()
+    client.says_the_id = says_the_id
     client.docs = [{"uuid": "old", "file_name": "f.md"}]
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
-    outcome = service.upload("proj", "new-transcript", "f.md", overwrite_doc_uuid="old")
+    outcome = service.upload("proj", "new-transcript", "f.md", overwrite=Overwrite("old"))
 
     assert outcome == Uploaded()
-    assert client.deleted == ["old"]
-    assert client.uploaded == [("proj", "new-transcript", "f.md")]
+    assert client.done == ["list", "upload f.md", "list", "delete old"]
 
 
 def test_overwrite_skips_delete_when_already_gone_and_replacement_missing() -> None:
@@ -127,7 +157,7 @@ def test_overwrite_skips_delete_when_already_gone_and_replacement_missing() -> N
     client.docs = []
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
-    outcome = service.upload("proj", "transcript", "f.md", overwrite_doc_uuid="already-gone")
+    outcome = service.upload("proj", "transcript", "f.md", overwrite=Overwrite("old"))
 
     assert outcome == Uploaded()
     assert client.deleted == []
@@ -135,28 +165,112 @@ def test_overwrite_skips_delete_when_already_gone_and_replacement_missing() -> N
 
 
 def test_overwrite_already_landed_is_not_duplicated() -> None:
-    """Old doc gone AND a replacement with this name already exists: a prior attempt's
-    delete+upload landed but its confirmation was lost. Must not upload again."""
+    """Old doc gone AND the new text is there under this name: a prior attempt landed but its
+    confirmation was lost. Must not upload again."""
     client = FakeClient()
-    client.docs = [{"uuid": "landed", "file_name": "f.md"}]
+    client.docs = [{"uuid": "landed", "file_name": "f.md", "content": "transcript"}]
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
-    outcome = service.upload("proj", "transcript", "f.md", overwrite_doc_uuid="already-gone")
+    outcome = service.upload("proj", "transcript", "f.md", overwrite=Overwrite("old"))
 
     assert outcome == AlreadyExists()
     assert client.uploaded == []
 
 
-def test_overwrite_delete_auth_error_defers() -> None:
+def test_overwrite_whose_delete_is_refused_says_that_the_old_copy_is_left() -> None:
     client = FakeClient()
     client.docs = [{"uuid": "old", "file_name": "f.md"}]
     client.delete_doc_error = AuthError("expired")
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
-    outcome = service.upload("proj", "transcript", "f.md", overwrite_doc_uuid="old")
+    outcome = service.upload("proj", "transcript", "f.md", overwrite=Overwrite("old"))
 
     assert isinstance(outcome, DeferredForAuth)
-    assert client.uploaded == []
+    assert outcome.step is Step.DELETING
+    assert len(client.docs) == 2
+
+
+@pytest.mark.parametrize(
+    ("file_name", "content"),
+    [
+        pytest.param("other.md", "[Music]", id="another-name"),  # two videos can be just that
+        pytest.param("f.md", "[Music] ", id="another-text"),
+        pytest.param("f.md", None, id="no-text"),
+    ],
+)
+def test_another_document_is_not_the_new_copy(file_name: str, content: str | None) -> None:
+    client = FakeClient()
+    other = Doc(uuid="other", file_name=file_name)
+    if content is not None:
+        other["content"] = content
+    client.docs = [{"uuid": "old", "file_name": "f.md"}, other]
+    service = TranscriptUploadService(cast(ClaudeClient, client))
+
+    outcome = service.upload("proj", "[Music]", "f.md", overwrite=Overwrite("old"))
+
+    assert outcome == Uploaded()
+    assert [d["uuid"] for d in client.docs] == ["other", "new-1"]
+
+
+def test_the_document_with_the_id_that_claude_answered_is_the_new_copy() -> None:
+    """Whatever name and text it's listed with."""
+    client = FakeClient()
+    client.docs = [{"uuid": "old", "file_name": "f.md"}, {"uuid": "new", "file_name": "F.md"}]
+    service = TranscriptUploadService(cast(ClaudeClient, client))
+    overwrite = Overwrite("old", is_sent=True, new_doc_uuid="new")
+
+    assert service.upload("proj", "text", "f.md", overwrite=overwrite) == Uploaded()
+    assert (client.uploaded, client.deleted) == ([], ["old"])
+
+
+@pytest.mark.parametrize("says_the_id", [True, False])
+@pytest.mark.parametrize(
+    ("docs", "step"),
+    [
+        pytest.param([Doc(uuid="old", file_name="f.md")], Step.NOT_LISTED, id="old-there"),
+        pytest.param([Doc(uuid="x", file_name="f.md")], Step.NOTHING_LISTED, id="old-gone"),
+    ],
+)
+def test_a_new_copy_that_is_not_listed_is_not_sent_again(
+    docs: list[Doc],
+    step: Step,
+    says_the_id: bool,
+) -> None:
+    client = FakeClient()
+    client.docs = docs
+    client.creates_docs, client.says_the_id = False, says_the_id
+    service = TranscriptUploadService(cast(ClaudeClient, client))
+    overwrite = Overwrite("old")
+
+    for _ in range(3):
+        outcome = service.upload("proj", "text", "f.md", overwrite=overwrite)
+        assert isinstance(outcome, RetryPending)
+        assert outcome.step is step
+
+    assert len(client.uploaded) == 1
+    assert client.deleted == []
+
+
+@pytest.mark.parametrize("second", ["overwrite", "plain"])
+def test_two_threads_with_the_same_video_leave_one_copy(tmp_path: Path, second: str) -> None:
+    client = SlowClient()
+    client.docs = [{"uuid": "old", "file_name": "f.md", "content": "old text"}]
+
+    def upload(kind: str) -> UploadOutcome:
+        service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
+        overwrite = Overwrite("old") if kind == "overwrite" else None
+        return service.upload("proj", "text", "f.md", overwrite=overwrite, video=_video("vid1"))
+
+    with ThreadPoolExecutor(2) as threads:
+        first_outcome = threads.submit(upload, "overwrite")
+        assert client.uploading.wait(5)
+        second_outcome = threads.submit(upload, second)
+
+    assert first_outcome.result() == Uploaded()
+    assert second_outcome.result() == AlreadyExists()
+    assert [d.get("content") for d in client.docs] == ["text"]
+    assert client.deleted == ["old"]
+    assert len(load_history(tmp_path)) == 1
 
 
 # --- duplicate detection by video id ------------------------------------------------
@@ -262,24 +376,6 @@ def test_without_a_data_dir_detection_is_by_name_only(tmp_path: Path) -> None:
     service = TranscriptUploadService(cast(ClaudeClient, client))
 
     assert service.upload("proj", "transcript", DATED, video=_video("vid1")) == Uploaded()
-
-
-def test_overwrite_that_already_landed_under_a_different_name_is_not_duplicated(
-    tmp_path: Path,
-) -> None:
-    """Same lost-confirmation case as the name-matched one, but the replacement landed
-    under the re-resolved canonical name while this retry still carries the old one."""
-    client = FakeClient()
-    client.docs = [{"uuid": "landed", "file_name": DATED}]
-    _record(tmp_path, DATED, "vid1")
-    service = TranscriptUploadService(cast(ClaudeClient, client), tmp_path)
-
-    outcome = service.upload(
-        "proj", "transcript", DATELESS, overwrite_doc_uuid="already-gone", video=_video("vid1")
-    )
-
-    assert outcome == AlreadyExists()
-    assert client.uploaded == []
 
 
 def test_find_existing_returns_the_doc_stored_under_the_other_name(tmp_path: Path) -> None:

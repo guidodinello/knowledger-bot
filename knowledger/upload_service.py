@@ -12,13 +12,14 @@ CLI output all stay outside this module; callers translate the returned outcome 
 whatever their own adapter needs to say or do."""
 
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from enum import Enum, auto
+from enum import Enum, StrEnum, auto
+from http import HTTPStatus
 from pathlib import Path
 
 from claude_client import CloudflareChallengeError, ForbiddenError
-from curl_cffi.requests.exceptions import RequestException
+from curl_cffi.requests.exceptions import HTTPError, RequestException
 from logger import get_logger
 
 from .claude_client import AuthError, ClaudeClient, Doc
@@ -40,9 +41,19 @@ class Video:
     channel_name: str
 
 
+@dataclass(slots=True)
+class Overwrite:
+    """A document to replace, and what has been done about it. The caller passes the same one at
+    every attempt: a copy that claude.ai accepted isn't sent again while the bot runs."""
+
+    old_doc_uuid: str
+    is_sent: bool = False  # claude.ai accepted the new copy
+    new_doc_uuid: str | None = None  # None also if claude.ai accepted it without saying its id
+
+
 @dataclass(frozen=True, slots=True)
 class Uploaded:
-    """The transcript was uploaded (or the overwrite's replacement landed) just now."""
+    """The transcript was uploaded, or an overwrite was finished, just now."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,24 +78,36 @@ REFUSAL_HEADLINES = {
 }
 
 
+class Step(StrEnum):
+    """Where an upload stopped. The value is for the log."""
+
+    LISTING = "listing project documents"
+    UPLOADING = "uploading the document"
+    UPLOAD_REFUSED = "uploading the document, which claude.ai refused"
+    # From here on, only an overwrite whose new copy was accepted.
+    CHECKING = "listing project documents to look for the new copy"
+    NOT_LISTED = "looking for the new copy"
+    NOTHING_LISTED = "looking for the new copy, with the old one gone"
+    DELETING = "deleting the old document"  # so the new copy was seen
+    UNEXPECTED = "doing something unexpected"
+
+
 @dataclass(frozen=True, slots=True)
 class DeferredForAuth:
-    """The upload was refused, usually because the Claude session token is invalid or
-    expired: see `refusal`. Nothing was uploaded; the caller decides how to persist this
-    for retry (a fresh queue entry, or releasing one already claimed) — that's
-    adapter-specific, not this module's concern."""
+    """A step was refused, usually because the Claude session token is invalid or expired: see
+    `refusal`. The caller decides how to persist this for retry (a fresh queue entry, or
+    releasing one already claimed) — that's adapter-specific, not this module's concern."""
 
-    step: str  # e.g. "listing project documents", "deleting the old document", "uploading..."
+    step: Step
     error: str
     refusal: Refusal
 
 
 @dataclass(frozen=True, slots=True)
 class RetryPending:
-    """A transient request failure (list/delete/upload). Nothing was uploaded; same
-    step/retry-persistence notes as DeferredForAuth."""
+    """A transient request failure (list/delete/upload). Same notes as DeferredForAuth."""
 
-    step: str
+    step: Step
     error: str
 
 
@@ -101,8 +124,18 @@ def refusal_of(error: AuthError) -> Refusal:
             return Refusal.TOKEN
 
 
-def _deferred(step: str, error: AuthError) -> DeferredForAuth:
-    return DeferredForAuth(step, str(error), refusal_of(error))
+def _failed(step: Step, error: AuthError | RequestException) -> DeferredForAuth | RetryPending:
+    if isinstance(error, AuthError):
+        return DeferredForAuth(step, str(error), refusal_of(error))
+    return RetryPending(step, str(error))
+
+
+def _is_refused(error: AuthError | RequestException) -> bool:
+    """Whether claude.ai itself said no to an upload, as it may do for a full project."""
+    if isinstance(error, HTTPError) and error.response is not None:
+        status = error.response.status_code
+        return 400 <= status < 500 and status != HTTPStatus.TOO_MANY_REQUESTS
+    return isinstance(error, ForbiddenError)
 
 
 class TranscriptUploadService:
@@ -163,7 +196,7 @@ class TranscriptUploadService:
         transcript: str,
         file_name: str,
         *,
-        overwrite_doc_uuid: str | None = None,
+        overwrite: Overwrite | None = None,
         video: Video | None = None,
     ) -> UploadOutcome:
         """Store `transcript` as `file_name` in `project_id`.
@@ -171,62 +204,90 @@ class TranscriptUploadService:
         `video`, when given, widens duplicate detection beyond an exact name match (see
         `find_existing`), and is recorded in the upload history.
 
-        If `overwrite_doc_uuid` is given, delete that doc first (skipping the delete,
-        idempotently, if it's already gone — e.g. a prior attempt's confirmation was
-        lost) rather than uploading a second copy under the same name.
+        With `overwrite`, the old document is deleted once the new copy is in the project's
+        list, so the project always has one of them. An attempt that stopped can be made again,
+        and only does what is left.
 
         Several loops can hold the same video, so everything from reading the project's
         documents to writing the history happens under one lock. With a list read earlier,
         or a history written later, two of them could each save a copy."""
         with _upload_lock:
-            outcome = self._upload(project_id, transcript, file_name, overwrite_doc_uuid, video)
-            if isinstance(outcome, Uploaded) and video is not None and self._data_dir is not None:
-                record_upload(
-                    self._data_dir,
-                    UploadRecord(
-                        project_id=project_id,
-                        file_name=file_name,
-                        video_title=video.title,
-                        channel_name=video.channel_name,
-                        uploaded_at=datetime.now(UTC).isoformat(),
-                        video_id=video.video_id,
-                    ),
-                )
-            return outcome
+            try:
+                docs = self._client.list_docs(project_id)
+            except (AuthError, RequestException) as e:
+                is_sent = overwrite is not None and overwrite.is_sent
+                return _failed(Step.CHECKING if is_sent else Step.LISTING, e)
+            if overwrite is not None:
+                return self._replace(project_id, transcript, file_name, overwrite, video, docs)
+            video_id = video.video_id if video is not None else None
+            if self.find_existing(project_id, file_name, docs, video_id=video_id) is not None:
+                return AlreadyExists()
+            return self._create(project_id, transcript, file_name, video) or Uploaded()
 
-    def _upload(
+    def _create(
         self,
         project_id: str,
         transcript: str,
         file_name: str,
-        overwrite_doc_uuid: str | None,
         video: Video | None,
+        overwrite: Overwrite | None = None,
+    ) -> DeferredForAuth | RetryPending | None:
+        """None if claude.ai accepted it."""
+        try:
+            new_doc_uuid = self._client.upload_content(project_id, transcript, file_name)
+        except (AuthError, RequestException) as e:
+            return _failed(Step.UPLOAD_REFUSED if _is_refused(e) else Step.UPLOADING, e)
+        if overwrite is not None:  # before anything else can fail
+            overwrite.is_sent, overwrite.new_doc_uuid = True, new_doc_uuid
+        if video is not None and self._data_dir is not None:
+            record_upload(
+                self._data_dir,
+                UploadRecord(
+                    project_id=project_id,
+                    file_name=file_name,
+                    video_title=video.title,
+                    channel_name=video.channel_name,
+                    uploaded_at=datetime.now(UTC).isoformat(),
+                    video_id=video.video_id,
+                ),
+            )
+        return None
+
+    def _replace(
+        self,
+        project_id: str,
+        transcript: str,
+        file_name: str,
+        overwrite: Overwrite,
+        video: Video | None,
+        docs: list[Doc],
     ) -> UploadOutcome:
-        try:
-            docs = self._client.list_docs(project_id)
-        except AuthError as e:
-            return _deferred("listing project documents", e)
-        except RequestException as e:
-            return RetryPending(step="listing project documents", error=str(e))
+        def is_new_copy(doc: Doc) -> bool:
+            """By its id, or by name and text if this process doesn't know that it sent it."""
+            return doc["uuid"] != overwrite.old_doc_uuid and (
+                doc["uuid"] == overwrite.new_doc_uuid
+                or (doc["file_name"] == file_name and doc.get("content") == transcript)
+            )
 
-        if overwrite_doc_uuid is not None and any(d["uuid"] == overwrite_doc_uuid for d in docs):
+        old_is_there = any(d["uuid"] == overwrite.old_doc_uuid for d in docs)
+        if not overwrite.is_sent and not any(is_new_copy(d) for d in docs):
+            failure = self._create(project_id, transcript, file_name, video, overwrite)
+            if failure is not None:
+                # UPLOAD_REFUSED tells the owner to delete the old copy, so it has to be there.
+                return failure if old_is_there else replace(failure, step=Step.UPLOADING)
             try:
-                self._client.delete_doc(project_id, overwrite_doc_uuid)
-            except AuthError as e:
-                return _deferred("deleting the old document", e)
-            except RequestException as e:
-                return RetryPending(step="deleting the old document", error=str(e))
-        else:
-            # For an overwrite, the old doc is already gone. If a copy of this video exists
-            # too, a prior attempt landed and we just never saw the confirmation.
-            video_id = video.video_id if video is not None else None
-            if self.find_existing(project_id, file_name, docs, video_id=video_id) is not None:
-                return AlreadyExists()
+                docs = self._client.list_docs(project_id)
+            except (AuthError, RequestException) as e:
+                return _failed(Step.CHECKING, e)
+            old_is_there = any(d["uuid"] == overwrite.old_doc_uuid for d in docs)
 
+        if not any(is_new_copy(d) for d in docs):
+            step = Step.NOT_LISTED if old_is_there else Step.NOTHING_LISTED
+            return RetryPending(step, "claude.ai accepted the new copy and doesn't list it")
+        if not old_is_there:
+            return Uploaded() if overwrite.is_sent else AlreadyExists()
         try:
-            self._client.upload_content(project_id, transcript, file_name)
-        except AuthError as e:
-            return _deferred("uploading the document", e)
-        except RequestException as e:
-            return RetryPending(step="uploading the document", error=str(e))
+            self._client.delete_doc(project_id, overwrite.old_doc_uuid)
+        except (AuthError, RequestException) as e:
+            return _failed(Step.DELETING, e)
         return Uploaded()

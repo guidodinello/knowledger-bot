@@ -98,6 +98,8 @@ class FakeClaudeClient:
     def __init__(self) -> None:
         self.saved: list[str] = []
         self.doc_names: dict[str, list[str]] = {}  # by project
+        self.texts: dict[str, str] = {}  # by document name, for the ones that have one
+        self.deletes_fail_with: Exception | None = None
         self.crashes_on = ""
         self.uploads_fail = False
         self.token_is_dead = False
@@ -128,7 +130,10 @@ class FakeClaudeClient:
 
     def list_docs(self, project_id: str) -> list[dict]:
         self._check_token()
-        return [{"uuid": name, "file_name": name} for name in self.doc_names.get(project_id, [])]
+        return [
+            {"uuid": name, "file_name": name, "content": self.texts.get(name)}
+            for name in self.doc_names.get(project_id, [])
+        ]
 
     def upload_content(self, project_id: str, content: str, file_name: str) -> None:
         self._check_token()
@@ -138,9 +143,12 @@ class FakeClaudeClient:
             raise KeyError("a bug nobody expected")
         self.saved.append(content)
         self.doc_names.setdefault(project_id, []).append(file_name)
+        self.texts[file_name] = content
 
     def delete_doc(self, project_id: str, doc_uuid: str) -> None:
         self._check_token()
+        if self.deletes_fail_with is not None:
+            raise self.deletes_fail_with
         self.doc_names[project_id].remove(doc_uuid)
 
     def _check_token(self) -> None:
@@ -723,12 +731,12 @@ class Killed(BaseException):
 
 
 @pytest.mark.parametrize("failure", [RequestException("claude.ai is down"), Killed()], ids=repr)
-def test_overwrite_that_deleted_the_old_copy_does_not_need_youtube_again(
+def test_overwrite_whose_upload_failed_does_not_need_youtube_again(
     world: World,
     blocked_list: BlockedListLoop,
     failure: BaseException,
 ) -> None:
-    """The video can be gone by then, and the old copy already is."""
+    """The video can be gone by then."""
     world.client.doc_names["p"] = ["old copy"]
     blocked_list.put("v", overwrite_doc_uuid="old copy")
     with (
@@ -736,7 +744,7 @@ def test_overwrite_that_deleted_the_old_copy_does_not_need_youtube_again(
         suppress(Killed),
     ):
         blocked_list.check()
-    assert world.client.doc_names["p"] == []
+    assert world.client.doc_names["p"] == ["old copy"]
     world.errors["v"] = TranscriptUnavailable("v", FailureReason.VIDEO_GONE)
 
     blocked_list.check()
@@ -775,14 +783,16 @@ def test_blocked_overwrite_that_is_refused_says_why(
     [entry] = world.queue.peek()
     assert (entry.overwrite_doc_uuid, entry.upload_attempts) == ("old copy", 1)
 
-    if said_after:  # sooner than for a new video, which has nothing to lose
+    if said_after:  # as for a new video, because the old copy is still there
+        world.clock.ahead += said_after - timedelta(minutes=5)
+        QueueLoop(world).check()
         assert world.app.bot.texts == []
-        world.clock.wait(hours=6)
+        world.clock.wait(minutes=5)
         QueueLoop(world).check()
 
     [text] = world.app.bot.texts
     assert reason in text
-    assert "may have no copy" in text
+    assert "copies" not in text
     assert "token" not in text
 
 
@@ -797,7 +807,7 @@ def test_blocked_video_that_is_already_there_is_confirmed(
     overwrite_doc_uuid: str | None,
     confirmation: str,
 ) -> None:
-    world.client.doc_names["p"] = ["Doc Title v"]
+    world.client.upload_content("p", "text of v", "Doc Title v")
     blocked_list.put("v", overwrite_doc_uuid=overwrite_doc_uuid)
 
     blocked_list.check()
@@ -807,6 +817,42 @@ def test_blocked_video_that_is_already_there_is_confirmed(
     assert confirmation in text
     assert "Title v" in text
     assert blocked_list.waiting == []
+
+
+@pytest.mark.parametrize("list_fails", [False, True])
+def test_blocked_overwrite_of_a_copy_that_is_gone_does_not_cancel_a_pending_delete(
+    world: World,
+    blocked_list: BlockedListLoop,
+    list_fails: bool,
+) -> None:
+    """The transcript of an old request arrives while the copy after it can't be deleted."""
+    QueueLoop(world).put("v", overwrite_doc_uuid="second copy")
+    world.client.doc_names["p"] = ["second copy", "Doc Title v"]
+    blocked_list.put("v", overwrite_doc_uuid="first copy")
+    if list_fails:
+        no_list = patch.object(world.client, "list_docs", side_effect=RequestException("no"))
+        with no_list:
+            blocked_list.check()
+    else:
+        blocked_list.check()
+
+    [entry] = world.queue.peek()
+    assert entry.overwrite_doc_uuid == "second copy"
+    assert world.client.saved == []
+
+
+def test_blocked_overwrite_with_no_copy_left_is_saved(
+    world: World,
+    blocked_list: BlockedListLoop,
+) -> None:
+    blocked_list.put("v", overwrite_doc_uuid="gone")
+
+    blocked_list.check()
+
+    assert world.client.saved == ["text of v"]
+    [text] = world.app.bot.texts
+    assert "✅ Saved" in text
+    assert world.queue.peek() == []
 
 
 # --- The two loops together ----------------------------------------------------------

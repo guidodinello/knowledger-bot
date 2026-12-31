@@ -12,7 +12,7 @@ Sending the same YouTube URL twice (or sending a URL already uploaded via the ma
 
 ## Proposed Solution
 
-Before uploading, check whether a document with the same filename already exists in the target project. If a duplicate is found, present the user with a choice: skip the upload, or overwrite (delete the old document and upload the new one).
+Before uploading, check whether a document with the same filename already exists in the target project. If a duplicate is found, present the user with a choice: skip the upload, or overwrite (upload the new document and then delete the old one).
 
 ## Implementation
 
@@ -40,7 +40,7 @@ After building `file_name` and before uploading:
 A new `handle_duplicate_choice` callback query handler processes the user's response:
 
 - **Skip**: edit message to "Already in project — skipped." and clean up `user_data`.
-- **Overwrite**: call `delete_doc`, then `upload_content`, then confirm success.
+- **Overwrite**: call `upload_content`, check that the new document is listed, then call `delete_doc`, then confirm success. In that order since #171, so the project always has a copy.
 
 ### 3. No new dependencies
 

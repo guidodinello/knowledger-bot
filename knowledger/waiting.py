@@ -19,6 +19,8 @@ class WaitReason(Enum):
     LISTING_REFUSED = auto()  # claude.ai refused the project list itself
     CLAUDE_BLOCKED = auto()  # Cloudflare or a proxy answered, and not claude.ai
     UPLOAD_FAILING = auto()
+    # claude.ai accepted the new copy, and it can't be found or the old one can't be deleted. The
+    # version before used this name for any overwrite that was waiting.
     OVERWRITE_UNFINISHED = auto()
     FEED_FAILING = auto()  # a watched channel's feed, or its id, can't be read
 
@@ -101,8 +103,8 @@ RULES: dict[Reason, Rule] = {
         scope=Scope.EVERYTHING,
         clock=Clock.FIRST_FAILED_UPLOAD,
     ),
-    # Sooner than the others, because the project may have no copy meanwhile.
-    WaitReason.OVERWRITE_UNFINISHED: Rule(timedelta(hours=6)),
+    # Sooner than the others, because Claude may be reading both copies meanwhile.
+    WaitReason.OVERWRITE_UNFINISHED: Rule(timedelta(hours=6), clock=Clock.FIRST_FAILED_UPLOAD),
     WaitReason.FEED_FAILING: Rule(timedelta(hours=24), scope=Scope.CHANNEL),
 }
 
@@ -114,6 +116,7 @@ EXPLANATIONS: dict[Reason, str] = {
     WaitReason.LISTING_REFUSED: "claude.ai refused to list your projects",
     WaitReason.CLAUDE_BLOCKED: "Something blocked the way to claude.ai",
     WaitReason.UPLOAD_FAILING: "The upload to claude.ai keeps failing",
+    # Says no more than this because /inqueue also shows it for what the version before noted.
     WaitReason.OVERWRITE_UNFINISHED: "The replacement isn't finished",
     WaitReason.FEED_FAILING: "The channel's feed can't be read",
 }

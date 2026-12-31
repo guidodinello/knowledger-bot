@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from enum import StrEnum
 from http import HTTPStatus
 from pathlib import Path
-from typing import TypedDict, TypeGuard
+from typing import NotRequired, TypedDict, TypeGuard
 
 from claude_client import AuthError, CloudflareChallengeError, ForbiddenError, UploadError
 from claude_client import ClaudeClient as PackageClient
@@ -29,6 +29,7 @@ class Project(TypedDict):
 class Doc(TypedDict):
     uuid: str
     file_name: str  # "" for a document whose name is null, which never matches a name
+    content: NotRequired[str]  # the whole text; missing if claude.ai didn't list one
 
 
 class UnreadableOrgError(RequestException):
@@ -49,8 +50,12 @@ def _doc(entry: object) -> Doc:
     identified. It could be a copy of the video being saved, so skipping it could upload a
     second one."""
     match entry:
-        case {"uuid": str(uuid), "file_name": str() | None as file_name}:
-            return Doc(uuid=uuid, file_name=file_name or "")
+        case {"uuid": str(uuid), "file_name": str() | None as file_name, **rest}:
+            doc = Doc(uuid=uuid, file_name=file_name or "")
+            # Not an error if it's missing: only an overwrite needs it.
+            if isinstance(content := rest.get("content"), str):
+                doc["content"] = content
+            return doc
         case _:
             raise RequestException("claude.ai listed a document without a usable id or name")
 
@@ -259,22 +264,35 @@ class ClaudeClient:
         with self._api(self.get_org_id()) as api:
             api.docs.rm(project_id, doc_uuid)
 
-    def upload_content(self, project_id: str, content: str, file_name: str) -> None:
+    def upload_content(self, project_id: str, content: str, file_name: str) -> str | None:
         """Create the doc. Never replaces or deletes one with the same name: the bot has its
-        own duplicate rules (see upload_service.py)."""
+        own duplicate rules (see upload_service.py).
+
+        Returns the new doc's id, or None if claude.ai accepted it with an answer that has none.
+
+        Checked on the real claude.ai on 2026-12-31: the answer has the id, the next listing has
+        the doc, and its text is exactly the one sent. Two docs can have the same name."""
         org_id = self.get_org_id()
         try:
             with self._api(org_id) as api:
-                api.docs.create(project_id, content, file_name)
+                created: object = api.docs.create(project_id, content, file_name)
         except UploadError as e:
             # A 2xx, so the doc is probably there. No caller handles UploadError: raised, it
             # would leave the queue entry in_flight until a restart. The trade-off is that a
-            # 2xx that didn't create the doc is reported as saved.
+            # plain upload whose 2xx didn't create the doc is reported as saved. An overwrite
+            # looks for the doc.
             logger.warning("Counting the upload as done: %s", e)
+            return None
         except HTTPError as e:
             body = e.response.text if e.response is not None else ""
             logger.error("Upload failed: %s %s", e, body)
             raise
+        match created:
+            case {"uuid": str(uuid)}:
+                return uuid
+            case _:
+                logger.warning("claude.ai accepted an upload without saying its id")
+                return None
 
 
 def get_org_id_for_token(token: str) -> str:

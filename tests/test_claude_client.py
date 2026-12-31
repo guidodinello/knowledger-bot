@@ -16,6 +16,7 @@ from curl_cffi.requests.exceptions import HTTPError, RequestException, Timeout
 from knowledger.claude_client import AuthError, ClaudeClient, TokenStatus, get_org_id_for_token
 from knowledger.upload_service import (
     AlreadyExists,
+    Overwrite,
     RetryPending,
     TranscriptUploadService,
     Uploaded,
@@ -386,9 +387,9 @@ def test_the_saved_project_list_is_not_replaced_by_another_organizations(
 
 def test_an_upload_is_a_single_post_that_replaces_nothing(claude_http: FakeClaudeHttp) -> None:
     """Listing or deleting has no answer registered, so either would fail the test."""
-    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {"uuid": "d1"}))
 
-    ClaudeClient(TOKEN).upload_content("p1", "the transcript", "Youtube - A - B")
+    assert ClaudeClient(TOKEN).upload_content("p1", "the transcript", "Youtube - A - B") == "d1"
 
     org_lookup, post = claude_http.sent
     assert org_lookup.url == f"{API}/organizations"
@@ -413,10 +414,20 @@ def test_an_accepted_upload_with_an_odd_answer_counts_as_done(
 ) -> None:
     claude_http.reply("POST", f"{PROJECT}/docs", answer)
 
-    ClaudeClient(TOKEN).upload_content("p1", "x", "name")
+    assert ClaudeClient(TOKEN).upload_content("p1", "x", "name") is None
 
     assert [record.levelno for record in caplog.records] == [logging.WARNING]
     assert "Counting the upload as done" in caplog.text
+
+
+@pytest.mark.parametrize("body", [{}, [], {"uuid": 7}], ids=["empty", "list", "not-text"])
+def test_an_accepted_upload_with_no_id_counts_as_done(
+    claude_http: FakeClaudeHttp,
+    body: object,
+) -> None:
+    claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, body))
+
+    assert ClaudeClient(TOKEN).upload_content("p1", "x", "name") is None
 
 
 def test_an_upload_that_landed_but_timed_out_is_not_uploaded_again(
@@ -507,12 +518,18 @@ def test_a_document_with_a_null_name_does_not_block_uploads(claude_http: FakeCla
 
 def test_a_document_with_a_null_name_can_still_be_replaced(claude_http: FakeClaudeHttp) -> None:
     unnamed = {"uuid": "d1", "file_name": None}
-    claude_http.reply("GET", f"{PROJECT}/docs", http_response(body=[unnamed]))
+    new = {"uuid": "d2", "file_name": "name", "content": "x"}
+    claude_http.reply(
+        "GET",
+        f"{PROJECT}/docs",
+        http_response(body=[unnamed]),
+        http_response(body=[unnamed, new]),
+    )
     claude_http.reply("DELETE", f"{PROJECT}/docs/d1", http_response(HTTPStatus.NO_CONTENT))
     claude_http.reply("POST", f"{PROJECT}/docs", http_response(HTTPStatus.CREATED, {}))
     service = TranscriptUploadService(ClaudeClient(TOKEN))
 
-    assert service.upload("p1", "x", "name", overwrite_doc_uuid="d1") == Uploaded()
+    assert service.upload("p1", "x", "name", overwrite=Overwrite("d1")) == Uploaded()
     assert claude_http.calls("DELETE") == [f"{API}{PROJECT}/docs/d1"]
 
 

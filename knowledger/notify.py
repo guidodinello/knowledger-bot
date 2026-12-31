@@ -18,7 +18,7 @@ from .telegram_format import (
     fmt_days,
 )
 from .transcript import SETUP_REASONS
-from .waiting import EXPLANATIONS, RULES, Reason, Scope, Verdict, parse_date
+from .waiting import EXPLANATIONS, RULES, Reason, Scope, Verdict, WaitReason, parse_date
 
 if TYPE_CHECKING:
     from .bot import BotApp
@@ -118,7 +118,7 @@ class Failure:
     saved_date: str  # when it joined its list, as the file has it
     reason: Reason
     explanation: str  # plain text with no final period
-    about: str = ""  # which project, for the reasons about one
+    about: str = ""  # which project or document, for the reasons about one
     chat_id: int | None = None  # who asked for it; None if it wasn't a chat
 
 
@@ -136,7 +136,9 @@ def _videos_message(failures: list[Failure], now: datetime) -> str:
     for failure in failures:
         by_explanation[failure.reason, failure.explanation].append(failure)
     one = len(failures) == 1
-    lines = [f"⚠️ I couldn't save {'this video' if one else 'these videos'}"]
+    is_replacement = failures[0].reason is WaitReason.OVERWRITE_UNFINISHED
+    verb = "finish replacing" if is_replacement else "save"
+    lines = [f"⚠️ I couldn't {verb} {'this video' if one else 'these videos'}"]
     has_no_limit = False
     for (reason, explanation), group in by_explanation.items():
         limit = RULES[reason].give_up_after
@@ -180,12 +182,15 @@ async def report_failures(
     for reason in dict.fromkeys(f.reason for f in new if f.reason in SETUP_REASONS):
         text = f"⚠️ {esc(EXPLANATIONS[reason])}. Nothing is lost, and I'll carry on once it's fixed."
         messages.append(([f for f in new if f.reason is reason], text, None))
-    by_chat: dict[int | None, list[Failure]] = defaultdict(list)
+    # A replacement goes in a message of its own, because its video may be saved.
+    by_chat: dict[tuple[int | None, bool], list[Failure]] = defaultdict(list)
     for failure in new:
         if failure.reason not in SETUP_REASONS:
             is_about_one = RULES[failure.reason].scope is Scope.VIDEO
-            by_chat[failure.chat_id if is_about_one else None].append(failure)
-    for chat_id, group in by_chat.items():
+            chat_id = failure.chat_id if is_about_one else None
+            is_replacement = failure.reason is WaitReason.OVERWRITE_UNFINISHED
+            by_chat[chat_id, is_replacement].append(failure)
+    for (chat_id, _), group in by_chat.items():
         messages.append((group, cap_message(_videos_message(group, now)), chat_id))
 
     # All of them before the first message goes out, because the other loops run meanwhile.

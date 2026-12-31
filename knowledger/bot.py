@@ -42,7 +42,12 @@ from .persistence import PersistenceError
 from .poller import UPLOAD_DELAY, Channel, PollerState, load_channels
 from .project_names import project_names
 from .queue import Queue, QueueEntry
-from .queue_processor import QueueProcessor
+from .queue_processor import (
+    IF_FULL,
+    UNFINISHED_EXPLANATIONS,
+    OverwriteRequest,
+    QueueProcessor,
+)
 from .reported import ListedVideo, ReportedFailures
 from .subscriptions import (
     ResolvedChannel,
@@ -83,6 +88,7 @@ from .upload_service import (
     DeferredForAuth,
     Refusal,
     RetryPending,
+    Step,
     TranscriptUploadService,
     Uploaded,
     Video,
@@ -1017,8 +1023,9 @@ def _what_is_lost(entry: _Waiting) -> str:
         return "I never got its transcript, so nothing else is lost."
     if _is_unfinished_overwrite(entry):
         return (
-            "This is a replacement that isn't finished. The old copy may already be deleted, so "
-            "you could end up with none."
+            "This is a replacement that isn't finished. If I drop it, the project stays as it is "
+            "now: it may have the old copy, the new one, both or none. I have the new transcript, "
+            "and YouTube may not give it again."
         )
     return "I have its transcript, and YouTube may not give it again."
 
@@ -1310,7 +1317,12 @@ async def handle_project_selection(update: Update, context: CustomContext, user:
         if docs is not None
         else None
     )
-    if existing:
+    if existing and docs is not None:
+        # An overwrite that couldn't delete the old copy left two. The button has to be about the
+        # old one: replacing the new one instead would leave the old one there for good.
+        queued = context.bot_data["queue"].find(project_id, metadata.video_id)
+        if queued is not None:
+            existing = next((d for d in docs if d["uuid"] == queued.overwrite_doc_uuid), existing)
         # Overwrite replaces `existing` — so it must write the name that doc already
         # carries, not the one computed above. The two are identical when `existing`
         # was matched by name; they diverge only on an id match, and then the existing
@@ -1561,8 +1573,8 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
     # couldn't be done, and that has to be true.
     await query.edit_message_text("Replacing the existing copy…")
 
-    # Recorded before the old copy is deleted, so an upload that fails after the delete stays
-    # queued, and the retry queue finishes it even if the bot stops halfway.
+    # Recorded before anything is uploaded or deleted, so the retry queue finishes it even if
+    # the bot stops halfway.
     entry = QueueEntry(
         project_id=pending["project_id"],
         video_id=pending["video_id"],
@@ -1575,7 +1587,11 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
         overwrite_doc_uuid=doc_uuid,
     )
     try:
-        context.bot_data["queue"].enqueue(entry)
+        request = await context.bot_data["queue_processor"].queue_overwrite(
+            context.bot_data["config"],
+            context.bot_data["claude_client"],
+            entry,
+        )
     except PersistenceError:
         logger.exception("Failed to durably queue overwrite for %s", pending["file_name"])
         await query.edit_message_text(
@@ -1586,15 +1602,25 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
     # The queue entry owns the overwrite from here on, however this attempt ends.
     context.user_data.pop(f"video_{msg_id_str}", None)
     context.user_data.pop(f"pending_{msg_id_str}", None)
+    if request is OverwriteRequest.NO_COPY:
+        await query.edit_message_text(
+            "That copy isn't in the project any more, and there's no other one. Send the link "
+            "again to save the video.",
+        )
+        return
 
     logger.info("Overwriting %s in project %s", pending["file_name"], pending["project_id"])
     try:
-        outcome = await context.bot_data["queue_processor"].process_now(
-            context.application,
-            context.bot_data["config"],
-            context.bot_data["claude_client"],
-            project_id=pending["project_id"],
-            video_id=pending["video_id"],
+        outcome = (
+            AlreadyExists()
+            if request is OverwriteRequest.ALREADY_REPLACED
+            else await context.bot_data["queue_processor"].process_now(
+                context.application,
+                context.bot_data["config"],
+                context.bot_data["claude_client"],
+                project_id=pending["project_id"],
+                video_id=pending["video_id"],
+            )
         )
     except PersistenceError:
         logger.exception("Could not update the queue while overwriting %s", pending["file_name"])
@@ -1606,12 +1632,22 @@ async def handle_duplicate_choice(update: Update, context: CustomContext, user: 
                 headline, next_steps = f"✅ Replaced in {bold(project_name)}", None
             case AlreadyExists():
                 headline, next_steps = f"✅ Already replaced in {bold(project_name)}", None
-            case DeferredForAuth(refusal=Refusal.TOKEN):
+            case DeferredForAuth(refusal=Refusal.TOKEN, step=step):
                 headline = f"⏳ {REFUSAL_HEADLINES[Refusal.TOKEN]}"
-                next_steps = f"The replacement is queued. {_HOW_TO_RESUME}"
-            case DeferredForAuth() | RetryPending():
-                headline = "⏳ Couldn't replace it just now"
-                next_steps = "It's queued and will retry automatically."
+                state = UNFINISHED_EXPLANATIONS.get(step, "The replacement is queued")
+                next_steps = (
+                    f"{state}. Update your Claude session token and I'll finish it by myself. "
+                    "/refresh does it right away."
+                )
+            case DeferredForAuth(step=step) | RetryPending(step=step):
+                is_sent = step in UNFINISHED_EXPLANATIONS
+                headline = f"⏳ Couldn't {'finish replacing' if is_sent else 'replace'} it just now"
+                next_steps = UNFINISHED_EXPLANATIONS.get(
+                    step,
+                    "It's queued and will retry automatically"
+                    + (f". {IF_FULL}" if step is Step.UPLOAD_REFUSED else ""),
+                )
+                next_steps += "."
     text = f"{headline}\n{subject_line}" + (f"\n\n{next_steps}" if next_steps else "")
     try:
         await query.edit_message_text(text, parse_mode=PARSE_MODE, link_preview_options=NO_PREVIEW)
