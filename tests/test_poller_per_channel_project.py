@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock, create_autospec, patch
 
 import pytest
 from curl_cffi.requests.exceptions import RequestException
+from telegram import Bot
 from telegram.ext import Application
 
 from knowledger.claude_access import WakeUps
@@ -24,7 +25,6 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
-from knowledger.notify import ReportedFailures
 from knowledger.notify import notify as real_notify
 from knowledger.persistence import CorruptDataError
 from knowledger.poller import (
@@ -40,6 +40,7 @@ from knowledger.poller import (
     save_channels,
 )
 from knowledger.queue import Queue
+from knowledger.reported import ReportedFailures
 from knowledger.subscriptions import ResolvedChannel, add_subscription
 from tests.conftest import ORG_ID, FakeClaudeHttp, http_response
 
@@ -99,14 +100,14 @@ def _poller(
     channels_path = tmp_path / "channels.json"
     save_channels(channels_path, channels)
     return TranscriptPoller(
-        app=cast(Application, object()),
+        app=cast(Application, SimpleNamespace(bot=create_autospec(Bot, instance=True))),
         config=_config(tmp_path, channels_path=channels_path),
         client=cast(ClaudeClient, client),
         queue=Queue(path=tmp_path / "q.json"),
         channels=channels,
         state=state,
         default_project=default_project,
-        reported=ReportedFailures(),
+        reported=ReportedFailures(tmp_path / "reported.json"),
         wake_up=asyncio.Event(),
     )
 
@@ -286,7 +287,7 @@ def test_run_poller_only_baseline_seeds_the_newly_added_channel(
             bot_data={
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
-                "reported_failures": ReportedFailures(),
+                "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
             },
         ),
@@ -333,7 +334,7 @@ def test_run_poller_backward_compat_upgrade_reseeds_without_flooding_pending(
             bot_data={
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
-                "reported_failures": ReportedFailures(),
+                "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
             },
         ),
@@ -409,7 +410,7 @@ def test_run_poller_still_fails_closed_on_a_corrupt_watch_list(tmp_path: Path) -
             bot_data={
                 "claude_client": object(),
                 "queue": Queue(path=tmp_path / "q.json"),
-                "reported_failures": ReportedFailures(),
+                "reported_failures": ReportedFailures(tmp_path / "reported.json"),
                 "wake_ups": WakeUps(),
             },
         ),

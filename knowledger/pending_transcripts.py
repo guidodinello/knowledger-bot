@@ -14,10 +14,8 @@ the interactive flow and the poller.
 """
 
 import asyncio
-from collections import defaultdict
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime, timedelta
-from functools import partial
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -25,6 +23,7 @@ from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
 from .claude_access import (
+    LISTING_REFUSALS,
     WakeUps,
     look_before_fetching,
     report_dead_token,
@@ -32,25 +31,19 @@ from .claude_access import (
 )
 from .claude_client import ClaudeClient
 from .config import Config
-from .notify import ListedVideo, NewFailure, ReportedFailures, notify_chat, report_failures
+from .notify import Failure, notify_chat, report_failures
 from .persistence import CorruptDataError, PersistenceError, atomic_write_json, load_json
 from .project_names import project_names
 from .queue import Queue, QueueEntry, build_auth_fallback_entry
-from .queue_processor import QueueProcessor
-from .telegram_format import bold, esc, fmt_days, subject
+from .queue_processor import QueueProcessor, queue_failure, refusal_reason
+from .reported import ListedVideo, ListName, ReportedFailures
+from .telegram_format import bold, esc, subject
 from .transcript import (
-    EXPLANATIONS,
-    UNPLAYABLE_GIVE_UP_AFTER,
     FailureReason,
     TranscriptError,
-    TranscriptSetupError,
-    TranscriptTransportError,
-    TranscriptUnavailable,
-    TranscriptUnplayable,
     fetch_transcript,
 )
 from .upload_service import (
-    REFUSAL_HEADLINES,
     AlreadyExists,
     DeferredForAuth,
     Refusal,
@@ -59,6 +52,7 @@ from .upload_service import (
     Uploaded,
     Video,
 )
+from .waiting import EXPLANATIONS, Reason, Verdict, WaitReason, farewell
 from .youtube import build_doc_name, fetch_video_metadata, is_undated_doc_name, watch_url
 
 if TYPE_CHECKING:
@@ -74,14 +68,14 @@ class PendingTranscript:
     video_id: str
     file_name: str
     video_title: str
-    queued_at: str  # ISO-8601; also when the wait for an unplayable video starts
+    queued_at: str  # ISO-8601; how long it has waited counts from here
     channel_name: str  # for the weekly recap; required — see scripts/backfill_channel_name.py
     overwrite_doc_uuid: str | None = None  # set for a blocked overwrite retry
 
     @property
     def listed(self) -> ListedVideo:
         # The store holds one entry per project and video.
-        return ListedVideo(f"project {self.project_id}", self.video_id)
+        return ListedVideo(ListName.BLOCKED, self.video_id, self.project_id)
 
     @property
     def subject_line(self) -> str:
@@ -211,43 +205,21 @@ def _move_to_retry_queue(
     return queue.enqueue(queue_entry)
 
 
-def _waited(entry: PendingTranscript, now: datetime) -> timedelta:
-    """How long the entry has been queued. Zero when its date can't be read, so that a bad
-    date keeps the video instead of dropping it."""
-    try:
-        queued_at = datetime.fromisoformat(entry.queued_at)
-    except ValueError:
-        return timedelta(0)
-    if queued_at.tzinfo is None:
-        queued_at = queued_at.replace(tzinfo=UTC)
-    return now - queued_at
-
-
-def _final_words(error: TranscriptError, entry: PendingTranscript) -> str | None:
-    """How to end the message that drops the entry, or None if it should be retried."""
-    match error:
-        case TranscriptUnavailable():
-            return ", so there's nothing to save. I've stopped retrying it."
-        case TranscriptUnplayable() if (
-            _waited(entry, datetime.now(UTC)) >= UNPLAYABLE_GIVE_UP_AFTER
-        ):
-            return f". I waited {fmt_days(UNPLAYABLE_GIVE_UP_AFTER)}, so I've stopped trying."
-        case _:
-            return None
-
-
-# What to do about a queued video when the token is dead, and what happens then.
-HOW_TO_RESUME = (
-    "Update your Claude session token and I'll save it by myself. /refresh does it right away."
-)
-
-
-def refused_message(subject_line: str, refusal: Refusal, *, newly_queued: bool) -> str:
-    """The shared copy for every refused transcript that made it into Queue. Only promises
-    that a new token will help when the token is what was refused."""
-    next_steps = HOW_TO_RESUME if refusal is Refusal.TOKEN else "I'll try again by myself."
-    queued = "The transcript is queued." if newly_queued else "The transcript was already queued."
-    return f"⏳ {REFUSAL_HEADLINES[refusal]}\n{subject_line}\n\n{queued} {next_steps}"
+def _failure(
+    entry: PendingTranscript,
+    reason: Reason,
+    explanation: str | None = None,
+    about: str = "",
+) -> Failure:
+    return Failure(
+        entry.listed,
+        entry.subject_line,
+        entry.queued_at,
+        reason,
+        explanation or EXPLANATIONS[reason],
+        about,
+        entry.chat_id,
+    )
 
 
 async def _drain_one(
@@ -259,9 +231,9 @@ async def _drain_one(
     store: PendingTranscriptStore,
     entry: PendingTranscript,
     reported: ReportedFailures,
-) -> TranscriptError | Refusal | None:
-    """Try one entry. Returns the error if the user should hear about it; the entry stays
-    in the list then, and also after the failures that are only logged.
+) -> Failure | Refusal | None:
+    """Try one entry. Returns why it, or the queue entry it became, is still waiting, or None
+    if there's nothing left to report.
 
     Returns Refusal.TOKEN if the token turned out to be dead. This entry is in the retry queue
     then, and trying the next ones would only pay for transcripts that can't be saved."""
@@ -277,29 +249,25 @@ async def _drain_one(
             proxy=config.transcript.proxy,
             cookies_path=config.transcript.youtube_cookies_path,
         )
-    except TranscriptSetupError as e:
-        return e
     except TranscriptError as e:
-        reported.setup_works()
-        ending = _final_words(e, entry)
-        if ending is not None:
+        reported.fetch_fails(e.reason)
+        verdict = reported.verdict(entry.listed, e.reason, entry.queued_at, datetime.now(UTC))
+        if verdict is Verdict.GIVE_UP:
             logger.info("Giving up on %s: %s", entry.video_id, e.reason.name)
             leave_list()
-            await notify_chat(
-                app,
-                entry.chat_id,
-                f"{entry.subject_line}\n\n{esc(e.explanation)}{ending}",
-            )
+            text = f"{entry.subject_line}\n\n{esc(farewell(e.reason, e.explanation))}"
+            await notify_chat(app, entry.chat_id, text)
             return None
-        if isinstance(e, TranscriptTransportError):
-            logger.info("Transcript request still failing for %s; will retry", entry.video_id)
-            return None
-        return e
+        logger.info("No transcript for %s (%s); will retry", entry.video_id, e.reason.name)
+        return _failure(entry, e.reason, e.explanation)
     reported.fetch_works(entry.listed)
 
     file_name = await asyncio.to_thread(_resolve_doc_name, entry, config)
+    # /drop, or a request that replaces this one, can arrive during the requests above.
+    if entry not in store.load():
+        logger.info("%s left the list while it was being fetched", entry.video_id)
+        return None
 
-    queued: QueueEntry | None = None
     if entry.overwrite_doc_uuid is None:
         outcome = await asyncio.to_thread(
             TranscriptUploadService(client, config.storage.data_dir).upload,
@@ -311,7 +279,7 @@ async def _drain_one(
     else:
         # This deletes the old copy before uploading the new one, so the transcript has to
         # be on disk first. YouTube may not give it again.
-        queued = _move_to_retry_queue(queue, entry, transcript, file_name)
+        _move_to_retry_queue(queue, entry, transcript, file_name)
         leave_list()
         outcome = await processor.process_now(
             app,
@@ -323,6 +291,7 @@ async def _drain_one(
     match outcome:
         case Uploaded():
             leave_list()
+            reported.upload_works(entry.project_id)
             logger.info(
                 "Retried upload succeeded: %s -> project %s",
                 file_name,
@@ -345,29 +314,26 @@ async def _drain_one(
                 else f"✅ Already replaced in {project_name}\n{entry.subject_line}"
             )
             await notify_chat(app, entry.chat_id, text)
-        case DeferredForAuth(refusal=refusal):
+        case DeferredForAuth(refusal=refusal) if entry.overwrite_doc_uuid is None:
             # In this order: if the second write fails, the request is in both files, not in none.
-            added = queued or _move_to_retry_queue(queue, entry, transcript, file_name)
+            queued = _move_to_retry_queue(queue, entry, transcript, file_name)
             leave_list()
             if refusal is Refusal.TOKEN:
                 return refusal  # reported once for all the loops, and not for each video
-            await notify_chat(
-                app,
-                entry.chat_id,
-                refused_message(
-                    entry.subject_line,
-                    refusal,
-                    newly_queued=added is not None,
-                ),
-            )
-        case RetryPending(step=step, error=error):
+            if queued is not None:
+                return queue_failure(queued, refusal_reason(refusal))
+        case DeferredForAuth(refusal=Refusal.TOKEN):
+            return Refusal.TOKEN
+        case RetryPending(step=step, error=error) if entry.overwrite_doc_uuid is None:
             logger.warning(
                 "Retried upload failed for %s while %s: %s; will retry",
                 file_name,
                 step,
                 error,
             )
-            reported.discard(entry.listed, FailureReason.PROCESSING_CRASHED)
+            return _failure(entry, WaitReason.UPLOAD_FAILING)
+        case _:
+            pass  # an overwrite, which process_now() has just reported
     return None
 
 
@@ -381,20 +347,56 @@ async def drain_pending_transcripts(
     reported: ReportedFailures,
 ) -> None:
     entries = store.load()
-    refusal = await look_before_fetching(
+    reported.keep_only(ListName.BLOCKED, {entry.listed for entry in entries})
+    try:
+        await _drain(app, config, client, queue, processor, store, entries, reported)
+    finally:
+        reported.save()
+
+
+async def _drain(
+    app: BotApp,
+    config: Config,
+    client: ClaudeClient,
+    queue: Queue,
+    processor: QueueProcessor,
+    store: PendingTranscriptStore,
+    entries: list[PendingTranscript],
+    reported: ReportedFailures,
+) -> None:
+    look = await look_before_fetching(
         app,
         config,
         client,
         reported,
         is_anything_due=bool(entries),
     )
-    if refusal is not None:
+    if look.refusal is Refusal.TOKEN:
         return
-    new_failures: dict[int, list[NewFailure]] = defaultdict(list)  # by chat
+    failures: list[Failure] = []
+
+    def note(failure: Failure) -> None:
+        reported.note(failure.video, failure.reason, datetime.now(UTC))
+        failures.append(failure)
+
+    projects: set[str] | None = None
+    if look.fresh_projects is not None:
+        projects = {project["uuid"] for project in look.fresh_projects}
+        for project_id in projects:
+            reported.project_found(project_id)
     for entry in entries:
+        if look.refusal is not None:
+            note(_failure(entry, LISTING_REFUSALS[look.refusal]))
+            continue
+        if entry not in store.load():
+            continue  # dropped, or replaced by another request, since the check started
+        if projects is not None and entry.project_id not in projects:
+            # Before fetching, or every check would pay for a transcript that can't be saved.
+            note(_gone(entry))
+            continue
         # One entry's failure must not reach the next one, whatever it is.
         try:
-            error = await _drain_one(
+            result = await _drain_one(
                 app,
                 config,
                 client,
@@ -408,24 +410,21 @@ async def drain_pending_transcripts(
             raise  # fatal: see run_pending_transcript_retrier
         except Exception:
             logger.exception("Could not process pending transcript %s; will retry", entry.video_id)
-            reason = FailureReason.PROCESSING_CRASHED
-            explanation = EXPLANATIONS[reason]
-        else:
-            if error is None:
-                continue
-            if isinstance(error, Refusal):
-                await report_dead_token(app, config, client, reported)
-                break
-            reason, explanation = error.reason, error.explanation
-        # A setup reason is shared with the poller, which could report it too if the mark
-        # waited until the message is sent.
-        if reported.add(entry.listed, reason):
-            new_failures[entry.chat_id].append(
-                NewFailure(entry.listed, entry.subject_line, reason, explanation),
-            )
-    for chat_id, failures in new_failures.items():
-        send = partial(notify_chat, app, chat_id)
-        await report_failures(app, config, reported, failures, send)
+            result = _failure(entry, FailureReason.PROCESSING_CRASHED)
+        if isinstance(result, Refusal):
+            await report_dead_token(app, config, client, reported)
+            break
+        if result is not None:
+            note(result)
+    await report_failures(app, config, reported, failures)
+
+
+def _gone(entry: PendingTranscript) -> Failure:
+    explanation = (
+        f"{EXPLANATIONS[WaitReason.PROJECT_GONE]}. To save it in another project, /drop it and "
+        "send its link again"
+    )
+    return _failure(entry, WaitReason.PROJECT_GONE, explanation, about=entry.project_id)
 
 
 async def run_pending_transcript_retrier(app: BotApp, config: Config) -> None:

@@ -5,6 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from .persistence import CorruptDataError, atomic_write_json, load_json
+from .reported import ListedVideo, ListName
 
 SCHEMA_VERSION = 2
 
@@ -29,14 +30,18 @@ class QueueEntry:
     transcript: str
     chat_id: int
     video_title: str
-    queued_at: str  # ISO-8601, for display only
+    queued_at: str  # ISO-8601; how long an unfinished overwrite has waited counts from here
     channel_name: str  # for the weekly recap; required — see scripts/backfill_channel_name.py
-    upload_attempts: int = 0  # consecutive non-auth retry failures, for the stuck-entry alert
+    upload_attempts: int = 0  # failed uploads; only the previous version reads it
     overwrite_doc_uuid: str | None = None  # set for an overwrite retry: delete this doc first
     id: str = ""  # assigned by Queue.enqueue(); empty only before first persistence
     # Plain text when read from a file, which can hold anything: see recover_abandoned().
     state: QueueState = QueueState.PENDING
     claimed_at: str | None = None  # ISO-8601 UTC, set while in_flight
+
+    @property
+    def listed(self) -> ListedVideo:
+        return ListedVideo(ListName.QUEUE, self.video_id, self.project_id)
 
 
 def _find(entries: list[QueueEntry], project_id: str, video_id: str) -> QueueEntry | None:

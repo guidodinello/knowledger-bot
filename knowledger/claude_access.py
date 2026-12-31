@@ -9,11 +9,13 @@ from typing import TYPE_CHECKING
 from curl_cffi.requests.exceptions import RequestException
 from logger import get_logger
 
-from .claude_client import AuthError, ClaudeClient
+from .claude_client import AuthError, ClaudeClient, Project
 from .config import Config
-from .notify import CheckProblem, ReportedFailures, notify, report_check_problem
+from .notify import notify, report_check_problem
+from .reported import CheckProblem, ReportedFailures
 from .telegram_format import code
-from .upload_service import REFUSAL_HEADLINES, Refusal, refusal_of
+from .upload_service import Refusal, refusal_of
+from .waiting import WaitReason
 
 if TYPE_CHECKING:
     from .bot import BotApp
@@ -26,12 +28,20 @@ _DEAD_TOKEN_MESSAGE = (
     "lost in the meantime: everything that's waiting stays queued (see /inqueue)."
 )
 
-
-# The list isn't about one project, so REFUSAL_HEADLINES doesn't fit when it is refused.
-LISTING_REFUSED_HEADLINES = {
-    Refusal.PROJECT: "claude.ai refused to list your projects",
-    Refusal.BLOCK: REFUSAL_HEADLINES[Refusal.BLOCK],
+# Why a video waits when claude.ai refuses the project list. That isn't about one project.
+LISTING_REFUSALS = {
+    Refusal.PROJECT: WaitReason.LISTING_REFUSED,
+    Refusal.BLOCK: WaitReason.CLAUDE_BLOCKED,
 }
+
+
+@dataclass(frozen=True, slots=True)
+class Look:
+    """What look_before_fetching() found out."""
+
+    refusal: Refusal | None = None  # fetch nothing in this check
+    # A project that isn't here doesn't exist. None if claude.ai didn't answer.
+    fresh_projects: list[Project] | None = None
 
 
 async def report_dead_token(
@@ -48,25 +58,20 @@ async def report_dead_token(
     await report_check_problem(app, config, reported, CheckProblem.TOKEN_DEAD, _DEAD_TOKEN_MESSAGE)
 
 
-async def report_refused_listing(
+async def listing_refused(
     app: BotApp,
     config: Config,
     client: ClaudeClient,
     reported: ReportedFailures,
     error: AuthError,
-) -> Refusal:
+) -> Look:
+    """Reports a dead token. The caller reports any other refusal, because only it knows how long
+    its videos have been waiting."""
     refusal = refusal_of(error)
     logger.warning("claude.ai refused the project list (%s); fetching nothing", refusal.name)
     if refusal is Refusal.TOKEN:
         await report_dead_token(app, config, client, reported)
-    else:
-        text = (
-            f"⚠️ {LISTING_REFUSED_HEADLINES[refusal]}\n\nSaving is paused. Nothing is lost, and "
-            "I'll try again by myself at every check."
-        )
-        problem = CheckProblem.CLAUDE_REFUSED
-        await report_check_problem(app, config, reported, problem, text, refusal)
-    return refusal
+    return Look(refusal)
 
 
 async def look_before_fetching(
@@ -76,9 +81,9 @@ async def look_before_fetching(
     reported: ReportedFailures,
     *,
     is_anything_due: bool,
-) -> Refusal | None:
+) -> Look:
     """Ask claude.ai for the project list, so that no transcript is paid for while it can't be
-    saved. Returns why claude.ai refused, which the user knows by then, or None to go on.
+    saved. For a refusal, see listing_refused().
 
     With nothing due it only asks if the user was told that the token is dead. Without that,
     the next dead token would look like the one already reported.
@@ -87,24 +92,25 @@ async def look_before_fetching(
     token was dead the last time. With no list either, the RequestException propagates, because
     asking again would be a second request."""
     if not is_anything_due and not reported.has_check_problem(CheckProblem.TOKEN_DEAD):
-        return None
+        return Look()
     try:
-        await asyncio.to_thread(client.fetch_projects)
+        projects = await asyncio.to_thread(client.fetch_projects)
     except AuthError as e:
-        return await report_refused_listing(app, config, client, reported, e)
+        return await listing_refused(app, config, client, reported, e)
     except RequestException:
         if reported.has_check_problem(CheckProblem.TOKEN_DEAD):
             logger.warning("Could not reach claude.ai, and the token was dead; fetching nothing")
-            return Refusal.TOKEN
+            return Look(Refusal.TOKEN)
         if not client.has_projects:
             raise
         logger.warning("Could not reach claude.ai; going on with the last project list")
-        return None
-    reported.discard_check_problem(CheckProblem.CLAUDE_REFUSED)
+        return Look()
+    reported.listing_works()
     if reported.has_check_problem(CheckProblem.TOKEN_DEAD):
         reported.discard_check_problem(CheckProblem.TOKEN_DEAD)
+        reported.save()  # before the message, so that a crash can't repeat it
         await notify(app, config, "✅ Token accepted — saving has resumed.")
-    return None
+    return Look(fresh_projects=projects)
 
 
 @dataclass(frozen=True, slots=True)

@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import cast
 from unittest.mock import patch
@@ -19,7 +20,6 @@ from knowledger.config import (
     TelegramSettings,
 )
 from knowledger.history import UploadRecord, load_history, record_upload
-from knowledger.notify import ReportedFailures
 from knowledger.pending_transcripts import (
     PendingTranscript,
     PendingTranscriptStore,
@@ -28,8 +28,9 @@ from knowledger.pending_transcripts import (
 from knowledger.persistence import CorruptDataError, PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
 from knowledger.queue_processor import QueueProcessor
+from knowledger.reported import ReportedFailures
 from knowledger.telegram_format import NO_PREVIEW
-from knowledger.transcript import TranscriptTransportError, TranscriptUnavailable
+from knowledger.transcript import FailureReason, TranscriptTransportError, TranscriptUnavailable
 from knowledger.youtube import VideoMetadata, build_doc_name
 
 
@@ -57,7 +58,7 @@ class FakeClaudeClient:
         self.fail_auth_times = 0
 
     def list_projects(self):
-        return []
+        return [{"uuid": uuid, "name": uuid} for uuid in ("p", "p1", "p2")]
 
     def fetch_projects(self) -> list[dict]:
         return self.list_projects()
@@ -88,6 +89,9 @@ def _config(data_dir: Path) -> Config:
     )
 
 
+RECENTLY = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
+
+
 def _entry(
     video_id: str,
     file_name: str = "f",
@@ -100,7 +104,7 @@ def _entry(
         "video_id": video_id,
         "file_name": file_name,
         "video_title": "Title",
-        "queued_at": "now",
+        "queued_at": RECENTLY,
         "channel_name": "Ch",
         **overrides,
     }
@@ -122,14 +126,15 @@ def _no_metadata_refetch():
 
 
 async def _drain(app, config, client, queue, store) -> None:
+    reported = ReportedFailures.load(config.storage.reported_file)
     await drain_pending_transcripts(
         cast(Application, app),
         config,
         cast(ClaudeClient, client),
         queue,
-        QueueProcessor(queue),
+        QueueProcessor(queue, reported),
         store,
-        ReportedFailures(),
+        reported,
     )
 
 
@@ -259,7 +264,12 @@ def test_still_blocked_stays_pending(tmp_path: Path) -> None:
 
 def test_still_unavailable_gives_up_and_notifies(tmp_path: Path) -> None:
     store = PendingTranscriptStore(path=tmp_path / "p.json")
-    store.add(_entry("v1"))
+    long_ago = datetime.now(UTC) - timedelta(days=3)
+    entry = _entry("v1", queued_at=long_ago.isoformat())
+    store.add(entry)
+    earlier_checks = ReportedFailures(_config(tmp_path).storage.reported_file)
+    earlier_checks.note(entry.listed, FailureReason.NO_CAPTIONS, long_ago)
+    earlier_checks.save()
     app = FakeTelegramApp()
     queue = Queue(path=tmp_path / "q.json")
     client = FakeClaudeClient()
@@ -422,11 +432,10 @@ def test_request_survives_when_the_second_file_cannot_be_written(
     assert "v1" in waiting
 
 
-def test_second_refusal_for_same_video_reports_already_queued(tmp_path: Path) -> None:
+def test_second_refusal_for_same_video_leaves_the_queued_entry_alone(tmp_path: Path) -> None:
     """If the video is already sitting in petition_queue.json (e.g. from an earlier
-    refusal), a second refused retry for the same project+video must not claim that it was
-    freshly queued — Queue.enqueue() no-ops on the duplicate, and the message must reflect
-    that instead of the generic 'queued' text."""
+    refusal), Queue.enqueue() no-ops on the duplicate. The retry queue reports its own
+    entries, so a message from here would be a second one about the same video."""
     store = PendingTranscriptStore(path=tmp_path / "p.json")
     store.add(_entry("v1", file_name="f1"))
     app = FakeTelegramApp()
@@ -457,7 +466,7 @@ def test_second_refusal_for_same_video_reports_already_queued(tmp_path: Path) ->
     queued = queue.peek()
     assert len(queued) == 1
     assert queued[0].transcript == "already queued transcript"  # untouched, not overwritten
-    assert "already queued" in app.bot.sent[0][1]
+    assert app.bot.sent == []
 
 
 def test_notify_failure_does_not_abort_remaining_entries_in_batch(tmp_path: Path) -> None:

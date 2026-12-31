@@ -32,9 +32,9 @@ from knowledger.config import (
     StorageSettings,
     TelegramSettings,
 )
+from knowledger.pending_transcripts import PendingTranscript, PendingTranscriptStore
 from knowledger.persistence import PersistenceIOError
 from knowledger.queue import Queue, QueueEntry
-from knowledger.queue_processor import MAX_UPLOAD_ATTEMPTS
 from knowledger.subscriptions import ResolvedChannel
 from knowledger.youtube import VideoMetadata
 from tests.conftest import API, ONE_ORG, ORG_ID, FakeClaudeHttp, http_response
@@ -411,7 +411,7 @@ GONE_DOCS = f"/organizations/{ORG_ID}/projects/gone/docs"
         pytest.param(http_response(body="<html>not JSON"), id="not-json"),
     ],
 )
-def test_project_that_cannot_be_read_does_not_block_the_others_and_ends_in_a_message(
+def test_project_that_cannot_be_read_does_not_block_the_others(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
@@ -426,11 +426,31 @@ def test_project_that_cannot_be_read_does_not_block_the_others_and_ends_in_a_mes
     [entry] = Queue(path=config.storage.queue_file).peek()
     assert (entry.video_id, entry.state, entry.upload_attempts) == ("a", "pending", 1)
 
-    for _ in range(MAX_UPLOAD_ATTEMPTS - 1):
+
+@pytest.mark.parametrize(
+    "answer",
+    [http_response(HTTPStatus.NOT_FOUND, {"error": {}}), FORBIDDEN_PROJECT],
+    ids=["not-found", "forbidden"],
+)
+def test_entry_whose_project_is_gone_is_said_once_and_can_be_dropped(
+    start_bot: Callable[[Config], Chat],
+    config: Config,
+    claude_http: FakeClaudeHttp,
+    answer: Response,
+) -> None:
+    """Whichever way claude.ai answers for a deleted project."""
+    _write_queue(config, _saved_entry("a", project_id="gone"))
+    claude_http.reply("GET", GONE_DOCS, answer)
+    chat = start_bot(config)
+    for _ in range(3):
         chat.send("/refresh")
-    stuck = [m.text for m in chat.telegram.messages.values() if "Stuck after" in m.text]
-    assert len(stuck) == 1
-    assert "Title a" in stuck[0]
+    restarted = start_bot(config)
+    restarted.send("/refresh")
+
+    texts = [m.text for m in chat.telegram.messages.values()]
+    [message] = [text for text in texts if "isn't in your Claude account" in text]
+    assert "Title a" in message
+    assert "/drop" in message
 
 
 def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
@@ -444,23 +464,21 @@ def test_overwrite_in_a_forbidden_project_does_not_ask_for_a_token(
 
 
 @pytest.mark.parametrize("answer", [FORBIDDEN_PROJECT, CLOUDFLARE_BLOCK], ids=["project", "block"])
-def test_tapping_overwrite_can_be_the_attempt_that_reports_it_as_stuck(
+def test_tapping_overwrite_can_be_the_attempt_that_reports_it(
     start_bot: Callable[[Config], Chat],
     config: Config,
     claude_http: FakeClaudeHttp,
     answer: Response,
 ) -> None:
-    failing = {"overwrite_doc_uuid": "old-doc", "upload_attempts": MAX_UPLOAD_ATTEMPTS - 1}
-    _write_queue(config, _saved_entry("abc123", **failing))
+    """It was already waiting, since long ago."""
+    _write_queue(config, _saved_entry("abc123", overwrite_doc_uuid="old-doc"))
     chat = start_bot(config)
     _ask_to_overwrite(chat, claude_http)
     claude_http.reply("GET", DOCS, answer)
 
     chat.tap("Overwrite")
 
-    assert any(
-        f"Stuck after {MAX_UPLOAD_ATTEMPTS}" in m.text for m in chat.telegram.messages.values()
-    )
+    assert any("may have no copy" in m.text for m in chat.telegram.messages.values())
 
 
 ODD_ANSWERS = [
@@ -850,6 +868,104 @@ def test_more_button_shows_every_project(
     assert chat.buttons() == ["Reviews", "Archive"]
 
 
+# --- /drop ---------------------------------------------------------------------------
+
+
+def _blocked_store(config: Config, *video_ids: str) -> PendingTranscriptStore:
+    store = PendingTranscriptStore(path=config.storage.pending_transcripts_file)
+    for video_id in video_ids:
+        store.add(
+            PendingTranscript(
+                chat_id=1,
+                project_id="0123abcd-0123-4567-89ab-0123456789ab",  # as long as a real one
+                video_id=video_id,
+                file_name="Doc",
+                video_title=f"Title {video_id}",
+                queued_at="2026-01-01T00:00:00+00:00",
+                channel_name="Some Channel",
+            ),
+        )
+    return store
+
+
+def test_drop_with_nothing_waiting(chat: Chat) -> None:
+    assert chat.send("/drop") == "There's nothing to drop."
+
+
+def test_drop_removes_the_video_it_was_asked_about_and_no_other(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    _write_queue(config, _saved_entry("a"), _saved_entry("b"))
+    store = _blocked_store(config, "0123456789c", "0123456789d")
+    chat.send("/drop")
+    assert chat.buttons() == ["Title a", "Title b", "Title 0123456789c", "Title 0123456789d"]
+
+    assert "YouTube may not give it again" in chat.tap("Title a")
+    assert "🗑 Dropped" in chat.tap("Drop it")
+    chat.send("/drop")
+    assert "I never got its transcript" in chat.tap("Title 0123456789c")
+    assert "🗑 Dropped" in chat.tap("Drop it")
+
+    assert [entry.video_id for entry in store.load()] == ["0123456789d"]
+    assert "1 queued upload(s) saved" in chat.send("/refresh")
+    assert _uploaded_names(claude_http) == ["Doc b"]
+
+
+def test_drop_says_that_an_unfinished_overwrite_can_leave_no_copy(
+    chat: Chat,
+    config: Config,
+) -> None:
+    _write_queue(config, _saved_entry("a", overwrite_doc_uuid="old-doc"))
+    chat.send("/drop")
+
+    assert "you could end up with none" in chat.tap("Title a")
+    assert chat.tap("Keep it") == "Nothing was dropped."
+    assert "Title a" in chat.send("/inqueue")
+
+
+@pytest.mark.parametrize("label", ["Title a", "Drop it"])
+def test_drop_of_a_video_that_was_saved_meanwhile_says_so(
+    chat: Chat,
+    config: Config,
+    label: str,
+) -> None:
+    _write_queue(config, _saved_entry("a"))
+    chat.send("/drop")
+    if label == "Drop it":
+        chat.tap("Title a")
+    chat.send("/refresh")
+
+    assert "It isn't waiting any more" in chat.tap(label)
+
+
+def test_drop_offers_no_more_than_telegram_can_show(chat: Chat, config: Config) -> None:
+    _write_queue(config, *(_saved_entry(f"v{n}") for n in range(120)))
+
+    text = chat.send("/drop")
+
+    assert len(chat.buttons()) <= 100
+    assert f"{120 - len(chat.buttons())} more not shown" in text
+
+
+def test_a_dropped_video_that_is_asked_for_again_is_reported_afresh(
+    chat: Chat,
+    config: Config,
+    claude_http: FakeClaudeHttp,
+) -> None:
+    claude_http.reply("GET", GONE_DOCS, http_response(HTTPStatus.NOT_FOUND, {"error": {}}))
+    for _ in range(2):
+        _write_queue(config, _saved_entry("a", project_id="gone"))
+        chat.send("/refresh")
+        chat.send("/drop")
+        chat.tap("Title a")
+        chat.tap("Drop it")
+
+    texts = [message.text for message in chat.telegram.messages.values()]
+    assert len([text for text in texts if "isn't in your Claude account" in text]) == 2
+
+
 # --- A stranger ----------------------------------------------------------------------
 
 STRANGER = 2  # not in allowed_user_ids
@@ -908,6 +1024,16 @@ def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
     chat.send("/unsubscribe")
 
 
+def _bring_up_drop(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
+    chat.app.bot_data["queue"].enqueue(QueueEntry(**_saved_entry("a")))  # type: ignore[arg-type]
+    chat.send("/drop")
+
+
+def _bring_up_drop_question(chat: Chat, claude_http: FakeClaudeHttp) -> None:
+    _bring_up_drop(chat, claude_http)
+    chat.tap("Title a")
+
+
 @pytest.mark.parametrize(
     ("bring_up", "label", "owners_result"),
     [
@@ -916,6 +1042,8 @@ def _bring_up_unsubscribe(chat: Chat, _claude_http: FakeClaudeHttp) -> None:
         pytest.param(_ask_to_overwrite, "Skip", "Skipped", id="skip"),
         pytest.param(_bring_up_subscribe, "Archive", "Watching", id="subscribe"),
         pytest.param(_bring_up_unsubscribe, "Watched", "Stopped watching", id="unsubscribe"),
+        pytest.param(_bring_up_drop, "Title a", "Stop trying", id="drop"),
+        pytest.param(_bring_up_drop_question, "Drop it", "Dropped", id="drop-confirm"),
     ],
 )
 def test_a_strangers_tap_does_nothing(

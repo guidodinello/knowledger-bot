@@ -28,6 +28,7 @@ from knowledger.config import (
 from knowledger.http_server import build_aiohttp_app, run_http_server
 from knowledger.queue import Queue
 from knowledger.queue_processor import QueueProcessor
+from knowledger.reported import ReportedFailures
 
 
 def _throwaway_cert(directory: Path) -> tuple[Path, Path, Path]:
@@ -68,7 +69,7 @@ def _app(settings: TokenServerSettings) -> web.Application:
     # The telegram app is never used: a wrong secret is rejected before anything else runs.
     return build_aiohttp_app(
         ClaudeClient("initial-token"),
-        QueueProcessor(Queue()),
+        QueueProcessor(Queue(), ReportedFailures(Path("reported.json"))),
         cast(Application, object()),
         config,
         WakeUps(),

@@ -1,4 +1,5 @@
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -13,6 +14,8 @@ from knowledger.config import (
 from knowledger.pending_transcripts import PendingTranscriptStore
 from knowledger.poller import PendingVideo, PollerState
 from knowledger.queue import Queue, QueueEntry
+from knowledger.reported import ReportedFailures
+from knowledger.waiting import WaitReason
 
 
 class FakeMessage:
@@ -52,6 +55,7 @@ def test_inqueue_with_nothing_queued_says_so_once(tmp_path: Path) -> None:
         "queue": Queue(path=tmp_path / "petition_queue.json"),
         "config": _config(tmp_path),
         "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending_transcripts.json"),
+        "reported_failures": ReportedFailures(tmp_path / "reported.json"),
     }
     message = FakeMessage()
     update = FakeUpdate(message)
@@ -81,7 +85,6 @@ def test_inqueue_shows_counts_stuck_marker_and_caps_long_lists(tmp_path: Path) -
                 video_title=f"Title {i}",
                 queued_at="2026-07-17T09:12:00+00:00",
                 channel_name=f"Channel {i}",
-                upload_attempts=4 if i == 0 else 0,
             )
         )
 
@@ -101,10 +104,16 @@ def test_inqueue_shows_counts_stuck_marker_and_caps_long_lists(tmp_path: Path) -
         state.seen.add(f"pv{i}")
     state.save()
 
+    reported = ReportedFailures(tmp_path / "reported.json")
+    now = datetime.now(UTC)
+    first, second = queue.peek()
+    reported.note(first.listed, WaitReason.PROJECT_GONE, now)
+    reported.note(second.listed, WaitReason.UPLOAD_FAILING, now)
     bot_data = {
         "queue": queue,
         "config": _config(tmp_path),
         "pending_transcripts": PendingTranscriptStore(path=tmp_path / "pending_transcripts.json"),
+        "reported_failures": reported,
     }
     message = FakeMessage()
     update = FakeUpdate(message)
@@ -114,9 +123,12 @@ def test_inqueue_shows_counts_stuck_marker_and_caps_long_lists(tmp_path: Path) -
 
     text, _ = message.replies[0]
     assert "RETRY QUEUE — 2 queued" in text
-    assert "🛑" in text  # stuck marker; same emoji as the stuck alert
-    assert "4 failed attempts" in text
-    assert "retrying by itself, /refresh tries now" in text
+    assert "/refresh tries now" in text
+    # Only what is worth a warning has the marker, and every entry says what went wrong.
+    assert text.count("🛑") == 1
+    assert '🛑 <a href="https://youtu.be/v0">' in text
+    assert "last problem: Its project isn't in your Claude account" in text
+    assert "last problem: The upload to claude.ai keeps failing" in text
     assert "POLLER — 12 waiting to upload" in text
     assert "+2 more" in text
     # Entries sit inside their section's quote, which is what subordinates them to its

@@ -47,7 +47,8 @@ Send the bot a YouTube URL. It will show your Claude projects as buttons — tap
 |---|---|
 | `/start` | Welcome message |
 | `/help` | Show help |
-| `/inqueue` | Show queued/pending uploads |
+| `/inqueue` | Show queued/pending uploads and the last problem of each; 🛑 marks the ones worth a look |
+| `/drop` | Stop trying to save a waiting video — pick it from a list; it says what is lost and asks first |
 | `/subscribed` | List the channels watched for auto-upload |
 | `/subscribe <link>` | Watch a channel — send a link to any of its videos (or its `@handle`), then pick a project |
 | `/unsubscribe` | Stop watching a channel — pick it from a list; videos already detected still upload |
@@ -91,9 +92,21 @@ To find your `PERSONAL_ORG_ID`: while logged into your personal claude.ai accoun
 - The project list is cached at startup; use `/refresh` to pick up new projects without restarting.
 - The auto-upload watch list (`channels.json` under `DATA_DIR`) is re-read on every poll, so `/subscribe` — or an edit by hand — takes effect within one `POLL_INTERVAL_SECONDS` without a restart. A newly watched channel is baseline-seeded: its existing videos are marked as seen, so only what it posts from then on gets uploaded.
 - A row of `channels.json` that can't be used (a missing or unknown field, or a value that isn't text) never stops the bot. While it runs, it refuses the edit, keeps the list it had and tells you which row is wrong. If it starts with a bad row, it watches the other channels, and the videos already waiting from the one left out stay queued. Either way, `/subscribe`, `/unsubscribe` and `/subscribed` don't work until the row is fixed. A file that isn't a valid JSON list does stop the bot at startup.
-- A video with no captions, or one that no longer exists, is reported and dropped (in a watched channel, after 3 days). A blocked or failed transcript request is retried for as long as it takes, and is never treated as "no captions".
-- A video YouTube won't play (private, removed, or a stream that hasn't started) is retried for 14 days, then dropped with a message. In a watched channel, the first warning comes after 3 days.
-- One failing video never stops the others. Each problem is reported once, and again after a restart if it is still there.
+- What can't be saved yet is retried at every check. When it lasts, the bot sends one message with the reason, and doesn't repeat it, not even after a restart, unless the problem ends and comes back:
+
+  | What is failing | Message | Given up on |
+  |---|---|---|
+  | No captions, or the video no longer exists | when it gives up | 3 days after YouTube first says so |
+  | YouTube won't play it (private, removed, or a stream that hasn't started) | after 3 days | after 14 days |
+  | YouTube blocks the requests or doesn't answer | after 2 days | never |
+  | Something blocks the way to claude.ai | after 2 days | never |
+  | The upload to claude.ai fails | after 24 hours | never |
+  | An overwrite isn't finished, so the project may have no copy | after 6 hours | never |
+  | The project is gone or refused, broken settings, or an unexpected error | at once | never |
+  | A watched channel's feed can't be read | after 24 hours | never |
+
+- A link sent in chat gets its answer right away. If the video has no captions and was published in the last 3 days, or its date isn't known, it's retried like the ones from watched channels. An older one isn't.
+- One failing video never stops the others. The times above are counted from the dates in the state files and from `reported.json`, also under `DATA_DIR`, which holds what was already said. At most, deleting it repeats a message, makes a video without captions wait 3 more days, or skips the videos that a new channel published before its feed could first be read.
 - Failed uploads (e.g. due to an expired token) are queued and retried when the bot starts, every `POLL_INTERVAL_SECONDS`, and right after a successful token update or `/refresh`. An overwrite deletes the old copy first, so if the bot stops halfway, it uploads the new one when it starts again.
 
 ### Upgrading to the durable queue (breaking change)

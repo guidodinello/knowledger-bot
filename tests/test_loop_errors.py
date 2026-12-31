@@ -6,7 +6,7 @@ The loops run for real, from their entry points, and each pause between checks i
 """
 
 import asyncio
-from collections.abc import Callable, Coroutine, Iterator
+from collections.abc import Callable, Coroutine
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +22,7 @@ from knowledger.pending_transcripts import PendingTranscriptStore, run_pending_t
 from knowledger.persistence import PersistenceError
 from knowledger.poller import run_poller
 from tests.test_one_bad_video import BlockedListLoop, PollerLoop, World
+from tests.test_one_bad_video import world as world  # a fixture
 
 
 class _EndOfTest(Exception):
@@ -116,16 +117,6 @@ class BlockedList:
 
     def run(self, *between_checks: Callable[[], object]) -> None:
         _run(run_pending_transcript_retrier, self.world, *between_checks)
-
-
-@pytest.fixture
-def world(tmp_path: Path) -> Iterator[World]:
-    world = World(tmp_path)
-    with (
-        patch("knowledger.poller.fetch_transcript", world.fetch),
-        patch("knowledger.pending_transcripts.fetch_transcript", world.fetch),
-    ):
-        yield world
 
 
 @pytest.fixture(params=[Poller, BlockedList], ids=["poller", "blocked-list"])
